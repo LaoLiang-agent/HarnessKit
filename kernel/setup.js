@@ -290,13 +290,196 @@ export async function addSource(ws, { url, name, path: relPath, role, branch } =
   return { ok: true, lines, source: { name, path: relPath, role, branch: resolvedBranch } };
 }
 
+function normalizeGitUrl(value) {
+  let s = String(value ?? '').trim().replace(/\/+$/, '');
+  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+  s = s.replace(/^[^@/]+@/, '');
+  s = s.replace(/^([^/:]+):(?![0-9])/, '$1/');
+  return s.replace(/\/+/g, '/').replace(/\.git$/i, '').replace(/\/+$/, '');
+}
+
+function redactGitUrl(value) {
+  return String(value ?? '').replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/ig, '$1***@');
+}
+
+function sameGitUrl(a, b) {
+  return normalizeGitUrl(a) === normalizeGitUrl(b);
+}
+
+async function readRepoState(abs) {
+  const inside = await runGit(['rev-parse', '--is-inside-work-tree'], { cwd: abs, timeoutMs: 10_000 });
+  if (inside.code !== 0 || inside.stdout.trim() !== 'true') {
+    return { ok: false, error: (inside.stderr || inside.stdout || '不是 git 仓库').trim() };
+  }
+  const [branch, remote, status, top] = await Promise.all([
+    runGit(['branch', '--show-current'], { cwd: abs, timeoutMs: 10_000 }),
+    runGit(['remote', 'get-url', 'origin'], { cwd: abs, timeoutMs: 10_000 }),
+    runGit(['status', '--porcelain'], { cwd: abs, timeoutMs: 15_000 }),
+    runGit(['rev-parse', '--show-toplevel'], { cwd: abs, timeoutMs: 10_000 }),
+  ]);
+  return {
+    ok: true,
+    branch: branch.code === 0 ? branch.stdout.trim() : '',
+    remote: remote.code === 0 ? remote.stdout.trim() : '',
+    remoteError: remote.code === 0 ? '' : (remote.stderr || remote.stdout || '').trim(),
+    dirty: status.code === 0 ? status.stdout.split('\n').filter(Boolean) : [],
+    statusError: status.code === 0 ? '' : (status.stderr || status.stdout || '').trim(),
+    top: top.code === 0 ? top.stdout.trim() : '',
+  };
+}
+
+function addBranchCheck(add, scope, state, expected) {
+  if (!state.branch) {
+    add('fail', scope, '当前是 detached HEAD，没有可用分支');
+    return;
+  }
+  if (expected && state.branch !== expected) {
+    add('fail', scope, `当前分支 ${state.branch}，登记基线 ${expected}`);
+    return;
+  }
+  add('ok', scope, `分支 ${state.branch}`);
+}
+
+function addRemoteCheck(add, scope, state, expected) {
+  if (!expected) {
+    add('ok', scope, '未登记远端（本地目录）');
+    return;
+  }
+  if (!state.remote) {
+    add('fail', scope, `未配置 origin（期望 ${redactGitUrl(expected)}）${state.remoteError ? `：${state.remoteError}` : ''}`);
+    return;
+  }
+  if (!sameGitUrl(state.remote, expected)) {
+    add('fail', scope, `origin 与登记不一致：实际 ${redactGitUrl(state.remote)}，登记 ${redactGitUrl(expected)}`);
+    return;
+  }
+  add('ok', scope, `origin ${redactGitUrl(state.remote)}`);
+}
+
+function addDirtyCheck(add, scope, state) {
+  if (state.statusError) {
+    add('warn', scope, `无法读取 git 状态：${state.statusError}`);
+    return;
+  }
+  if (state.dirty.length === 0) {
+    add('ok', scope, '工作区干净');
+    return;
+  }
+  const sample = state.dirty.slice(0, 3).map((line) => line.trim()).join('、');
+  add('warn', scope, `有 ${state.dirty.length} 个未提交变更（${sample}${state.dirty.length > 3 ? ' 等' : ''}）`);
+}
+
+/**
+ * 初始化后的自动验收：直接核对资产仓库和子工程的实际 git 远端、分支、脏状态。
+ * 只读，不改任何 ref；不要求用户手工执行 git 命令。
+ * @returns {Promise<{ok:boolean, checks:Array<{level:'ok'|'warn'|'fail', scope:string, text:string}>, failures:number, warnings:number, summary:string}>}
+ */
+export async function verifyWorkspace(ws, { kit: providedKit } = {}) {
+  const checks = [];
+  const add = (level, scope, text) => checks.push({ level, scope, text });
+  const finish = () => {
+    const failures = checks.filter((c) => c.level === 'fail').length;
+    const warnings = checks.filter((c) => c.level === 'warn').length;
+    const summary = failures > 0
+      ? `❌ ${failures} 项未通过${warnings > 0 ? `，${warnings} 项提醒` : ''}`
+      : warnings > 0
+        ? `⚠️ 通过，${warnings} 项提醒`
+        : '✅ 通过';
+    return { ok: failures === 0, checks, failures, warnings, summary };
+  };
+
+  let kit = providedKit;
+  if (kit === undefined) {
+    try {
+      kit = readKit(ws);
+    } catch (cause) {
+      add('fail', '工作区', `.harness/kit.json 解析失败：${cause.message}`);
+      return finish();
+    }
+  }
+  if (!kit) {
+    add('fail', '工作区', '.harness/kit.json 不存在或不可解析');
+    return finish();
+  }
+
+  const hd = harnessDir(ws);
+  const hdGit = path.join(hd, '.git');
+  const assets = kit.assets ?? {};
+  if (fs.existsSync(hdGit)) {
+    add('ok', '资产仓库', `独立 git 仓库：\`${path.relative(ws, hd) || '.harness'}\``);
+    const state = await readRepoState(hd);
+    if (!state.ok) {
+      add('fail', '资产仓库', `无法读取 git 状态：${state.error}`);
+    } else {
+      addBranchCheck(add, '资产仓库', state, assets.branch);
+      addRemoteCheck(add, '资产仓库', state, assets.url);
+      addDirtyCheck(add, '资产仓库', state);
+    }
+    if (assets.mode === 'local') {
+      add('warn', '资产仓库', 'kit.json 记录为本地模式，但 .harness 已是 git 仓库；请确认是否应改为 clone/init');
+    }
+  } else {
+    const top = await runGit(['rev-parse', '--show-toplevel'], { cwd: ws, timeoutMs: 10_000 });
+    const root = top.code === 0 ? top.stdout.trim() : '';
+    if (root) {
+      add('ok', '资产仓库', `embedded：随工作区根仓库 \`${root}\` 管理（/hk-sync 不适用）`);
+      const state = await readRepoState(root);
+      if (!state.ok) {
+        add('fail', '资产仓库', `无法读取根仓库状态：${state.error}`);
+      } else {
+        addBranchCheck(add, '资产仓库', state, null);
+        addDirtyCheck(add, '资产仓库', state);
+      }
+      if (assets.mode === 'clone' || assets.mode === 'init') {
+        add('fail', '资产仓库', `kit.json 记录为 ${assets.mode}，但 .harness 没有独立 .git`);
+      }
+    } else {
+      add('ok', '资产仓库', '本地模式（未绑 git；资产不会自动共享）');
+      if (assets.mode === 'clone' || assets.mode === 'init') {
+        add('fail', '资产仓库', `kit.json 记录为 ${assets.mode}，但 .harness 不是 git 仓库`);
+      }
+    }
+  }
+
+  const sources = Array.isArray(kit.sources) ? kit.sources : [];
+  if (sources.length === 0) {
+    add('warn', '子工程', '尚未登记任何代码仓库');
+  }
+  for (const s of sources) {
+    const scope = `子工程 ${s.name || s.path || '?'}`;
+    if (!s.path) {
+      add('fail', scope, 'kit.json 缺少 path');
+      continue;
+    }
+    const abs = path.join(ws, s.path);
+    if (!fs.existsSync(abs)) {
+      add('fail', scope, `路径不存在：${s.path}`);
+      continue;
+    }
+    const state = await readRepoState(abs);
+    if (!state.ok) {
+      add('fail', scope, `${s.path} 不是可用的 git 仓库：${state.error}`);
+      continue;
+    }
+    add('ok', scope, `路径 ${s.path}`);
+    addBranchCheck(add, scope, state, s.branch);
+    addRemoteCheck(add, scope, state, s.url);
+    if (state.top && path.resolve(state.top) !== path.resolve(abs)) {
+      add('warn', scope, `路径是仓库子目录（仓库根 ${state.top}），任务 worktree 可能不在预期位置`);
+    }
+    addDirtyCheck(add, scope, state);
+  }
+
+  return finish();
+}
+
 /**
  * 初始化 .harness 骨架/资产仓库绑定/脚本模板物化（/hk-init 的确定性层，幂等）。
  * @param {string} ws 工作区绝对路径
  * @param {{assets?: string, branch?: string, sources?: Array<object>}} opts
  *   assets 取值与 CLI 一致：'<git-url>' | 'init' | 'local' | undefined（省略=保持现状探测）；
  *   sources 为面板初始化向导登记的代码仓库（等价于逐个 /hk-setup --add，骨架物化后执行）。
- * @returns {Promise<{ok:true, created, kept, scanned, warnings, assetsBinding, attachPending, attachPushed, kit, sourceReports}|{ok:false, error:string}>}
+ * @returns {Promise<{ok:true, created, kept, scanned, warnings, assetsBinding, attachPending, attachPushed, kit, sourceReports, verification}|{ok:false, error:string}>}
  */
 export async function runInit(ws, { assets, branch, sources = [], onProgress } = {}) {
   const hd = harnessDir(ws);
@@ -742,13 +925,26 @@ export async function runInit(ws, { assets, branch, sources = [], onProgress } =
     }
   }
 
-  progress('完成', '骨架/子工程/脚本已就绪');
-  return { ok: true, created, kept, scanned, warnings, assetsBinding, attachPending, attachPushed, kit, sourceReports };
+  progress('自动验收', '核对资产与子工程的实际 git 远端、分支和脏状态');
+  let verification;
+  try {
+    verification = await verifyWorkspace(ws, { kit: readKit(ws) ?? kit });
+  } catch (cause) {
+    verification = {
+      ok: false,
+      checks: [{ level: 'fail', scope: '自动验收', text: `检查执行失败：${cause.message}` }],
+      failures: 1,
+      warnings: 0,
+      summary: `❌ 自动验收未完成：${cause.message}`,
+    };
+  }
+  progress('完成', '骨架/子工程/脚本已就绪，自动验收已完成');
+  return { ok: true, created, kept, scanned, warnings, assetsBinding, attachPending, attachPushed, kit, sourceReports, verification };
 }
 
 /** 将 runInit 结果格式化为 /hk-init 的完成汇报文本（CLI 与面板共用口径）。 */
 export function formatInitReport(r, { steered = false } = {}) {
-  const { created, kept, scanned, warnings, assetsBinding, attachPending, attachPushed, kit } = r;
+  const { created, kept, scanned, warnings, assetsBinding, attachPending, attachPushed, kit, verification } = r;
   const lines = ['## /hk-init 完成', ''];
   if (created.length) lines.push(`新建：${created.map((c) => `\`${c}\``).join('、')}`);
   if (kept.length) lines.push(`保留（幂等）：${kept.map((c) => `\`${c}\``).join('、')}`);
@@ -767,6 +963,19 @@ export function formatInitReport(r, { steered = false } = {}) {
     }`,
   );
   for (const w of warnings) lines.push(`⚠️ ${w}`);
+  if (verification) {
+    const icon = { ok: '✅', warn: '⚠️', fail: '❌' };
+    lines.push('', '## 自动验收（插件已核对，无需手工执行 git 命令）', '');
+    for (const c of verification.checks) {
+      lines.push(`- ${icon[c.level] ?? '•'} **${c.scope}**：${c.text}`);
+    }
+    lines.push('', `**结论：${verification.summary}**`);
+    if (!verification.ok) {
+      lines.push('', '按上面的 ❌ 修正后重跑 `/hk-init`；插件会自动重新核对，不需要手工改 git 配置。');
+    } else if (verification.warnings > 0) {
+      lines.push('', '提醒项不阻断；确认无误解后继续。');
+    }
+  }
   if (kit.sources.length === 0) lines.push('', '⚠️ 尚未登记任何代码仓库：先 `/hk-setup --add <url>`。');
   else if (steered) lines.push('', '初始化剧本已提交 PM：探测子工程 → 计划展示 → ⛔人确认 → 生成文档/索引 → 校验诊断。');
   else lines.push('', '⚠️ 未找到 init 流程定义（packs/ai-coding/flows/init.yml），跳过子工程文档生成编排。');

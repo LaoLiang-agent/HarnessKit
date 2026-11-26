@@ -18,7 +18,7 @@ Object.assign(process.env, {
 const bundleRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { registerCommands } = await import(path.join(bundleRoot, 'kernel/commands.js'));
 const { installGuards } = await import(path.join(bundleRoot, 'kernel/guards.js'));
-const { addSource, runInit, inspectDir, formatInitReport, syncRootAgents } = await import(path.join(bundleRoot, 'kernel/setup.js'));
+const { addSource, runInit, inspectDir, formatInitReport, syncRootAgents, verifyWorkspace } = await import(path.join(bundleRoot, 'kernel/setup.js'));
 
 const handlers = new Map();
 registerCommands({ commands: { register: (d) => handlers.set(d.name, d.handler) } });
@@ -2945,6 +2945,18 @@ section('setup.js：addSource / runInit(sources) / inspectDir');
     ok('runInit(sources) 已有目录幂等成功', success.ok === true);
     const report = formatInitReport(success);
     ok('formatInitReport 含完成标题', report.includes('/hk-init 完成'));
+    ok('runInit 自动验收字段', success.verification?.ok === true && success.verification.checks.some((c) => c.scope === '资产仓库'));
+    ok('formatInitReport 含自动验收（无手工命令）', report.includes('自动验收') && report.includes('无需手工执行 git 命令'));
+    const v = await verifyWorkspace(ws);
+    ok('verifyWorkspace 核对分支/远端', v.ok === true && v.checks.some((c) => c.scope === '子工程 web-admin' && c.text.includes('origin')));
+    const src = path.join(ws, 'services/web-admin');
+    git('checkout -q dev', src);
+    const badBranch = await verifyWorkspace(ws);
+    ok('verifyWorkspace 抓出分支偏离基线', badBranch.ok === false && badBranch.checks.some((c) => c.level === 'fail' && c.text.includes('登记基线 master')));
+    git('checkout -q master', src);
+    fs.appendFileSync(path.join(src, 'README.md'), '\ndirty\n');
+    const dirty = await verifyWorkspace(ws);
+    ok('verifyWorkspace 对未提交变更给提醒', dirty.ok === true && dirty.checks.some((c) => c.level === 'warn' && c.text.includes('未提交变更')));
     const r2 = await runInit(ws, { assets: 'local', sources: [{ url: repoWeb, branch: 'master' }] });
     ok('runInit 幂等重跑不炸', r2.ok === true);
   }

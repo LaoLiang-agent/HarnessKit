@@ -1566,6 +1566,7 @@ export function registerPanelApi(ctx) {
                 kept: r.kept,
                 scanned: r.scanned,
                 warnings: r.warnings,
+                verification: r.verification ?? null,
                 sources: r.kit.sources,
                 sourceErrors: r.sourceReports.filter((x) => !x.ok).map((x) => x.error),
               },

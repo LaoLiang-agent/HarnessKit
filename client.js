@@ -2120,7 +2120,7 @@ window.__ModuleLoader__.load({
       const [assetBranch, setAssetBranch] = useState('');
       const [sources, setSources] = useState(() => [{ ...EMPTY_SOURCE }]);
       const [err, setErr] = useState(null);
-      const [result, setResult] = useState(null); // {report, wsId, sources, sourceErrors}
+      const [result, setResult] = useState(null); // {report, wsId, sources, sourceErrors, verification}
       const [progress, setProgress] = useState(null); // 初始化进度 {stage, detail, startedAt, done}
       const pollRef = useRef(null);
       // 环境预检：提交前暴露 git / Python 3 缺失项，并给出对应平台的安装命令。
@@ -2239,7 +2239,7 @@ window.__ModuleLoader__.load({
             pollRef.current = timer;
           });
           if (!final) throw new Error('初始化状态丢失，请到「配置」页重跑初始化查看结果');
-          setResult({ report: final.report, wsId: reg.id, sources: final.sources ?? [], sourceErrors: final.sourceErrors ?? [] });
+          setResult({ report: final.report, wsId: reg.id, sources: final.sources ?? [], sourceErrors: final.sourceErrors ?? [], verification: final.verification ?? null });
           onDone(reg.id);
           toast('初始化完成');
         } catch (e) { setErr(String(e?.message || e)); }
@@ -2267,8 +2267,12 @@ window.__ModuleLoader__.load({
       };
 
       if (result) {
+        const verification = result.verification;
+        const ready = !verification || verification.ok;
+        const hasWarnings = (verification?.warnings ?? 0) > 0;
         return h('div', null,
-          h('div', { style: { fontSize: 16, marginBottom: 4 } }, '✅ 工作区已就绪'),
+          h('div', { style: { fontSize: 16, marginBottom: 4 } },
+            !ready ? '⚠️ 工作区已创建，但自动验收有未通过项' : hasWarnings ? '✅ 工作区已就绪（有提醒）' : '✅ 工作区已就绪'),
           h('div', { style: S.pre }, result.report),
           result.sourceErrors.length > 0 && h('div', { style: { fontSize: 12, color: V.warn, marginTop: 6 } },
             `部分子工程登记失败：${result.sourceErrors.join('；')}`),
