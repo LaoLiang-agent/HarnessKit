@@ -10,6 +10,8 @@ Harness Kit 是 DeepSeek Harness 的多 Agent 工程流程插件：它把方案�
 
 [English](README.md) | 简体中文
 
+> 第一次接入：见 [新项目接入指南](docs/ONBOARDING-NEW.md)。
+
 > Harness 是"挽具"：模型越强，越需要一套约束让它稳定输出，而不是每次都重新即兴发挥。
 
 ---
