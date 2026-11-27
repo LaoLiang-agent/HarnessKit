@@ -73,6 +73,31 @@ whether to install it or skip.
 
 ---
 
+## Why start with the asset repository
+
+The biggest difference from “open a chat and write code” is not the extra roles. It is that **every round leaves its context somewhere durable**.
+
+A code repository records what the code became, not why the requirement was framed that way, which designs were rejected, or where the team got burned. Close the session and that context is gone; the next person or the next AI run starts by asking again. Harness Kit keeps it in a separate **asset repository**, `.harness/`:
+
+- `specs/`: what the system can already do and where its boundaries are
+- `memory/`: lessons, root causes, and how to prevent recurrence
+- `deliverables/`: requirements, design, review, test and archive per round
+- `tasks/`: shared board and claims, so ownership is visible
+- `agents/ flows/ rules/`: the team's own roles, flows and coding baseline
+
+It is deliberately separate from the code repository:
+
+- code is committed, reviewed and merged at code speed; assets accumulate per round and do not disappear with a single code commit
+- assets are plain Markdown + git: diffable, reviewable, portable, and not locked into a tool or a machine
+- the team shares one copy, so onboarding reads project facts instead of relying on word of mouth
+- `local/` and `scripts/` stay out of the repository: machine state and plugin runtime never pollute shared assets
+
+The result: **the more tasks you run, the thicker the assets get; the next round does not start from zero.** That is the third part of “AI executes, humans gate, assets accumulate.”
+
+> For the directory layout, see “The asset repository” below. For now, remember: it is project memory, not an appendix to the code.
+
+---
+
 ## Three steps in the UI (no commands to memorize)
 
 ### 1. Open the sidebar and create a workspace
