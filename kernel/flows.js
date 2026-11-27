@@ -65,6 +65,9 @@ export function compileFlowPrompt(flow, context) {
     `- 活目录：${context.artifacts}`,
     ...(context.materials ? [`- 参考材料：${context.materials}`] : []),
     '',
+    ...((context.platform ?? process.platform) === 'win32'
+      ? ['## 本机运行时', '- 本机为 Windows：剧本中的 `python3` 命令若不存在，改用 `python`，必要时用 `py -3`；不要因此判定 Python 3 缺失。', '']
+      : []),
     `## 流程阶段`,
     stageLines(flow, context),
   ];

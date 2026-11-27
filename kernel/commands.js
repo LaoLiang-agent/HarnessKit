@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { wsRoot, readKit, writeKit, defaultKit, harnessDir, packDir, protectedSourcePaths } from './paths.js';
 import { runGit, run } from './exec.js';
+import { runPython } from './python.js';
 import { steer } from './steer.js';
 import { resolveRole, listRoles, readCoreRules } from './roles.js';
 import { loadFlow, compileFlowPrompt } from './flows.js';
@@ -900,7 +901,7 @@ async function hkArchive({ agent, rawInput, ctx }) {
     const hasSpecs = fs.existsSync(specsDir) && fs.readdirSync(specsDir).some((f) => f.endsWith('.md') && !f.startsWith('_') && f !== 'spec-template.md');
     const lint = path.join(harnessDir(ws), 'scripts', 'spec_lint.py');
     if (hasSpecs && fs.existsSync(lint)) {
-      const r = await run('python3', [lint], { cwd: ws, timeoutMs: 60_000 });
+      const r = await runPython([lint], { cwd: ws, timeoutMs: 60_000 });
       if (r.code !== 0) {
         return err(`归档预检 FAIL：spec 编号门禁未通过——\n${(r.stdout || r.stderr).trim()}\n修复后重试（门禁：.harness/scripts/spec_lint.py）。`);
       }
@@ -1140,7 +1141,7 @@ async function finalizeArchivedTask(ws, task) {
   const hasSpecs = fs.existsSync(specsDir) && fs.readdirSync(specsDir).some((f) => f.endsWith('.md') && !f.startsWith('_') && f !== 'spec-template.md');
   const lint = path.join(hd, 'scripts', 'spec_lint.py');
   if (hasSpecs && fs.existsSync(lint)) {
-    const r = await run('python3', [lint], { cwd: ws, timeoutMs: 120_000 });
+    const r = await runPython([lint], { cwd: ws, timeoutMs: 120_000 });
     if (r.code !== 0) {
       return err(`Spec 门禁未通过，归档收尾未确认：\n${(r.stdout || r.stderr).trim().split('\n').slice(0, 12).join('\n')}`);
     }
@@ -1148,7 +1149,7 @@ async function finalizeArchivedTask(ws, task) {
   }
   const mem = path.join(hd, 'scripts', 'memory_index.py');
   if (fs.existsSync(mem)) {
-    const r = await run('python3', [mem, 'check'], { cwd: ws, timeoutMs: 120_000 });
+    const r = await runPython([mem, 'check'], { cwd: ws, timeoutMs: 120_000 });
     if (r.code !== 0) {
       return err(`Memory 索引检查未通过，归档收尾未确认：\n${(r.stdout || r.stderr).trim().split('\n').slice(0, 12).join('\n')}`);
     }
@@ -1387,16 +1388,16 @@ async function hkDoctor({ agent, rawInput }) {
     // 看板 7 列修复（唯一写入门禁）
     const ub = path.join(harnessDir(ws), 'scripts', 'update_board.py');
     if (fs.existsSync(ub)) {
-      const chk = await run('python3', [ub, '--check'], { cwd: ws, timeoutMs: 15_000 });
+      const chk = await runPython([ub, '--check'], { cwd: ws, timeoutMs: 15_000 });
       if (chk.code !== 0) {
-        const rep = await run('python3', [ub, '--repair', '--write'], { cwd: ws, timeoutMs: 30_000 });
+        const rep = await runPython([ub, '--repair', '--write'], { cwd: ws, timeoutMs: 30_000 });
         fixed.push(rep.code === 0 ? '看板已按 7 列契约修复' : `看板修复失败：${(rep.stdout || rep.stderr).trim()}`);
       }
     }
     // 记忆 hot/cold 索引（存在 entries 但索引缺失时重建）
     const mem = path.join(harnessDir(ws), 'scripts', 'memory_index.py');
     if (fs.existsSync(mem) && (!fs.existsSync(path.join(harnessDir(ws), 'memory', 'index.md')) || !fs.existsSync(path.join(harnessDir(ws), 'memory', 'cold.md')))) {
-      const sync = await run('python3', [mem, 'sync'], { cwd: ws, timeoutMs: 60_000 });
+      const sync = await runPython([mem, 'sync'], { cwd: ws, timeoutMs: 60_000 });
       fixed.push(sync.code === 0 ? '记忆 hot/cold 索引已重建' : `记忆索引重建失败：${(sync.stdout || sync.stderr).trim()}`);
     }
     // 旧模板命名：只提示，不删可能被项目裁剪过的文件
@@ -1494,7 +1495,7 @@ async function hkDoctor({ agent, rawInput }) {
     // 看板内容体检（列格式契约，唯一写入门禁 update_board.py --check；脚本缺失则跳过，由上方资产检查报缺件）
     const ub = path.join(harnessDir(ws), 'scripts', 'update_board.py');
     if (fs.existsSync(ub)) {
-      const chk = await run('python3', [ub, '--check'], { cwd: ws, timeoutMs: 15_000 });
+      const chk = await runPython([ub, '--check'], { cwd: ws, timeoutMs: 15_000 });
       lines.push(`- 看板体检：${chk.code === 0 ? '✅ 全行合规' : `❌ 列格式违规 → python3 .harness/scripts/update_board.py --repair --write 修复\n${(chk.stdout || '').trim().split('\n').map((l) => `  ${l}`).join('\n')}`}`);
     }
   }
@@ -1502,7 +1503,7 @@ async function hkDoctor({ agent, rawInput }) {
   const memIndex = path.join(harnessDir(ws), 'scripts', 'memory_index.py');
   if (fs.existsSync(memIndex)) {
     if (fs.existsSync(path.join(harnessDir(ws), 'memory', 'index.md')) && fs.existsSync(path.join(harnessDir(ws), 'memory', 'cold.md'))) {
-      const mc = await run('python3', [memIndex, 'check'], { cwd: ws, timeoutMs: 15_000 });
+      const mc = await runPython([memIndex, 'check'], { cwd: ws, timeoutMs: 15_000 });
       lines.push(`- 记忆 hot/cold 索引：${mc.code === 0 ? `✅ ${(mc.stdout || '').trim()}` : `❌ ${(mc.stdout || mc.stderr || '').trim()}`}`);
     } else {
       lines.push('- 记忆 hot/cold 索引：⚠️ 尚未迁移（缺 memory/index.md 或 cold.md），运行 `/hk-init` 后执行 `python3 .harness/scripts/memory_index.py sync`');
@@ -1522,8 +1523,8 @@ async function hkDoctor({ agent, rawInput }) {
     }
     lines.push(`- 运行时脚本：${drift.length === 0 ? '✅ 与 pack 一致' : `⚠️ 与 pack 漂移：${drift.join('、')} → 重跑 \`/hk-init\` 刷新`}`);
   }
-  const py = await run('python3', ['--version'], { timeoutMs: 10_000 });
-  lines.push(`- python3：${py.code === 0 ? `✅ ${py.stdout.trim()}` : '❌ 不可用（init 探测/校验脚本需要）'}`);
+  const py = await runPython(['--version'], { timeoutMs: 10_000 });
+  lines.push(`- Python 3：${py.code === 0 ? `✅ ${py.stdout.trim()}` : '❌ 不可用（init 探测/校验脚本需要）'}`);
   const cg = await run('codegraph', ['--version'], { timeoutMs: 15_000 });
   lines.push(`- codegraph CLI：${cg.code === 0 ? `✅ ${cg.stdout.trim().split('\n')[0]}` : '⚠️ 未安装（init 的 CodeGraph 阶段会自动 npm install -g，需人批准）'}`);
   return ok(lines.join('\n'));

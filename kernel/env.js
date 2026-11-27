@@ -2,6 +2,7 @@
 // 对应平台的安装命令，避免用户提交初始化后才发现失败。
 // 纯逻辑 + 注入式执行器：sim 套件可在不 spawn 进程的情况下覆盖三平台提示。
 import { run } from './exec.js';
+import { resolvePython } from './python.js';
 
 /** 受检工具及其安装指引（命令只做展示，不自动执行）。 */
 export const ENV_TOOLS = [
@@ -48,16 +49,27 @@ function firstLine(text) {
 export async function checkEnvironment({ platform = process.platform, runCommand = run } = {}) {
   const tools = [];
   for (const tool of ENV_TOOLS) {
-    const result = await runCommand(tool.command, tool.args, { timeoutMs: 10_000 });
-    const found = result.code === 0;
     const install = tool.install[platform] ?? tool.install.default;
+    // Python 在 Windows 上可能只有 python / py -3，不能只探测 python3。
+    const probe = tool.id === 'python3'
+      ? await resolvePython({ platform, runCommand })
+      : await runCommand(tool.command, tool.args, { timeoutMs: 10_000 });
+    const found = tool.id === 'python3'
+      ? probe.ok
+      : probe.code === 0;
+    const version = tool.id === 'python3'
+      ? probe.version
+      : firstLine(probe.stdout) || firstLine(probe.stderr) || undefined;
     tools.push({
       id: tool.id,
       name: tool.name,
       purpose: tool.purpose,
       ok: found,
-      version: found ? firstLine(result.stdout) || firstLine(result.stderr) || undefined : undefined,
-      ...(found ? {} : { install, error: firstLine(result.stderr) || `exit ${result.code}` }),
+      ...(found ? { version, ...(probe.command ? { command: probe.command } : {}) } : {}),
+      ...(found ? {} : {
+        install,
+        error: tool.id === 'python3' ? probe.error : firstLine(probe.stderr) || `exit ${probe.code}`,
+      }),
     });
   }
   return { allOk: tools.every((tool) => tool.ok), platform, tools };

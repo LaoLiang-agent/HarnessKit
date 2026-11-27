@@ -58,7 +58,7 @@ section('hk-init 骨架/物化/幂等/编排');
   ok('templates 物化', fs.existsSync(path.join(ws, '.harness/templates/java/maven-multimodule/build.tmpl')));
   ok('模板使用 AGENTS 命名', fs.existsSync(path.join(ws, '.harness/templates/java/maven-multimodule/root-AGENTS.tmpl')) && !fs.existsSync(path.join(ws, '.harness/templates/java/maven-multimodule/root-CLAUDE.tmpl')));
   ok('新工作区只生成 AGENTS，不生成 CLAUDE', fs.existsSync(path.join(ws, 'AGENTS.md')) && !fs.existsSync(path.join(ws, 'CLAUDE.md')));
-  ok('根 AGENTS 子工程地图带维护标记', (() => { const t = fs.readFileSync(path.join(ws, 'AGENTS.md'), 'utf8'); return t.includes('<!-- hk:sources:begin -->') && t.includes('<!-- hk:sources:end -->'); })());
+  ok('根 AGENTS 子工程地图带维护标记', (() => { const t = fs.readFileSync(path.join(ws, 'AGENTS.md'), 'utf8'); return t.includes('<!-- hk:sources:begin -->') && t.includes('<!-- hk:sources:end -->') && t.includes('Windows 本机'); })());
   ok('assets.mode=local（默认）', readKitJson(ws).assets?.mode === 'local');
   ok('codebase-guide/overview.md 预置骨架', fs.readFileSync(path.join(ws, '.harness/codebase-guide/overview.md'), 'utf8').includes('项目架构总览'));
   ok('specs/_index.md 预置骨架（含跨域流程节）', (() => { const t = fs.readFileSync(path.join(ws, '.harness/specs/_index.md'), 'utf8'); return t.includes('系统能力索引') && t.includes('跨域流程'); })());
@@ -283,7 +283,7 @@ section('hk-doctor 体检');
   await run('hk-init', '--assets init', ws);
   const res = await run('hk-doctor', '', ws);
   ok('体检成功', res.kind === 'success');
-  ok('含资产仓库/角色/init资产/python3 行', res.text.includes('资产仓库') && res.text.includes('角色注册表') && res.text.includes('初始化资产') && res.text.includes('python3'));
+  ok('含资产仓库/角色/init资产/python3 行', res.text.includes('资产仓库') && res.text.includes('角色注册表') && res.text.includes('初始化资产') && res.text.includes('Python 3'));
   ok('含全流程定义与模型映射行', res.text.includes('standard ✅') && res.text.includes('_router ✅') && res.text.includes('模型映射'));
   ok('初始化资产全量对账齐全', res.text.includes('初始化资产：✅') && !res.text.includes('初始化资产：❌'));
   ok('看板契约 7 列 ✅', res.text.includes('看板契约：✅'));
@@ -3163,7 +3163,9 @@ section('env.js：向导环境预检');
   const { checkEnvironment } = await import(path.join(bundleRoot, 'kernel/env.js'));
   const probe = (versions, platform = 'darwin') => checkEnvironment({
     platform,
-    runCommand: async (command) => versions[command] ?? { code: 127, stdout: '', stderr: 'command not found' },
+    runCommand: async (command, args = []) => versions[[command, ...args].join(' ')]
+      ?? versions[command]
+      ?? { code: 127, stdout: '', stderr: 'command not found' },
   });
 
   const all = await probe({
@@ -3189,6 +3191,26 @@ section('env.js：向导环境预检');
   ok('Linux 安装提示', linux.tools.find((t) => t.id === 'git').install.command.includes('apt'));
   const other = await probe({ git: { code: 127, stdout: '' }, python3: { code: 0, stdout: 'Python 3.12' } }, 'aix');
   ok('未知平台回退通用指引', other.tools.find((t) => t.id === 'git').install.url === 'https://git-scm.com/downloads');
+
+  const winPython = await probe({
+    git: { code: 0, stdout: 'git version 2.55.0.windows.3' },
+    python: { code: 0, stdout: 'Python 3.12.4\r\n' },
+  }, 'win32');
+  const winPyTool = winPython.tools.find((t) => t.id === 'python3');
+  ok('Windows 识别 python（不必有 python3）', winPython.allOk === true && winPyTool.command === 'python' && winPyTool.version === 'Python 3.12.4');
+  const winPy = await probe({
+    git: { code: 0, stdout: 'git version 2.55.0.windows.3' },
+    'py -3 --version': { code: 0, stdout: 'Python 3.11.9' },
+  }, 'win32');
+  ok('Windows 回退 py -3', winPy.allOk === true && winPy.tools.find((t) => t.id === 'python3').version === 'Python 3.11.9');
+  const winMissing = await probe({ git: { code: 0, stdout: 'git version 2.55.0' } }, 'win32');
+  const winMissingPy = winMissing.tools.find((t) => t.id === 'python3');
+  ok('Windows 全缺失仍给安装指引与尝试记录', winMissingPy.ok === false && winMissingPy.install.command.includes('winget') && winMissingPy.error.includes('未找到 Python 3'));
+  const py2 = await probe({
+    git: { code: 0, stdout: 'git version 2.44.0' },
+    python3: { code: 0, stdout: 'Python 2.7.18' },
+  });
+  ok('拒绝 Python 2 冒充 Python 3', py2.tools.find((t) => t.id === 'python3').ok === false);
 }
 
 // ---------------------------------------------------------------- 审批材料可见性
@@ -3200,7 +3222,7 @@ section('flows：审批材料必须可见且带文件链接');
   const compile = (name, phase) => {
     const loaded = loadFlow(ws, null, name);
     return compileFlowPrompt(loaded.flow, {
-      task: 't', desc: 'd', artifacts: '.harness/deliverables/t', phase, flowFile: loaded.file,
+      task: 't', desc: 'd', artifacts: '.harness/deliverables/t', phase, flowFile: loaded.file, platform: 'darwin',
     });
   };
   for (const name of ['standard', 'quick', 'bugfix', 'refactor']) {
@@ -3211,6 +3233,13 @@ section('flows：审批材料必须可见且带文件链接');
   }
   const fix = compile('fix');
   ok('fix 质量门要求可见消息+文件链接', fix.includes('可见消息') && fix.includes('bugfix.md'));
+  const winLoaded = loadFlow(ws, null, 'standard');
+  const winPrompt = compileFlowPrompt(winLoaded.flow, {
+    task: 't', desc: 'd', artifacts: '.harness/deliverables/t', phase: 'propose', flowFile: winLoaded.file, platform: 'win32',
+  });
+  ok('Windows 剧本提示 python 回退', winPrompt.includes('本机为 Windows') && winPrompt.includes('py -3'));
+  const macPrompt = compile('standard', 'propose');
+  ok('非 Windows 剧本不注入回退提示', !macPrompt.includes('本机为 Windows'));
   const boot = compile('new');
   ok('bootstrap 定稿要求可见消息+文件链接', boot.includes('可见消息') && boot.includes('proposal.md'));
   const custom = compileFlowPrompt({ name: 'custom', stages: [{ name: 'gt', approval: '确认一下' }] }, {
