@@ -187,6 +187,31 @@ section('hk-fix 直通');
   ok('任务目录已存在 → 拒绝重复', again.kind === 'error');
 }
 
+// ---------------------------------------------------------------- hk-fix 参考材料
+section('hk-fix 参考材料与 hk-new 一致');
+{
+  const ws = mkws();
+  cleanups.push(ws);
+  fake(ws, 'services/backend/.git/HEAD', 'x');
+  fake(ws, 'req.md', '# 修复要求：登录偶发 401');
+  fake(ws, 'docs/proto/home.png', Buffer.from('89504e470d0a1a0a', 'hex'));
+  await run('hk-init', '', ws);
+  const steered = [];
+  const res = await run('hk-fix', 'fix-materials 修复登录偶发 401 --file req.md --file docs/proto', ws, steered);
+  const taskDir = path.join(ws, '.harness/deliverables/fix-materials');
+  ok('fix 参考材料拷入 inputs/ 并生成索引',
+    res.kind === 'success' &&
+    fs.existsSync(path.join(taskDir, 'inputs/req.md')) &&
+    fs.existsSync(path.join(taskDir, 'inputs/proto/home.png')) &&
+    fs.existsSync(path.join(taskDir, 'inputs/INDEX.md')));
+  const bugfix = fs.readFileSync(path.join(taskDir, 'bugfix.md'), 'utf8');
+  ok('bugfix.md 链接参考材料索引并统计图片', bugfix.includes('参考材料') && bugfix.includes('inputs/INDEX.md') && bugfix.includes('2 个文件') && bugfix.includes('图片 1'));
+  ok('fix 剧本要求先读索引并逐张看图', steered.length === 1 && steered[0].includes('inputs/INDEX.md') && steered[0].includes('read_image'));
+  ok('fix 结果提示参考材料已拷入', res.text.includes('参考材料已拷入') && res.text.includes('2 个文件'));
+  const bad = await run('hk-fix', 'fix-bad 描述 --file nope.md', ws, []);
+  ok('fix 材料缺失 → FAIL 且不残留目录', bad.kind === 'error' && !fs.existsSync(path.join(ws, '.harness/deliverables/fix-bad')));
+}
+
 // ---------------------------------------------------------------- hk-archive
 section('hk-archive 归档与预检');
 {
@@ -3258,6 +3283,7 @@ section('client：工作区提醒');
   ok('本机配置 POST 带 workspace query（兼容旧 Host）', clientSrc.includes("fetch(`/harness-kit/local?workspace=${encodeURIComponent(ws.id)}`"));
   ok('新建任务支持多参考材料/目录/本机上传', clientSrc.includes('参考材料（可选，可多选文件 / 图片 / 整个原型目录）') && clientSrc.includes('/harness-kit/stage') && clientSrc.includes('上传文件…'));
   ok('多文件路径带引号传给 /hk-new', clientSrc.includes('quoteArg(r.path)') && clientSrc.includes("` --file ${quoteArg(r.path)}`"));
+  ok('快速修复与需求共用参考材料与文件选择', clientSrc.includes("const refs = modal.refs ?? [];") && clientSrc.includes("`/hk-fix ${name} ${modal.desc.trim()}${files}${base}`") && !clientSrc.includes("(modal.mode ?? 'new') === 'new' && h('div'"));
   ok('分支清单按需加载，不阻塞面板启动', clientSrc.includes("fetch(`/harness-kit/branches?workspace=${encodeURIComponent(ws.id)}`") && clientSrc.includes('loadBranches();'));
   ok('面板加载失败显示错误和重试（不永久转圈）', clientSrc.includes('加载失败：') && clientSrc.includes('请求超时（15s）') && clientSrc.includes("onClick: fetchState }, '重试'"));
   ok('state 不再每次轮询拉分支清单', (() => {

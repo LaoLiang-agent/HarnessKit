@@ -1202,7 +1202,7 @@ window.__ModuleLoader__.load({
           onApply: applySync,
         }),
 
-        // 立项模态（需求 / fix 直通 两种模式；任务名可选，留空由 AI 按描述生成）
+        // 立项模态（需求 / fix 直通 两种模式；任务名、描述、参考材料与开发基线共用）
         modal && h('div', { style: S.overlayBox },
           h('div', {
             style: S.modal,
@@ -1228,7 +1228,7 @@ window.__ModuleLoader__.load({
               h('input', { style: S.input, value: modal.name, autoFocus: true, placeholder: '留空自动起名；仅限英文/数字/-_', onChange: (e) => setModal({ ...modal, name: e.target.value }) })),
             h('div', { style: S.field }, h('label', { style: S.label }, '一句话需求描述'),
               h('input', { style: S.input, value: modal.desc, onChange: (e) => setModal({ ...modal, desc: e.target.value }) })),
-            (modal.mode ?? 'new') === 'new' && h('div', { style: S.field },
+            h('div', { style: S.field },
               h('label', { style: S.label }, '参考材料（可选，可多选文件 / 图片 / 整个原型目录）'),
               h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
                 h('input', {
@@ -1363,11 +1363,11 @@ window.__ModuleLoader__.load({
                 onClick: () => {
                   const mode = modal.mode ?? 'new';
                   const name = modal.name.trim() || '--auto';
-                  const refs = mode === 'new' ? (modal.refs ?? []) : [];
+                  const refs = modal.refs ?? [];
                   const files = refs.map((r) => ` --file ${quoteArg(r.path)}`).join('');
                   const basePairs = Object.entries(modal.base ?? {}).filter(([, b]) => (b ?? '').trim()).map(([r, b]) => `${r}:${b.trim()}`);
                   const base = basePairs.length > 0 ? ` --base ${basePairs.join(',')}` : '';
-                  runFresh(mode === 'fix' ? `/hk-fix ${name} ${modal.desc.trim()}${base}` : `/hk-new ${name} ${modal.desc.trim()}${files}${base}`);
+                  runFresh(mode === 'fix' ? `/hk-fix ${name} ${modal.desc.trim()}${files}${base}` : `/hk-new ${name} ${modal.desc.trim()}${files}${base}`);
                   uploadBatch.current = null;
                   setModal(null);
                   setBrowse(null);

@@ -347,7 +347,14 @@ async function hkFix({ agent, rawInput }) {
   const desc = (flags.auto ? words : descParts).join(' ') || '（未提供描述，PM 须先向人反问澄清）';
   const autoNamed = !!flags.auto;
   if (autoNamed) task = autoTaskName(ws, desc);
-  if (!task || !TASK_NAME_RE.test(task)) return err('用法：/hk-fix [任务名] <一句话描述> [--full|--light] [--auto]（任务名限英文/数字/-_；留空或 --auto 按描述自动生成）');
+  if (!task || !TASK_NAME_RE.test(task)) return err('用法：/hk-fix [任务名] <一句话描述> [--file <文件或目录>]... [--full|--light] [--auto]（任务名限英文/数字/-_；留空或 --auto 按描述自动生成；可重复 --file 引用多个文件/原型目录）');
+  const fileFlags = flags.file === undefined
+    ? []
+    : (Array.isArray(flags.file) ? flags.file : [flags.file]);
+  const materialRefs = fileFlags.filter((v) => typeof v === 'string' && v.trim());
+  if (materialRefs.length !== fileFlags.length) {
+    return err('--file 需要一个文件或目录路径；引用多个材料时重复写 --file（目录会递归拷入任务 inputs/）。');
+  }
   // 先清旧决策，避免本次命令在更早的校验处失败时，面板误用上次的决策点。
   clearDecision(ws, task);
 
@@ -359,11 +366,29 @@ async function hkFix({ agent, rawInput }) {
     fs.mkdirSync(taskDir, { recursive: true });
   }
 
+  // Reference materials: fix 与需求共用同一套 inputs/ 拷贝与索引逻辑。
+  cleanupStages(ws);
+  let materials = { files: [], totalBytes: 0, indexRel: null, imageCount: 0 };
+  try {
+    materials = copyMaterials({ cwd: ws, taskDir, task, refs: materialRefs });
+  } catch (cause) {
+    fs.rmSync(taskDir, { recursive: true, force: true });
+    return err(cause.message);
+  }
+  const materialSummary = materials.indexRel
+    ? `[inputs/INDEX.md](.harness/deliverables/${task}/${materials.indexRel})（${materials.files.length} 个文件${materials.imageCount ? `，图片 ${materials.imageCount} 张` : ''}）`
+    : '（无）';
+
   // scaffold bugfix.md from the pack template
   const tplPath = path.join(packDir(kit), 'templates', 'bugfix.md');
   const tpl = fs.existsSync(tplPath) ? fs.readFileSync(tplPath, 'utf8') : '# Bugfix：{{task}}\n\n## 问题描述\n{{desc}}\n\n## 质量门\n\n## R0\n- 质量门裁决：\n';
   const date = new Date().toISOString().slice(0, 10);
-  let doc = tpl.replaceAll('{{task}}', task).replaceAll('{{desc}}', desc).replaceAll('{{date}}', date);
+  let doc = tpl.replaceAll('{{task}}', task).replaceAll('{{desc}}', desc).replaceAll('{{date}}', date)
+    .replaceAll('{{file}}', materialSummary)
+    .replaceAll('{{files}}', materialSummary);
+  if (materials.indexRel && !doc.includes(materialSummary)) {
+    doc += `\n\n## 参考材料\n\n${materialSummary}\n`;
+  }
   const preVerdict = flags.full ? '--full' : flags.light ? '轻量' : null;
   if (preVerdict) doc = doc.replace(/质量门裁决：[^\n]*/, `质量门裁决：${preVerdict}（调用时预声明）`);
   fs.writeFileSync(path.join(taskDir, 'bugfix.md'), doc, 'utf8');
@@ -405,13 +430,22 @@ async function hkFix({ agent, rawInput }) {
     desc,
     flowFile: loaded.file,
     artifacts: `.harness/deliverables/${task}/`,
+    materials: materialSummary,
     roleSections: [
       pm ? `### PM 角色（你立即切换到此身份）\n\n${pm.body}` : '（缺 project-manager 角色定义，按通用 PM 职责执行）',
       '',
       '### Worker 角色（派发时逐个读取并内嵌）',
       workerRefs,
     ].join('\n'),
-    rules: [readCoreRules(kit), wtNotice, mirrorNotice, TE_NOTICE].filter(Boolean).join('\n\n'),
+    rules: [
+      readCoreRules(kit),
+      materials.indexRel
+        ? '参考材料纪律：先读 `inputs/INDEX.md`；文本/代码/原型入口页读全文，图片必须用 `read_image` 逐张查看；把页面结构、交互、字段、状态和验收点写进 bugfix.md，禁止只写“见附件”。'
+        : '',
+      wtNotice,
+      mirrorNotice,
+      TE_NOTICE,
+    ].filter(Boolean).join('\n\n'),
     dispatchSection: dispatchSection(kit, wctx.modelRows, wctx.localModels),
   });
 
@@ -424,7 +458,10 @@ async function hkFix({ agent, rawInput }) {
   bindCurrentSession(ws, task, agent);
   await claimCurrentUser(ws, task);
   const wtSummary = wt.assigned.length > 0 ? `\n- 工作区分配：${wt.assigned.map((w) => `${w.source} → ${w.placement === 'main' ? '主工作树' : w.placement}${w.branch ? `（\`${w.branch}\` ← \`${w.base}\`）` : ''}`).join('；')}` : '';
-  return ok(`fix 任务 **${task}** 已启动：\n- 活目录 \`.harness/deliverables/${task}/bugfix.md\` 已生成${autoNamed ? '\n- 任务名由描述自动生成；如需更名请现在告诉我' : ''}\n- 看板已登记（PENDING，profile=${fixProfile}）\n- 执行剧本已提交给 PM（本会话），从「分支准备」阶段开始${wtSummary}${preVerdict ? `\n- 质量门已预声明：${preVerdict}` : '\n- 质量门将由 PM 评估后交你裁决（裁决后 PM 须把看板 profile 改写为 fix-full / fix-light）'}`);
+  const materialNote = materials.indexRel
+    ? `\n- 参考材料已拷入：\`inputs/\`（${materials.files.length} 个文件${materials.imageCount ? `，其中图片 ${materials.imageCount} 张` : ''}），索引见 \`inputs/INDEX.md\``
+    : '';
+  return ok(`fix 任务 **${task}** 已启动：\n- 活目录 \`.harness/deliverables/${task}/bugfix.md\` 已生成${autoNamed ? '\n- 任务名由描述自动生成；如需更名请现在告诉我' : ''}${materialNote}\n- 看板已登记（PENDING，profile=${fixProfile}）\n- 执行剧本已提交给 PM（本会话），从「分支准备」阶段开始${wtSummary}${preVerdict ? `\n- 质量门已预声明：${preVerdict}` : '\n- 质量门将由 PM 评估后交你裁决（裁决后 PM 须把看板 profile 改写为 fix-full / fix-light）'}`);
 }
 
 // ------------------------------------------------------------------ /hk-new
@@ -1529,7 +1566,7 @@ export function registerCommands(ctx) {
     { name: 'hk', description: 'Harness Kit 统一入口：init / task / close / doctor', hint: '[init|task|close|doctor] …', handler: hkUmbrella },
     { name: 'hk-setup', description: '收集代码仓库并登记 kit.json（--add <url> [--name n] [--path p] [--role r] [--branch b]）', hint: '[--add <git-url> …]', handler: hkSetup },
     { name: 'hk-init', description: '初始化 .harness 骨架/资产仓库绑定/脚本模板物化，并编排子工程文档与 CodeGraph 索引生成（幂等）', hint: '[--assets <url|init|local>] [--branch <分支>]', handler: hkInit },
-    { name: 'hk-fix', description: '启动轻量 fix 直通任务：脚手架 + PM 编排剧本', hint: '[任务名] <一句话描述> [--base <仓:分支,…>] [--full|--light] [--auto]', handler: hkFix },
+    { name: 'hk-fix', description: '启动轻量 fix 直通任务：脚手架 + PM 编排剧本', hint: '[任务名] <一句话描述> [--file <文件或目录>]... [--base <仓:分支,…>] [--full|--light] [--auto]', handler: hkFix },
     { name: 'hk-new', description: '启动全流程任务（Bootstrap）：proposal 脚手架 + 需求澄清/profile 判定/定稿编排', hint: '[任务名] <需求描述> [--file <文件或目录>]... [--base <仓:分支,…>] [--auto]', handler: hkNew },
     { name: 'hk-propose', description: '执行 propose 方案阶段（BA→SA→RR→审批1，按 proposal profile）', hint: '[任务名] [--base <仓:分支,…>]', handler: hkPropose },
     { name: 'hk-apply', description: '执行 apply 实施阶段（Dev→CR→TE→审批2；含就绪预检与续接）', hint: '[任务名] [反馈]', handler: hkApply },
