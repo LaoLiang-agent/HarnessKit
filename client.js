@@ -518,6 +518,17 @@ window.__ModuleLoader__.load({
         }
         setShowUpdate(false);
       };
+      // 新版本弹窗：每个版本只弹一次（横幅仍按原逻辑常驻到「知道了」）。
+      const [updateModal, setUpdateModal] = useState(false);
+      useEffect(() => {
+        if (!updateInfo?.updateAvailable || !updateInfo.latest) return;
+        const key = `harness-kit.updateModalShown.${updateInfo.latest}`;
+        try {
+          if (localStorage.getItem(key)) return;
+          localStorage.setItem(key, new Date().toISOString());
+        } catch { /* 无痕模式：本次会话弹一次即可 */ }
+        setUpdateModal(true);
+      }, [updateInfo?.updateAvailable, updateInfo?.latest]);
 
       const workspaces = data?.workspaces ?? [];
       // 解析顺序：显式选择 > 记忆的上次工作区 > 列表第一个（记忆值已从列表移除时自然回落）
@@ -1463,6 +1474,22 @@ window.__ModuleLoader__.load({
                   }).catch((e) => toast(e.message, false)).finally(() => setBusy(false));
                 },
               }, `认领 ${claimModal.selected.size} 个任务`)))),
+        // 新版本弹窗：每个版本只弹一次（左上角横幅仍保留，直到「知道了」）。
+        updateModal && updateInfo?.updateAvailable && h('div', { style: S.overlayBox },
+          h('div', { style: { ...S.modal, width: 420, textAlign: 'center' }, onClick: (e) => e.stopPropagation() },
+            h('div', { style: { fontSize: 32, marginBottom: 8 } }, '⬆️'),
+            h('div', { style: { ...S.hTitle, marginBottom: 6 } }, 'Harness Kit 有新版本'),
+            h('div', { style: { fontSize: 13, marginBottom: 4 } },
+              `${updateInfo.latest} 可用（当前 ${updateInfo.current}）`),
+            h('div', { style: { fontSize: 12, color: V.sub, marginBottom: 14, lineHeight: 1.6 } },
+              '到 Plugins → Harness Kit → Update 一键更新；更新后重启 DSH 生效。'),
+            h('div', { style: { display: 'flex', gap: 8, justifyContent: 'center' } },
+              h('a', {
+                href: 'https://github.com/LaoLiang-agent/HarnessKit/releases',
+                target: '_blank', rel: 'noreferrer',
+                style: { ...S.btn(false), textDecoration: 'none', display: 'inline-flex', alignItems: 'center' },
+              }, '查看更新说明'),
+              h('button', { style: S.btn(false, true), onClick: () => setUpdateModal(false) }, '知道了')))),
         // Toast
         h('div', { style: S.toastWrap },
           toasts.map((tst) => h('div', {

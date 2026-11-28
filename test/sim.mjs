@@ -276,7 +276,12 @@ section('成员名门禁与分片写入');
     const at = client.indexOf('/harness-kit/member-avatar');
     return at > 0 && !client.slice(at, at + 800).includes('.then((r) => r.json())');
   })());
-  ok('认领弹窗只在确认后记忆', client.includes('dismissClaimModal(true)') && !client.includes('localStorage.setItem(key, new Date().toISOString());'));
+  ok('认领弹窗只在确认后记忆', (() => {
+    const start = client.indexOf('认领迁移（②）');
+    const end = client.indexOf('const dismissClaimModal');
+    const effect = start > 0 && end > start ? client.slice(start, end) : '';
+    return client.includes('dismissClaimModal(true)') && effect.length > 0 && !effect.includes('localStorage.setItem');
+  })());
 }
 
 section('hk-archive 归档与预检');
@@ -3491,6 +3496,7 @@ section('client：工作区提醒');
   ok('提醒条复用面板 attention 接口', clientSrc.includes("fetch('/harness-kit/state')"));
   ok('模型映射含推理等级选择（默认 low 逻辑）', clientSrc.includes('reasoning_effort') && clientSrc.includes('推理等级') && clientSrc.includes("e.id === 'low'"));
   ok('插件更新检查入口与提示', clientSrc.includes('/harness-kit/update-check') && clientSrc.includes('Harness Kit 有新版本') && clientSrc.includes('插件版本'));
+  ok('新版本弹窗每版本只提示一次', clientSrc.includes('harness-kit.updateModalShown.') && clientSrc.includes('updateModal') && clientSrc.includes('到 Plugins → Harness Kit → Update 一键更新'));
   ok('手动检查更新有加载与 toast 反馈', clientSrc.includes('onCheckUpdate({ notify: true })') && clientSrc.includes("updateChecking ? '检查中…'"));
   ok('新建工作区分支必填', clientSrc.includes("s.url.trim() && !s.branch.trim()") && clientSrc.includes('分支为空时不会创建并克隆子工程'));
   ok('新建任务弹窗不因点击遮罩关闭', (() => {
