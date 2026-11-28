@@ -168,6 +168,8 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
     const events = (snap.events ?? []).filter((e) => !Number.isFinite(Number(e?.seq)) || Number(e.seq) >= inherited);
     const usage = emptyUsage();
     let hasUsage = false;
+    // 供应商是否上报过缓存字段：区分「命中率 0%」与「根本不上报缓存」。
+    let cacheReported = false;
     let provider = null;
     let model = null;
     let effort = null;
@@ -199,6 +201,8 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
         if (!provider && src?.provider) provider = src.provider;
         if (!model && src?.model) model = src.model;
         if (addUsage(usage, e?.data?.usage)) hasUsage = true;
+        const u = e?.data?.usage;
+        if (u && (Number.isFinite(Number(u.cacheReadTokens)) || Number.isFinite(Number(u.cacheWriteTokens)))) cacheReported = true;
       } else if (type === 'turn/start') {
         const turn = e?.data?.turn;
         if (Number.isFinite(Number(turn)) && Number.isFinite(time)) turnStart.set(Number(turn), time);
@@ -243,6 +247,14 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
       cacheWriteTokens: hasUsage ? usage.cacheWriteTokens : null,
       reasoningTokens: hasUsage ? usage.reasoningTokens : null,
       totalTokens: hasUsage ? usage.inputTokens + usage.outputTokens : null,
+      // 输入按缓存拆分（DSH 口径，真实归档数据验证）：inputTokens 本身就是未缓存输入
+      // （cache miss），cacheReadTokens 是另计的缓存命中，两者相加才是总输入。
+      // 命中率 = 缓存读取 ÷（未缓存输入 + 缓存读取）。
+      uncachedInputTokens: hasUsage ? usage.inputTokens : null,
+      cacheReported: hasUsage ? cacheReported : null,
+      cacheHitRate: hasUsage && cacheReported && (usage.inputTokens + usage.cacheReadTokens) > 0
+        ? usage.cacheReadTokens / (usage.inputTokens + usage.cacheReadTokens)
+        : null,
       toolCalls,
       toolFailures,
       activeDurationMs,
@@ -267,16 +279,24 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
 
 function totalOf(agents) {
   const sum = (key) => agents.reduce((n, a) => n + (typeof a[key] === 'number' ? a[key] : 0), 0);
+  const inputTokens = sum('inputTokens');
+  const cacheReadTokens = sum('cacheReadTokens');
+  const cacheReported = agents.some((a) => a.cacheReported === true);
   return {
     agents: agents.length,
     turns: sum('turns'),
     steps: sum('steps'),
-    inputTokens: sum('inputTokens'),
+    inputTokens,
     outputTokens: sum('outputTokens'),
-    cacheReadTokens: sum('cacheReadTokens'),
+    cacheReadTokens,
     cacheWriteTokens: sum('cacheWriteTokens'),
     reasoningTokens: sum('reasoningTokens'),
     totalTokens: sum('totalTokens'),
+    uncachedInputTokens: sum('uncachedInputTokens'),
+    cacheReported,
+    cacheHitRate: cacheReported && (inputTokens + cacheReadTokens) > 0
+      ? cacheReadTokens / (inputTokens + cacheReadTokens)
+      : null,
     toolCalls: sum('toolCalls'),
     toolFailures: sum('toolFailures'),
     activeDurationMs: sum('activeDurationMs'),

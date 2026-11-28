@@ -322,10 +322,27 @@ window.__ModuleLoader__.load({
         note && h('div', { style: { marginTop: 4, fontSize: 11, color: V.sub } }, note));
     }
 
+    // token 展示辅助（DSH 口径）：inputTokens 即未缓存输入，cacheReadTokens 另计；
+    // 命中率 = 缓存读取 ÷（未缓存输入 + 缓存读取）。兼容旧归档快照（现场推导）。
+    const tokenBreakdown = (x) => {
+      const input = typeof x?.inputTokens === 'number' ? x.inputTokens : null;
+      const cacheRead = typeof x?.cacheReadTokens === 'number' ? x.cacheReadTokens : null;
+      const uncached = typeof x?.uncachedInputTokens === 'number' ? x.uncachedInputTokens : input;
+      // 命中率依附于输入拆分：没有「未缓存输入」指标（输入缺失）时，命中率同样显示 —。
+      const rate = uncached == null
+        ? null
+        : (typeof x?.cacheHitRate === 'number'
+          ? x.cacheHitRate
+          : (cacheRead != null && cacheRead > 0 && (input + cacheRead) > 0 ? cacheRead / (input + cacheRead) : null));
+      return { uncached, cacheRead, output: typeof x?.outputTokens === 'number' ? x.outputTokens : null, rate };
+    };
+    const pct = (r) => (typeof r === 'number' ? `${(r * 100).toFixed(1)}%` : '—');
+
     // 运行记录摘要：卡片里只留一行，完整表格进弹窗，避免长任务把卡片撑长。
     function insightSummary(d) {
       const n = (x) => (typeof x === 'number' ? x.toLocaleString() : '—');
-      return `覆盖率 ${d.coverage}${d.source === 'archive' ? ' · 归档快照' : ''} · ${d.totals?.agents ?? 0} 个 Agent · ${n(d.totals?.totalTokens)} tokens · ${Math.round((d.totals?.activeDurationMs || 0) / 1000)}s`;
+      const tb = tokenBreakdown(d.totals ?? {});
+      return `覆盖率 ${d.coverage}${d.source === 'archive' ? ' · 归档快照' : ''} · ${d.totals?.agents ?? 0} 个 Agent · ${n(d.totals?.totalTokens)} tokens${tb.rate != null ? ` · 缓存命中率 ${pct(tb.rate)}` : ''} · ${Math.round((d.totals?.activeDurationMs || 0) / 1000)}s`;
     }
 
     // 运行记录：公共视图，活动任务弹窗与历史任务弹窗共用。
@@ -345,13 +362,19 @@ window.__ModuleLoader__.load({
         h('div', { style: { fontSize: 11, color: d.coverage === 'complete' ? V.ok : V.warn, margin: '4px 0' } },
           insightSummary(d)),
         h('table', { style: S.table },
-          h('thead', null, h('tr', null, ['Agent', '模型', '轮次', 'tokens', '耗时'].map((x) => h('th', { key: x, style: { ...S.th, position: 'sticky', top: 0, background: V.bg, zIndex: 1 } }, x)))),
-          h('tbody', null, (d.agents ?? []).map((a) => h('tr', { key: a.label },
-            h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, a.label),
-            h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, `${a.provider || '—'}/${a.model || '—'}${a.reasoningEffort ? ` · ${a.reasoningEffort}` : ''}`),
-            h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, n(a.turns)),
-            h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, n(a.totalTokens)),
-            h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, `${Math.round((a.activeDurationMs || 0) / 1000)}s`))))),
+          h('thead', null, h('tr', null, ['Agent', '模型', '轮次', '未缓存输入', '缓存读取', '输出', '缓存命中率', '耗时'].map((x) => h('th', { key: x, style: { ...S.th, position: 'sticky', top: 0, background: V.bg, zIndex: 1 } }, x)))),
+          h('tbody', null, (d.agents ?? []).map((a) => {
+            const tb = tokenBreakdown(a);
+            return h('tr', { key: a.label },
+              h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, a.label),
+              h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, `${a.provider || '—'}/${a.model || '—'}${a.reasoningEffort ? ` · ${a.reasoningEffort}` : ''}`),
+              h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, n(a.turns)),
+              h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, n(tb.uncached)),
+              h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, n(tb.cacheRead)),
+              h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, n(tb.output)),
+              h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, pct(tb.rate)),
+              h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, `${Math.round((a.activeDurationMs || 0) / 1000)}s`));
+          }))),
         (d.notes ?? []).length > 0 && h('div', { style: { fontSize: 11, color: V.sub, marginTop: 4 } }, d.notes.join('；')));
     }
 
@@ -1088,18 +1111,21 @@ window.__ModuleLoader__.load({
         return h('div', { key: t.task, style: S.card, onClick: () => setExpanded((s) => { const n = new Set(s); n.has(t.task) ? n.delete(t.task) : n.add(t.task); return n; }) },
           h('div', { style: S.cardTitle },
             t.task,
-            t.profile && t.profile !== '—' && h('span', { style: S.capsule }, t.profile),
-            t.claimer && (t.ownerSlug && ws.avatars?.[t.ownerSlug]
-              ? h('img', {
-                  src: `/harness-kit/member-avatar?workspace=${encodeURIComponent(ws.id)}&slug=${encodeURIComponent(t.ownerSlug)}&v=${ws.avatars[t.ownerSlug].v}`,
-                  title: `认领人：${t.claimer}（${t.ownerSlug}）`,
-                  style: { width: 18, height: 18, borderRadius: '50%', objectFit: 'cover', flexShrink: 0 },
-                })
-              : h('span', { style: S.avatar, title: `认领人：${t.claimer}${t.ownerSlug ? `（${t.ownerSlug}）` : ''}` }, t.claimer.slice(0, 1).toUpperCase()))),
+            t.profile && t.profile !== '—' && h('span', { style: S.capsule }, t.profile)),
           h('div', { style: S.statusLine },
             t.status === 'AWAITING_ARCHIVE' ? '已完成' : cur ? `${cur.kind === 'approval' ? '⛔ ' : ''}${stageLabel(cur.name)}` : '—',
             ' · ', relDay(t.updated),
-            t.claimer ? ` · ${t.claimer}` : '',
+            // 头像放在认领人名字前：有头像用头像，无头像用名首字母
+            t.claimer && h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 3, marginLeft: 4, verticalAlign: 'middle' } },
+              '·',
+              t.ownerSlug && ws.avatars?.[t.ownerSlug]
+                ? h('img', {
+                    src: `/harness-kit/member-avatar?workspace=${encodeURIComponent(ws.id)}&slug=${encodeURIComponent(t.ownerSlug)}&v=${ws.avatars[t.ownerSlug].v}`,
+                    title: `认领人：${t.claimer}（${t.ownerSlug}）`,
+                    style: { width: 14, height: 14, borderRadius: '50%', objectFit: 'cover', flexShrink: 0 },
+                  })
+                : h('span', { style: { ...S.avatar, width: 14, height: 14, fontSize: 9 }, title: `认领人：${t.claimer}${t.ownerSlug ? `（${t.ownerSlug}）` : ''}` }, t.claimer.slice(0, 1).toUpperCase()),
+              t.claimer),
             // M2：slot 开发的任务打槽位标记（主树任务不打，保持默认形态干净）
             (() => {
               const w = t.workspace && Object.values(t.workspace).find((x) => x.placement !== 'main');
