@@ -77,6 +77,16 @@ export function compileFlowPrompt(flow, context) {
   if (context.roleSections) {
     parts.push('', '## 角色定义', context.roleSections);
   }
+  if (context.workerDiscipline) {
+    parts.push(
+      '',
+      '## Worker 工具纪律（派发时必须原样内嵌）',
+      '',
+      '> 下面这份纪律是给 **Worker** 的，不是给你的。每次用 subagent 派发 Worker 时，把本节正文（不含本节标题与这段引用）**原样追加到 prompt 末尾**；不要改写、压缩或摘要。',
+      '',
+      context.workerDiscipline,
+    );
+  }
   if (context.rules) {
     parts.push('', '## 运行时纪律（必须遵守）', context.rules);
   }

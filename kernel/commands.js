@@ -8,7 +8,7 @@ import { wsRoot, readKit, writeKit, defaultKit, harnessDir, packDir, protectedSo
 import { runGit, run } from './exec.js';
 import { runPython } from './python.js';
 import { steer } from './steer.js';
-import { resolveRole, listRoles, readCoreRules } from './roles.js';
+import { resolveRole, listRoles, readCoreRules, readToolDiscipline } from './roles.js';
 import { loadFlow, compileFlowPrompt } from './flows.js';
 import { activeTasks, taskIsPlanning } from './state.js';
 import { assetsLayout, syncAssets } from './sync.js';
@@ -324,6 +324,7 @@ async function hkInit({ agent, rawInput }) {
         flowFile: loaded.file,
         artifacts: '各子工程（生成清单见 .harness/.logs/workflow/harness-init-plan.json）',
         roleSections: pm ? `### PM 角色（你立即切换到此身份）\n\n${pm.body}` : undefined,
+        workerDiscipline: readToolDiscipline(kit),
         rules: readCoreRules(kit),
       });
       steer(agent, prompt);
@@ -450,6 +451,7 @@ async function hkFix({ agent, rawInput }) {
       mirrorNotice,
       TE_NOTICE,
     ].filter(Boolean).join('\n\n'),
+    workerDiscipline: readToolDiscipline(kit),
     dispatchSection: dispatchSection(kit, wctx.modelRows, wctx.localModels),
   });
 
@@ -579,6 +581,7 @@ async function hkNew({ agent, rawInput }) {
       '### Profile 路由表（逐条对照 when 条件判定）',
       router ? `\`\`\`yaml\n${fs.readFileSync(router.file, 'utf8').trim()}\n\`\`\`` : '（缺 flows/_router.yml：按默认 standard 处理，并在汇报中注明）',
     ].join('\n'),
+    workerDiscipline: readToolDiscipline(kit),
     rules: [
       readCoreRules(kit),
       materials.indexRel
@@ -636,6 +639,7 @@ async function hkPropose({ agent, rawInput }) {
       wctx.refs,
     ].join('\n'),
     rules: [readCoreRules(kit), mirrorNotice].filter(Boolean).join('\n\n'),
+    workerDiscipline: readToolDiscipline(kit),
     dispatchSection: dispatchSection(kit, wctx.modelRows, wctx.localModels),
   });
 
@@ -722,6 +726,7 @@ async function hkApply({ agent, rawInput }) {
       wctx.refs,
     ].join('\n'),
     rules: [readCoreRules(kit), wtNotice, TE_NOTICE].filter(Boolean).join('\n\n'),
+    workerDiscipline: readToolDiscipline(kit),
     dispatchSection: dispatchSection(kit, wctx.modelRows, wctx.localModels),
   });
 

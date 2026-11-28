@@ -458,6 +458,12 @@ section('hk-new Bootstrap 脚手架');
   ok('看板登记 PENDING（7 列契约）', (() => { const t = fs.readFileSync(path.join(ws, '.harness/tasks/tester/board.md'), 'utf8'); return t.includes('| device-onboard | PENDING |') && t.includes('| 任务名 | 状态 | Profile | Apply进度 | 分支 | 上次活动 | 续接提示 |') && t.includes('状态机'); })());
   ok('steer bootstrap 剧本（路由表/反问/定稿）', steered.length === 1 && steered[0].includes('路由表') && steered[0].includes('ask_user_question'));
   ok('steer 指向参考材料索引并提示看图', steered[0].includes('inputs/INDEX.md') && steered[0].includes('read_image'));
+  ok('steer 内嵌 Worker 工具纪律（含派发时必须原样内嵌）',
+    steered[0].includes('## Worker 工具纪律（派发时必须原样内嵌）') &&
+    steered[0].includes('原样追加到 prompt 末尾') &&
+    steered[0].includes('wait_ready.py') &&
+    steered[0].includes('禁止裸 `| head -N`'));
+  ok('Worker 工具纪律排在 PM 运行时纪律之前', steered[0].indexOf('## Worker 工具纪律') < steered[0].indexOf('## 运行时纪律'));
   const dup = await run('hk-new', 'device-onboard 重复', ws, []);
   ok('任务目录已存在 → 拒绝重复', dup.kind === 'error');
   const badFile = await run('hk-new', 't-x 描述 --file nope.md', ws, []);
@@ -570,6 +576,7 @@ section('全流程 propose/apply/archive');
     steered[steered.length - 1].includes('就绪评审') &&
     !steered[steered.length - 1].includes('### 阶段 5') &&
     steered[steered.length - 1].includes('模型路由'));
+  ok('propose 剧本同样内嵌 Worker 工具纪律', steered[steered.length - 1].includes('## Worker 工具纪律（派发时必须原样内嵌）'));
   ok('看板转 IN_PROGRESS', fs.readFileSync(path.join(ws, '.harness/tasks/tester/board.md'), 'utf8').includes('| feat-x | IN_PROGRESS |'));
   // 模拟 PM 维护看板：补 Profile/分支列，验证后续状态迁移保留这些列
   {
@@ -593,6 +600,7 @@ section('全流程 propose/apply/archive');
   ok('apply 剧本只含 apply 阶段（Dev/CR/TE）',
     steered[steered.length - 1].includes('代码审查') &&
     !steered[steered.length - 1].includes('需求分析'));
+  ok('apply 剧本同样内嵌 Worker 工具纪律', steered[steered.length - 1].includes('## Worker 工具纪律（派发时必须原样内嵌）'));
   ok('审批 1 已记录 → 红线解锁源码区', !exec('edit', { file_path: 'services/backend/src/A.java' }));
 
   // archive requires test-report PASS

@@ -65,3 +65,12 @@ export function readCoreRules(kit) {
   const file = path.join(packDir(kit), 'rules', 'core.md');
   return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim() : '';
 }
+
+/**
+ * Read the worker-facing tool execution discipline, when present.
+ * core.md is Lead-only; this file is inlined into every worker dispatch prompt.
+ */
+export function readToolDiscipline(kit) {
+  const file = path.join(packDir(kit), 'rules', 'tool-discipline.md');
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim() : '';
+}
