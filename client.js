@@ -322,6 +322,16 @@ window.__ModuleLoader__.load({
         note && h('div', { style: { marginTop: 4, fontSize: 11, color: V.sub } }, note));
     }
 
+    // 时长：<60s 用秒，<60m 用分，否则小时。墙上时间 - 活跃时间 = 等待（人/子代理）
+    const dur = (ms) => {
+      if (typeof ms !== 'number' || !(ms > 0)) return '—';
+      const s = ms / 1000;
+      if (s < 60) return `${Math.round(s)}s`;
+      const m = s / 60;
+      if (m < 60) return `${m < 10 ? m.toFixed(1) : Math.round(m)}m`;
+      return `${(m / 60).toFixed(1)}h`;
+    };
+
     // token 展示辅助（DSH 口径）：inputTokens 即未缓存输入，cacheReadTokens 另计；
     // 命中率 = 缓存读取 ÷（未缓存输入 + 缓存读取）。兼容旧归档快照（现场推导）。
     const tokenBreakdown = (x) => {
@@ -338,11 +348,77 @@ window.__ModuleLoader__.load({
     };
     const pct = (r) => (typeof r === 'number' ? `${(r * 100).toFixed(1)}%` : '—');
 
+    // 上下文成本诊断（只读）：阈值按 DSH compaction-basic 默认公式估算
+    // floor(min(W×ratio, W−O−64K))。峰值贴阈值 = 上下文一路顶到上限，每步都在重发全量历史。
+    function contextCostCard(d) {
+      const t = d.totals ?? {};
+      const n = (x) => (typeof x === 'number' ? x.toLocaleString() : '—');
+      // 大数折成「万/亿」，一眼能读
+      const big = (x) => {
+        if (typeof x !== 'number') return '—';
+        if (x >= 1e8) return `${(x / 1e8).toFixed(2)} 亿`;
+        if (x >= 1e4) return `${(x / 1e4).toFixed(1)} 万`;
+        return x.toLocaleString();
+      };
+      const peak = typeof t.peakContextTokens === 'number' ? t.peakContextTokens : null;
+      const avg = typeof t.avgContextTokens === 'number' ? t.avgContextTokens : null;
+      const steps = typeof t.contextSteps === 'number' ? t.contextSteps : null;
+      const route = t.route ?? null;
+      const dsh = typeof route?.compactionThreshold === 'number' ? route.compactionThreshold : null;
+      if (peak == null && dsh == null) return null;
+      // 参照系统一用 HK 自己的预算：面板要回答「我们的策略有没有守住」，不是 DSH 的阈值。
+      // 只有老快照没记预算时才退回 DSH 阈值。
+      const budget = typeof t.contextBudgetTokens === 'number' ? t.contextBudgetTokens : null;
+      const ref = budget ?? dsh;
+      const win = typeof route?.contextWindow === 'number' ? route.contextWindow : null;
+      const overCount = typeof t.contextOverBudgetSteps === 'number' ? t.contextOverBudgetSteps
+        : (typeof t.contextOverWarnSteps === 'number' ? t.contextOverWarnSteps : null);
+      const overRatio = overCount != null && steps ? overCount / steps : null;
+      const peakRatio = ref && peak != null ? peak / ref : null;
+      const totalInput = (typeof t.uncachedInputTokens === 'number' ? t.uncachedInputTokens : 0)
+        + (typeof t.cacheReadTokens === 'number' ? t.cacheReadTokens : 0);
+      const meta = ref != null
+        ? `${budget != null ? '预算' : 'DSH 阈值'} ${n(ref)}${win ? `（窗口的 ${pct(ref / win)}）` : ''}`
+        : '阈值未知（会话未记录上下文窗口）';
+      const main = [
+        peak != null ? `峰值 ${n(peak)}` : '',
+        avg != null ? `平均 ${n(avg)}` : '',
+        totalInput > 0 ? `输入合计 ${big(totalInput)}` : '',
+      ].filter(Boolean).join(' · ');
+      // 进度条 = 超预算步数占比（压缩策略的效果）；老快照退回峰值/参照系
+      const ratio = overRatio ?? peakRatio;
+      const level = ratio == null ? V.sub : ratio >= 0.5 ? V.err : ratio > 0.2 ? V.warn : V.ok;
+      const sub = [];
+      if (overCount != null && steps) {
+        sub.push(`${budget != null ? '超预算' : '超 30 万'} ${overCount}/${steps} 步${overRatio != null ? `（${pct(overRatio)}）` : ''}`);
+      }
+      const cp = d.compaction;
+      const cpAt = cp?.at ? new Date(cp.at) : null;
+      if (cpAt && !Number.isNaN(cpAt.getTime())) {
+        const pad = (x) => String(x).padStart(2, '0');
+        const when = `${cpAt.getMonth() + 1}-${cpAt.getDate()} ${pad(cpAt.getHours())}:${pad(cpAt.getMinutes())}`;
+        const count = typeof cp.count === 'number' ? cp.count : null;
+        sub.push(count != null && count > 1
+          ? `压缩 ${count} 次 · 累计折叠 ${big(cp.totalFolded)}（最近 ${when} ${big(cp.folded)}）`
+          : `最近压缩 ${when} · 折叠 ${big(cp.folded)}`);
+      }
+      // 只有真的贴着 DSH 触发点才提示：说明这次是 DSH 兜的底，HK 没赶上
+      const hitDsh = budget != null && dsh != null && peak != null && peak >= dsh * 0.95;
+      return h('div', { style: { marginTop: 6, padding: '6px 8px', border: `1px solid ${V.border}`, borderRadius: 6, background: V.surface } },
+        h('div', { style: { fontSize: 11, color: V.sub } }, `上下文成本 · ${meta}`),
+        h('div', { style: { fontSize: 11, marginTop: 4, color: level } }, main),
+        ratio != null && h('div', { style: { height: 6, borderRadius: 3, background: V.fieldBg, marginTop: 4, overflow: 'hidden' } },
+          h('div', { style: { height: '100%', width: `${Math.min(100, ratio * 100)}%`, background: level } })),
+        sub.length > 0 && h('div', { style: { fontSize: 11, color: V.sub, marginTop: 4 } }, sub.join(' · ')),
+        hitDsh && h('div', { style: { fontSize: 11, color: V.warn, marginTop: 4 } },
+          `峰值已触及 DSH 自动压缩点 ${n(dsh)}：这次是 DSH 兜的底，HK 没赶上。`));
+    }
+
     // 运行记录摘要：卡片里只留一行，完整表格进弹窗，避免长任务把卡片撑长。
     function insightSummary(d) {
       const n = (x) => (typeof x === 'number' ? x.toLocaleString() : '—');
       const tb = tokenBreakdown(d.totals ?? {});
-      return `覆盖率 ${d.coverage}${d.source === 'archive' ? ' · 归档快照' : ''} · ${d.totals?.agents ?? 0} 个 Agent · ${n(d.totals?.totalTokens)} tokens${tb.rate != null ? ` · 缓存命中率 ${pct(tb.rate)}` : ''} · ${Math.round((d.totals?.activeDurationMs || 0) / 1000)}s`;
+      return `覆盖率 ${d.coverage}${d.source === 'archive' ? ' · 归档快照' : ''} · ${d.totals?.agents ?? 0} 个 Agent · ${n(d.totals?.totalTokens)} tokens${tb.rate != null ? ` · 缓存命中率 ${pct(tb.rate)}` : ''} · ${dur(d.totals?.activeDurationMs)} 活跃`;
     }
 
     // 运行记录：公共视图，活动任务弹窗与历史任务弹窗共用。
@@ -361,19 +437,23 @@ window.__ModuleLoader__.load({
         button,
         h('div', { style: { fontSize: 11, color: d.coverage === 'complete' ? V.ok : V.warn, margin: '4px 0' } },
           insightSummary(d)),
+        contextCostCard(d),
         h('table', { style: S.table },
-          h('thead', null, h('tr', null, ['Agent', '模型', '轮次', '未缓存输入', '缓存读取', '输出', '缓存命中率', '耗时'].map((x) => h('th', { key: x, style: { ...S.th, position: 'sticky', top: 0, background: V.bg, zIndex: 1 } }, x)))),
+          h('thead', null, h('tr', null, ['Agent', '模型', '轮次', '步数', '工具调用', '未缓存输入', '缓存读取', '输出', '缓存命中率', '耗时（活跃/墙钟）'].map((x) => h('th', { key: x, style: { ...S.th, position: 'sticky', top: 0, background: V.bg, zIndex: 1 } }, x)))),
           h('tbody', null, (d.agents ?? []).map((a) => {
             const tb = tokenBreakdown(a);
             return h('tr', { key: a.label },
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, a.label),
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, `${a.provider || '—'}/${a.model || '—'}${a.reasoningEffort ? ` · ${a.reasoningEffort}` : ''}`),
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, n(a.turns)),
+              h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, n(a.steps)),
+              h('td', { style: { ...S.td, whiteSpace: 'nowrap' } },
+                `${n(a.toolCalls)}${a.toolFailures ? `（失败 ${n(a.toolFailures)}）` : ''}`),
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, n(tb.uncached)),
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, n(tb.cacheRead)),
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, n(tb.output)),
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, pct(tb.rate)),
-              h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, `${Math.round((a.activeDurationMs || 0) / 1000)}s`));
+              h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, `${dur(a.activeDurationMs)} / ${dur(a.wallClockMs)}`));
           }))),
         (d.notes ?? []).length > 0 && h('div', { style: { fontSize: 11, color: V.sub, marginTop: 4 } }, d.notes.join('；')));
     }
@@ -1264,7 +1344,7 @@ window.__ModuleLoader__.load({
           h('div', {
             style: {
               ...S.modal,
-              width: 880,
+              width: 980,
               maxWidth: '94vw',
               height: '72vh',
               maxHeight: '86vh',
@@ -1566,6 +1646,10 @@ window.__ModuleLoader__.load({
         setLocalModels([...merged.values()]);
       };
       const [applyMode, setApplyMode] = useState(k.applyMode ?? 'auto');
+      // 上下文压缩：工作区级本机设置（.harness/local/context.json）
+      const [autoCompact, setAutoCompact] = useState(config?.context?.autoCompact !== false);
+      const [compactBudget, setCompactBudget] = useState(String(config?.context?.budget ?? '20%'));
+      const [turnStartCompact, setTurnStartCompact] = useState(config?.context?.turnStartCompact === true);
       useEffect(() => {
         setBranches(Object.fromEntries((k.sources ?? []).map((s) => [s.name, s.branch ?? ''])));
         setAutoSync(k.assets?.autoSync === true);
@@ -1574,6 +1658,9 @@ window.__ModuleLoader__.load({
         setTeamModels(Object.entries(k.models ?? {}).map(([name, m]) => toModelRow(name, m)));
         setLocalModels(Object.entries(k.localModels ?? {}).map(([name, m]) => toModelRow(name, m)));
         setApplyMode(k.applyMode ?? 'auto');
+        setAutoCompact(config?.context?.autoCompact !== false);
+        setCompactBudget(String(config?.context?.budget ?? '20%'));
+        setTurnStartCompact(config?.context?.turnStartCompact === true);
         setLocalSel({});
       }, [ws.id]);
       const loadLocal = useCallback(() => {
@@ -1943,6 +2030,28 @@ window.__ModuleLoader__.load({
               h('input', { type: 'checkbox', checked: autoSync, onChange: (e) => setAutoSync(e.target.checked) }),
               '归档后自动执行资产同步（/hk-sync）'),
             h('button', { style: S.btn(busy, true), disabled: busy, onClick: () => saveConfig({ autoSync }, autoSync ? '已开启自动同步' : '已关闭自动同步') }, '保存')),
+          h('div', { style: S.section },
+            h('div', { style: S.secTitle }, '上下文自动压缩'),
+            h('div', { style: { fontSize: 12, color: V.sub, marginBottom: 8, lineHeight: 1.6 } },
+              '只作用于本工作区的 HK 任务会话（PM + Worker），不改 DSH 全局设置、不影响其他会话。'),
+            h('label', { style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, marginBottom: 8, cursor: 'pointer' } },
+              h('input', { type: 'checkbox', checked: autoCompact, onChange: (e) => setAutoCompact(e.target.checked) }),
+              '超过预算时自动压缩历史（默认开）'),
+            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, marginBottom: 8 } },
+              h('span', { style: { minWidth: 96, color: V.sub } }, '触发预算'),
+              h('input', {
+                style: { ...S.input, width: 140 }, value: compactBudget, placeholder: '20% 或 200000',
+                onChange: (e) => setCompactBudget(e.target.value),
+              }),
+              h('span', { style: { color: V.sub } }, '窗口百分比或绝对 token')),
+            h('label', { style: { display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 12, marginBottom: 8, cursor: 'pointer' } },
+              h('input', { type: 'checkbox', checked: turnStartCompact, onChange: (e) => setTurnStartCompact(e.target.checked), style: { marginTop: 2 } }),
+              h('span', null, '轮首也检查（父会话刚派活、子会话还没起步时补压）',
+                h('span', { style: { color: V.sub } }, '——更激进：上一轮之前的历史会折成摘要'))),
+            h('button', {
+              style: S.btn(busy, true), disabled: busy,
+              onClick: () => saveConfig({ context: { autoCompact, budget: compactBudget.trim(), turnStartCompact } }, '上下文压缩配置已保存'),
+            }, '保存')),
         ),
 
         // 模型 Tab

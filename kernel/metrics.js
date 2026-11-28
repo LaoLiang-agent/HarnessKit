@@ -5,8 +5,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { harnessDir } from './paths.js';
 import { readTaskSessions } from './bindings.js';
+import { readCompactionRecord, readContextSettings, readContextBudget, autoCompactEnabled } from './compact.js';
 
 const USAGE_KEYS = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens'];
+
+
+/**
+ * DSH compaction-basic 的默认触发点：floor(min(W×thresholdRatio, W−O−headroom))。
+ * W=模型上下文窗口，O=请求输出上限，headroom=64K。profile 改过配置时以实际为准，
+ * 本函数只按默认值估算，用于面板诊断展示。
+ */
+export function effectiveCompactionThreshold({ contextWindow, maxOutputTokens, thresholdRatio = 0.8, headroomTokens = 65536 } = {}) {
+  const w = Number(contextWindow);
+  if (!Number.isFinite(w) || w <= 0) return null;
+  const o = Number(maxOutputTokens);
+  const byRatio = Math.floor(w * thresholdRatio);
+  const byReserve = Number.isFinite(o) && o >= 0 ? Math.floor(w - o - headroomTokens) : null;
+  const threshold = byReserve == null ? byRatio : Math.min(byRatio, byReserve);
+  if (!Number.isFinite(threshold) || threshold <= 0) return null;
+  return { threshold, byRatio, byReserve, thresholdRatio, headroomTokens };
+}
 
 function emptyUsage() {
   return Object.fromEntries(USAGE_KEYS.map((k) => [k, 0]));
@@ -161,6 +179,8 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
     }
   }
 
+  // 工作区级压缩设置只读一次：预算/开关同时用于「超预算步数」与面板展示
+  const ctxSettings = readContextSettings(ws);
   const agents = [];
   for (const [id, snap] of snapshots.entries()) {
     // 子会话可能继承父会话事件；只统计自身的 seq，避免 token 重复计算。
@@ -182,6 +202,12 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
     let firstTime = null;
     let lastTime = null;
     let contextPressure = null;
+    // 上下文成本：每步重发全历史，成本 = Σ 每步上下文。峰值贴近压缩阈值即为成本失控信号。
+    let contextWindow = null;
+    let maxOutputTokens = null;
+    let peakContextTokens = null;
+    let contextSteps = 0;
+    const stepContextTokens = [];
 
     for (const e of events) {
       const type = e?.type;
@@ -195,6 +221,11 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
         if (cfg?.provider) provider = cfg.provider;
         if (cfg?.model) model = cfg.model;
         if (cfg?.reasoningEffort) effort = cfg.reasoningEffort;
+        const cap = Number(cfg?.maxTokens);
+        if (Number.isFinite(cap) && cap > 0) maxOutputTokens = cap;
+      } else if (type === 'request/context') {
+        const win = Number(e?.data?.contextWindow);
+        if (Number.isFinite(win) && win > 0) contextWindow = win;
       } else if (type === 'assistant/message') {
         steps += 1;
         const src = e?.data?.message?.source;
@@ -203,6 +234,15 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
         if (addUsage(usage, e?.data?.usage)) hasUsage = true;
         const u = e?.data?.usage;
         if (u && (Number.isFinite(Number(u.cacheReadTokens)) || Number.isFinite(Number(u.cacheWriteTokens)))) cacheReported = true;
+        // 单步上下文 = 未缓存输入 + 缓存读取（DSH 口径）
+        const stepIn = Number(u?.inputTokens);
+        const stepCache = Number(u?.cacheReadTokens);
+        if (Number.isFinite(stepIn) || Number.isFinite(stepCache)) {
+          const ctx = (Number.isFinite(stepIn) ? stepIn : 0) + (Number.isFinite(stepCache) ? stepCache : 0);
+          contextSteps += 1;
+          if (peakContextTokens == null || ctx > peakContextTokens) peakContextTokens = ctx;
+          stepContextTokens.push(ctx);
+        }
       } else if (type === 'turn/start') {
         const turn = e?.data?.turn;
         if (Number.isFinite(Number(turn)) && Number.isFinite(time)) turnStart.set(Number(turn), time);
@@ -234,6 +274,10 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
       } catch { /* 上下文压力是可选项 */ }
     }
 
+    const budgetTokens = readContextBudget(kit, contextWindow, ctxSettings);
+    const overBudgetSteps = budgetTokens > 0
+      ? stepContextTokens.reduce((n2, c) => (c > budgetTokens ? n2 + 1 : n2), 0)
+      : 0;
     agents.push({
       label: sessionLabel(id, primaryId, catalog, currentId),
       provider: provider || null,
@@ -260,6 +304,15 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
       activeDurationMs,
       wallClockMs: firstTime != null && lastTime != null ? Math.max(0, lastTime - firstTime) : null,
       contextPressure: typeof contextPressure === 'number' ? contextPressure : null,
+      // 上下文成本：峰值贴近 compaction 阈值说明上下文一直顶在上限跑
+      contextWindow: contextWindow ?? null,
+      maxOutputTokens: maxOutputTokens ?? null,
+      contextSteps: contextSteps > 0 ? contextSteps : null,
+      peakContextTokens: contextSteps > 0 ? peakContextTokens : null,
+      avgContextTokens: contextSteps > 0 ? Math.round((usage.inputTokens + usage.cacheReadTokens) / contextSteps) : null,
+      // 超过本工作区预算（窗口 20% / kit / 本机设置）的步数：与设置联动，口径随预算变
+      contextBudgetTokens: budgetTokens > 0 ? budgetTokens : null,
+      contextOverBudgetSteps: budgetTokens > 0 ? overBudgetSteps : null,
     });
   }
 
@@ -267,12 +320,36 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
   const anyUsage = agents.some((a) => a.inputTokens != null);
   const missing = idList.length - snapshots.size;
   const coverage = snapshots.size === 0 ? 'unavailable' : (missing > 0 || notes.length > 0 || !anyUsage ? 'partial' : 'complete');
+  const totals = totalOf(agents);
+  // 压缩阈值按「主会话（PM）」的路由估算：子代理可能跑在别的模型上，不能混算。
+  const routeAgent = agents.find((a) => a.label === 'PM' && a.contextWindow) ?? agents.find((a) => a.contextWindow) ?? null;
+  const compaction = routeAgent ? effectiveCompactionThreshold({
+    contextWindow: routeAgent.contextWindow,
+    maxOutputTokens: routeAgent.maxOutputTokens,
+  }) : null;
+  if (compaction) {
+    totals.route = {
+      provider: routeAgent.provider,
+      model: routeAgent.model,
+      contextWindow: routeAgent.contextWindow,
+      maxOutputTokens: routeAgent.maxOutputTokens,
+      compactionThreshold: compaction.threshold,
+      compactionByRatio: compaction.byRatio,
+      compactionByReserve: compaction.byReserve,
+      thresholdRatio: compaction.thresholdRatio,
+      headroomTokens: compaction.headroomTokens,
+    };
+  }
   return {
     schemaVersion: 1,
     generatedAt,
     coverage,
     agents,
-    totals: totalOf(agents),
+    totals,
+    // 面板诊断用：阈值改在哪个文件、本任务最近一次 HK 压缩的结果
+    compaction: readCompactionRecord(ws, task),
+    // 本工作区的压缩预算（与 DSH 全局阈值对比用）
+    context: contextOf(kit, totals.route ?? null, ctxSettings),
     notes: [...new Set(notes)].slice(0, 12),
   };
 }
@@ -282,6 +359,8 @@ function totalOf(agents) {
   const inputTokens = sum('inputTokens');
   const cacheReadTokens = sum('cacheReadTokens');
   const cacheReported = agents.some((a) => a.cacheReported === true);
+  const contextSteps = sum('contextSteps');
+  const peaks = agents.map((a) => a.peakContextTokens).filter((x) => typeof x === 'number');
   return {
     agents: agents.length,
     turns: sum('turns'),
@@ -301,6 +380,22 @@ function totalOf(agents) {
     toolFailures: sum('toolFailures'),
     activeDurationMs: sum('activeDurationMs'),
     wallClockMs: sum('wallClockMs'),
+    // 上下文成本合计：平均按步加权（不能对平均值再平均），峰值取最大。
+    contextSteps,
+    peakContextTokens: peaks.length > 0 ? Math.max(...peaks) : null,
+    avgContextTokens: contextSteps > 0 ? Math.round((inputTokens + cacheReadTokens) / contextSteps) : null,
+    contextOverBudgetSteps: sum('contextOverBudgetSteps'),
+    // 面板参照系：取 PM 会话的预算（多模型时各 agent 预算可能不同），没有则取最大值
+    contextBudgetTokens: (agents.find((a) => a.label === 'PM' && typeof a.contextBudgetTokens === 'number')?.contextBudgetTokens)
+      ?? (agents.map((a) => a.contextBudgetTokens).filter((x) => typeof x === 'number').sort((a, b) => b - a)[0] ?? null),
+  };
+}
+
+function contextOf(kit, route, settings) {
+  return {
+    autoCompact: autoCompactEnabled(kit, settings),
+    turnStartCompact: settings?.turnStartCompact === true,
+    budget: readContextBudget(kit, route?.contextWindow ?? null, settings),
   };
 }
 
@@ -326,7 +421,10 @@ export function writeTaskMetrics(ws, task, tag, metrics) {
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `${tag}.json`);
   if (fs.existsSync(file)) return { file, skipped: true };
-  const payload = { ...metrics, task, round: tag };
+  // 归档快照会随资产仓库跨机共享：剥掉本机 profile 绝对路径。
+  const { profile, ...portable } = metrics ?? {};
+  void profile;
+  const payload = { ...portable, task, round: tag };
   const tmp = `${file}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
   fs.renameSync(tmp, file);

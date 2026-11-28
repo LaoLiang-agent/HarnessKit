@@ -2700,6 +2700,7 @@ section('任务运行统计：会话树、token、覆盖率、归档快照');
   const ws = mkws();
   cleanups.push(ws);
   recordTaskSession(ws, 'metric-task', 's-pm');
+  fake(ws, '.harness/local/context-compact.json', JSON.stringify({ 'metric-task': { at: '2026-11-28T09:00:00.000Z', before: 300_000, folded: 120_000 } }));
   recordTaskSession(ws, 'hist-task', 's1');
   recordTaskSession(ws, 'hist-task', 's2');
   const hist = readTaskSessions(ws)['hist-task'];
@@ -2733,6 +2734,10 @@ section('任务运行统计：会话树、token、覆盖率、归档快照');
   };
   const tokenMeter = { contextPressure: () => ({ pressureTokens: 50, contextWindow: 100 }) };
   const m = await collectTaskMetrics(ws, { sources: [] }, 'metric-task', { sessionQuery, tokenMeter });
+  ok('metrics 带最近压缩记录',
+    m.compaction?.folded === 120_000 && m.compaction?.before === 300_000 && !('profile' in m));
+  ok('metrics 带本工作区压缩预算（默认 20 万 / 开）',
+    m.context?.autoCompact === true && m.context?.budget === 200_000 && m.context?.turnStartCompact === false);
   ok('统计覆盖 PM + 子会话且顺序稳定', m.coverage === 'complete' && m.agents.length === 2 && m.agents[0].label === 'PM' && m.agents[1].label === 'Dev');
   ok('统计汇总 provider/model/effort', m.agents[0].provider === 'deepseek' && m.agents[0].model === 'chat' && m.agents[0].reasoningEffort === 'high' && m.agents[1].provider === 'p2');
   ok('统计 token 分项与合计', m.agents[0].inputTokens === 100 && m.agents[0].outputTokens === 20 && m.agents[0].cacheReadTokens === 40 && m.agents[0].totalTokens === 120 && m.totals.totalTokens === 180);
@@ -2746,6 +2751,7 @@ section('任务运行统计：会话树、token、覆盖率、归档快照');
   const file = path.join(ws, '.harness/deliverables/_archive/metric-task/metrics/R0.json');
   const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
   ok('归档统计快照写入 metrics/R0.json', fs.existsSync(file) && saved.task === 'metric-task' && saved.round === 'R0' && saved.coverage === 'complete');
+  ok('归档快照保留压缩记录', saved.compaction?.folded === 120_000);
   ok('同一轮统计不覆盖', writeTaskMetrics(ws, 'metric-task', 'R0', { ...m, coverage: 'partial' }).skipped === true && JSON.parse(fs.readFileSync(file, 'utf8')).coverage === 'complete');
   ok('历史任务可读最新归档统计', readLatestTaskMetrics(ws, 'metric-task')?.round === 'R0' && readLatestTaskMetrics(ws, 'missing') === null);
   const empty = await collectTaskMetrics(ws, { sources: [] }, 'none', {});
@@ -2769,6 +2775,193 @@ section('任务运行统计：会话树、token、覆盖率、归档快照');
   });
   ok('绑定会话不可读 → 回退当前会话', fallback.coverage === 'partial' && fallback.totals.totalTokens === 10 && fallback.notes.some((x) => x.includes('回退当前会话')));
 }
+// ------------------------------------------------- 上下文成本诊断（面板只读卡）
+section('上下文成本诊断：峰值/平均/超预算步数/压缩阈值');
+{
+  const { collectTaskMetrics, effectiveCompactionThreshold } = await import(path.join(bundleRoot, 'kernel/metrics.js'));
+  const { recordTaskSession } = await import(path.join(bundleRoot, 'kernel/bindings.js'));
+  // 阈值公式 floor(min(W×ratio, W−O−headroom))，headroom 64K
+  const t1 = effectiveCompactionThreshold({ contextWindow: 1_048_576, maxOutputTokens: 256_000 });
+  ok('阈值按 W−O−headroom 收窄（1M 窗口/256K 输出 → 727,040）',
+    t1?.threshold === 727_040 && t1.byRatio === 838_860 && t1.byReserve === 727_040);
+  const t2 = effectiveCompactionThreshold({ contextWindow: 131_072, maxOutputTokens: 8_192 });
+  ok('小窗口被保留量项压过（128K−8K−64K=57,344 < 比例项 104,857）',
+    t2?.threshold === 57_344 && t2.byRatio === 104_857 && t2.byReserve === 57_344);
+  const t3 = effectiveCompactionThreshold({ contextWindow: 1_048_576, maxOutputTokens: 100_000 });
+  ok('大窗口 + 小输出上限时比例项生效', t3?.threshold === 838_860);
+  ok('缺上下文窗口 → 阈值未知', effectiveCompactionThreshold({}) === null);
+
+  const ws = mkws();
+  cleanups.push(ws);
+  recordTaskSession(ws, 'ctx-task', 's-ctx');
+  const ctxEvents = [
+    { type: 'request/context', time: 100, data: { provider: 'deepseek-official', model: 'deepseek-flash', contextWindow: 1_048_576 } },
+    { type: 'request/header', time: 100, data: { header: { config: { provider: 'deepseek-official', model: 'deepseek-flash', maxTokens: 256_000 } } } },
+    { type: 'turn/start', time: 100, data: { turn: 1 } },
+    { type: 'assistant/message', time: 200, data: { usage: { inputTokens: 20_000, outputTokens: 100, cacheReadTokens: 80_000 } } },
+    { type: 'assistant/message', time: 300, data: { usage: { inputTokens: 30_000, outputTokens: 100, cacheReadTokens: 370_000 } } },
+    { type: 'assistant/message', time: 400, data: { usage: { inputTokens: 40_000, outputTokens: 100, cacheReadTokens: 460_000 } } },
+    { type: 'turn/end', time: 500, data: { turn: 1 } },
+  ];
+  const sessionQuery = {
+    traceSession: async (id) => ({ target: { header: { id } }, descendants: [] }),
+    readSession: async (id) => ({ session: { id }, events: id === 's-ctx' ? ctxEvents : [] }),
+  };
+  const m = await collectTaskMetrics(ws, { sources: [] }, 'ctx-task', { sessionQuery });
+  ok('单步上下文 = 未缓存 + 缓存读取，峰值取最大',
+    m.agents[0].contextSteps === 3 && m.agents[0].peakContextTokens === 500_000);
+  ok('平均上下文按步加权', m.agents[0].avgContextTokens === Math.round((100_000 + 400_000 + 500_000) / 3));
+  ok('超预算步数按工作区预算统计（窗口 20% = 209,715）',
+    m.agents[0].contextBudgetTokens === 209_715 && m.agents[0].contextOverBudgetSteps === 2
+    && m.totals.contextOverBudgetSteps === 2 && m.totals.contextBudgetTokens === 209_715);
+  ok('合计峰值取最大、平均不二次平均',
+    m.totals.peakContextTokens === 500_000 && m.totals.avgContextTokens === Math.round(1_000_000 / 3));
+  ok('路由容量写入 totals.route', m.totals.route?.contextWindow === 1_048_576
+    && m.totals.route?.maxOutputTokens === 256_000 && m.totals.route?.model === 'deepseek-flash');
+  ok('totals.route 带压缩阈值', m.totals.route?.compactionThreshold === 727_040 && m.totals.route?.thresholdRatio === 0.8);
+  ok('上下文统计不携带 session id', !JSON.stringify(m).includes('s-ctx'));
+}
+// --------------------------------------------- HK 专属上下文压缩（不动全局配置）
+section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压、忙时跳过、有冷却');
+{
+  const { compactIdleSessions, readContextBudget, readCompactionRecord, DEFAULT_CONTEXT_BUDGET, MAX_PER_TICK } = await import(path.join(bundleRoot, 'kernel/compact.js'));
+  const { recordTaskSession } = await import(path.join(bundleRoot, 'kernel/bindings.js'));
+
+  ok('预算默认取窗口 20%，可绝对 token / 百分比覆盖，0 = 关闭',
+    readContextBudget({}) === DEFAULT_CONTEXT_BUDGET
+    && readContextBudget({}, 1_048_576) === Math.round(1_048_576 * 0.2)
+    && readContextBudget({ contextBudget: 50_000 }) === 50_000
+    && readContextBudget({ contextBudget: '10%' }, 1_000_000) === 100_000
+    && readContextBudget({ contextBudget: '10%' }, null) === DEFAULT_CONTEXT_BUDGET
+    && readContextBudget({ contextBudget: 0 }) === 0);
+
+  const ws = mkws();
+  cleanups.push(ws);
+  await run('hk-init', '', ws);
+  fake(ws, '.harness/deliverables/t-ctx/proposal.md', '# 提案\n');
+  recordTaskSession(ws, 't-ctx', 's-live');
+
+  const pmAgent = { session: { id: 's-live', header: {} } };
+  const workerAgent = { session: { id: 's-worker', header: { parentSession: 's-live' } } };
+  const outsiderAgent = { session: { id: 's-outsider', header: {} } };
+  const calls = [];
+  const makeCtx = ({ pressure = 260_000, window = 1_048_576, fail = null } = {}) => {
+    const compaction = {
+      compactNow: async (a) => {
+        calls.push(a.session.id);
+        if (fail) throw new Error(fail);
+        return { shadowedTokenCount: 120_000, summarySeq: 7 };
+      },
+    };
+    const agents = { list: () => [pmAgent, workerAgent, outsiderAgent] };
+    const meter = {
+      contextPressure: (s) => ({ pressureTokens: pressure, contextWindow: window }),
+    };
+    return { get: (k) => ({ agents, compaction, tokenMeter: meter })[k] };
+  };
+  const registry = { list: () => [{ path: ws }] };
+
+  const attempts = new Map();
+  const r1 = await compactIdleSessions({ ctx: makeCtx(), registry, now: 1_000_000, attempts });
+  ok('PM 会话与 Worker 会话都被覆盖，无关会话不碰',
+    calls.includes('s-live') && calls.includes('s-worker') && !calls.includes('s-outsider')
+    && r1.length === 2 && r1.every((x) => x.folded === 120_000));
+  ok('压缩结果落本机记录（不含会话 id，累计次数/历史）', (() => {
+    const rec = readCompactionRecord(ws, 't-ctx');
+    return rec?.folded === 120_000 && rec?.before === 260_000 && rec?.count === 2
+      && Array.isArray(rec.history) && rec.history.length === 2
+      && rec.totalFolded === 240_000
+      && !JSON.stringify(rec).includes('s-live');
+  })());
+
+  const r2 = await compactIdleSessions({ ctx: makeCtx(), registry, now: 1_000_000 + 60_000, attempts });
+  ok('冷却期内不重复压缩', calls.length === 2 && r2.length === 0);
+  const r3 = await compactIdleSessions({ ctx: makeCtx(), registry, now: 1_000_000 + 11 * 60_000, attempts, maxPerTick: 1 });
+  ok('单轮扫描有上限（maxPerTick=1 只压一个）', r3.length === 1 && calls.length === 3);
+
+  const before = calls.length;
+  const low = await compactIdleSessions({ ctx: makeCtx({ pressure: 150_000 }), registry, now: 9_000_000, attempts: new Map() });
+  ok('未超预算不压缩（20 万以下）', calls.length === before && low.length === 0);
+
+  const busy = await compactIdleSessions({
+    ctx: makeCtx({ fail: 'agent "s-live" already has active work' }),
+    registry,
+    now: 9_100_000,
+    attempts: new Map(),
+  });
+  ok('会话正忙（轮次进行中）静默跳过', busy.length === 0);
+
+  const off = await compactIdleSessions({ ctx: { get: () => undefined }, registry, now: 9_200_000 });
+  ok('缺 compaction 服务时安全返回空（非 web 组成）', off.length === 0);
+
+  // 工作区级设置 .harness/local/context.json：随工作区、git 忽略、按机器各自覆盖
+  {
+    const { readContextSettings, writeContextSettings, autoCompactEnabled } = await import(path.join(bundleRoot, 'kernel/compact.js'));
+    ok('无设置文件 → 空设置且默认启用',
+      Object.keys(readContextSettings(ws)).length === 0 && autoCompactEnabled({}, readContextSettings(ws)) === true);
+    writeContextSettings(ws, { autoCompact: false });
+    ok('设置写入 .harness/local/context.json 且可读回',
+      fs.existsSync(path.join(ws, '.harness/local/context.json')) && readContextSettings(ws).autoCompact === false);
+    ok('autoCompact=false 视为关闭', autoCompactEnabled({}, readContextSettings(ws)) === false);
+    ok('用户级 true 可覆盖 kit.json 的 false（用户级 > kit）',
+      autoCompactEnabled({ autoCompact: false }, { autoCompact: true }) === true);
+    writeContextSettings(ws, { autoCompact: true, budget: '50%' });
+    ok('工作区预算覆盖 kit.json 默认',
+      readContextBudget({ contextBudget: 80_000 }, 1_000_000, readContextSettings(ws)) === 500_000
+      && readContextBudget({}, 1_000_000, {}) === 200_000);
+    let threw = false;
+    try { writeContextSettings(ws, { budget: 'abc' }); } catch { threw = true; }
+    ok('非法预算被拒绝', threw === true);
+    const callsBefore = calls.length;
+    writeContextSettings(ws, { autoCompact: false });
+    const skipped = await compactIdleSessions({ ctx: makeCtx(), registry, now: 9_500_000, attempts: new Map() });
+    ok('工作区关闭后整区跳过', skipped.length === 0 && calls.length === callsBefore);
+    writeContextSettings(ws, { autoCompact: true, budget: '50%' });
+    const under = await compactIdleSessions({ ctx: makeCtx(), registry, now: 9_600_000, attempts: new Map() });
+    ok('预算 50%（52.4 万）> 26 万 → 不压', under.length === 0 && calls.length === callsBefore);
+    fs.rmSync(path.join(ws, '.harness/local/context.json'), { force: true });
+  }
+
+  // 轮首压缩：空闲看门狗覆盖不到「父会话立刻又派活」，在子会话第一步之前补一次
+  {
+    const { selectTurnStartRange, compactAtTurnStart, writeContextSettings } = await import(path.join(bundleRoot, 'kernel/compact.js'));
+    const session = (nodes, turnStartSeq) => ({
+      header: { cwd: ws },
+      surface: { nodes },
+      ownEvents: () => [{ type: 'turn/start', seq: turnStartSeq }],
+    });
+    ok('轮首区间 = 最后一个 turn/start 之前的节点',
+      JSON.stringify(selectTurnStartRange(session([1, 2, 3, 4, 5, 6], 5))) === JSON.stringify({ start: 1, end: 4 }));
+    ok('已压缩检查点（seq 新、位置在前）被排除',
+      JSON.stringify(selectTurnStartRange(session([100, 1, 2, 3, 4, 5], 5))) === JSON.stringify({ start: 1, end: 4 }));
+    ok('节点太少 → 不选区间', selectTurnStartRange(session([1, 2, 3], 3)) === null);
+
+    const regionCalls = [];
+    const ctx = {
+      get: (k) => ({
+        compaction: { compactRegion: async (s, e) => { regionCalls.push([s, e]); return { shadowedTokenCount: 90_000 }; } },
+        tokenMeter: { contextPressure: () => ({ pressureTokens: 260_000, contextWindow: 1_048_576 }) },
+      })[k],
+    };
+    const agent = { session: session([1, 2, 3, 4, 5, 6], 5) };
+    ok('轮首压缩默认关闭', (await compactAtTurnStart({ ctx, agent, ws })) === null && regionCalls.length === 0);
+    writeContextSettings(ws, { turnStartCompact: true });
+    const on = await compactAtTurnStart({ ctx, agent, ws });
+    ok('开启后按区间压缩一次',
+      on?.shadowedTokenCount === 90_000 && regionCalls.length === 1
+      && regionCalls[0][0] === 1 && regionCalls[0][1] === 4);
+    const bad = {
+      get: (k) => ({
+        compaction: { compactRegion: async () => { throw new Error('unbalanced range'); } },
+        tokenMeter: { contextPressure: () => ({ pressureTokens: 260_000, contextWindow: 1_048_576 }) },
+      })[k],
+    };
+    ok('压缩器拒绝时不抛错（不阻塞本轮）', (await compactAtTurnStart({ ctx: bad, agent, ws })) === null);
+    writeContextSettings(ws, { turnStartCompact: false });
+  }
+  ok('单轮压缩上限默认 2', MAX_PER_TICK === 2);
+}
+
 // ------------------------------------------------------------- M4b 面板 v2
 section('M4b 面板：lane/claims/注意力/团队动态/配置更新');
 {
@@ -3528,6 +3721,22 @@ section('client：工作区提醒');
   ok('运行记录拆分四项 token 统计', clientSrc.includes("'未缓存输入', '缓存读取', '输出', '缓存命中率'") && clientSrc.includes('tokenBreakdown') && clientSrc.includes('缓存命中率 ${pct(tb.rate)}'));
   ok('无未缓存输入指标时命中率也显示 —', clientSrc.includes('const rate = uncached == null'));
   ok('命中率精确到小数点后一位', clientSrc.includes('(r * 100).toFixed(1)'));
+  ok('运行记录含上下文成本只读诊断卡',
+    clientSrc.includes('上下文成本 · ') && clientSrc.includes('peakContextTokens')
+    && clientSrc.includes('compactionThreshold') && clientSrc.includes('contextCostCard(d)')
+    && !clientSrc.includes('复制配置片段'));
+  ok('运行记录表含步数/工具调用/墙钟三列',
+    clientSrc.includes("'轮次', '步数', '工具调用'") && clientSrc.includes('耗时（活跃/墙钟）')
+    && clientSrc.includes('a.toolCalls') && clientSrc.includes('a.wallClockMs') && clientSrc.includes('const dur = (ms)'));
+  ok('压缩累计展示（次数 + 累计折叠）',
+    clientSrc.includes('累计折叠') && clientSrc.includes('cp.count'));
+  ok('上下文卡以 HK 预算为参照系，不再拿 DSH 阈值当主线',
+    clientSrc.includes('t.contextBudgetTokens') && clientSrc.includes('DSH 自动压缩点'));
+  ok('上下文成本卡不展示改法路径，改显示最近压缩与预算',
+    clientSrc.includes('最近压缩') && clientSrc.includes("'预算'") && !clientSrc.includes('改法'));
+  ok('设置页含上下文压缩开关、预算与轮首选项',
+    clientSrc.includes('上下文自动压缩') && clientSrc.includes('turnStartCompact')
+    && clientSrc.includes('saveConfig({ context:') && clientSrc.includes('触发预算'));
   ok('运行记录弹窗内部滚动而非撑长卡片', clientSrc.includes("height: '72vh'") && clientSrc.includes("flex: 1, minHeight: 0, overflow: 'auto'"));
   ok('运行记录主视图不展示失败次数', !clientSrc.includes("'失败'].map") && !clientSrc.includes('· 失败 ${d.totals'));
   ok('本机配置使用普通用户文案', clientSrc.includes('本机开发配置') && clientSrc.includes('不会提交到代码仓库') && !clientSrc.includes('本机配置（git-ignored）'));

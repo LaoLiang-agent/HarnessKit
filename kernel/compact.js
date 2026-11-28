@@ -1,0 +1,273 @@
+// HK 专属上下文压缩：覆盖 PM 会话 + 它派生的所有 Worker 会话。
+//
+// 为什么不改 DSH 全局配置：compaction-basic 是 host 级单例，thresholdRatio 写在
+// profile 的 cordis.patch.yml 里，一改就是本机所有会话（含非 HK 的普通对话），
+// 而且必须重启 DSH。这里改用「按会话」的 ctx.compaction.compactNow：
+// 只对本插件任务及其子代理的会话、只在会话空闲（轮次间隙）时折叠历史，
+// 其他会话完全不受影响，也不需要重启。
+//
+// 归属判定：PM 会话来自任务绑定；Worker 会话按 session.header.parentSession
+// 逐级上溯，能走到某个任务绑定的会话就归该任务。子代理跑完一轮就空闲，
+// 所以每个 Worker 在轮次之间都会被检查一次。
+import fs from 'node:fs';
+import path from 'node:path';
+import { harnessDir, localStatePath, readKit } from './paths.js';
+import { readTaskSessions } from './bindings.js';
+import { activeTasks } from './state.js';
+
+/** 默认预算：窗口的 20%（34 个近期任务实测的最优区间：15–25 万 / 1M 窗口）。 */
+export const DEFAULT_BUDGET_RATIO = 0.2;
+/** 窗口未知时的兜底预算（tokens）。 */
+export const DEFAULT_CONTEXT_BUDGET = 200_000;
+/** 同一会话两次尝试的最小间隔：压缩要调一次模型，失败也不刷屏。 */
+export const RETRY_COOLDOWN_MS = 10 * 60 * 1000;
+/** 单轮扫描最多压缩几个会话：避免一个 tick 里同时打出多次摘要请求。 */
+export const MAX_PER_TICK = 2;
+
+const RECORD_FILE = 'context-compact.json';
+/** 每个任务保留的压缩历史条数（本机文件，用于面板展示压缩次数/累计折叠）。 */
+const HISTORY_MAX = 20;
+/** 工作区级设置文件：.harness/local/context.json（本机、随工作区、git 忽略）。 */
+const SETTINGS_FILE = 'context.json';
+
+/** 读工作区级压缩设置（坏文件按空处理）。 */
+export function readContextSettings(ws) {
+  try {
+    const data = JSON.parse(fs.readFileSync(localStatePath(ws, SETTINGS_FILE), 'utf8'));
+    return data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+  } catch { return {}; }
+}
+
+/** 合并写入工作区级压缩设置，返回写入后的完整设置。 */
+export function writeContextSettings(ws, patch = {}) {
+  const next = { ...readContextSettings(ws) };
+  if (patch.autoCompact !== undefined) {
+    if (typeof patch.autoCompact !== 'boolean') throw new Error('autoCompact 必须是布尔值');
+    next.autoCompact = patch.autoCompact;
+  }
+  if (patch.turnStartCompact !== undefined) {
+    if (typeof patch.turnStartCompact !== 'boolean') throw new Error('turnStartCompact 必须是布尔值');
+    next.turnStartCompact = patch.turnStartCompact;
+  }
+  if (patch.budget !== undefined) {
+    const raw = patch.budget;
+    const ok = raw === 0
+      || (typeof raw === 'string' && /^\d+(?:\.\d+)?\s*%$/.test(raw.trim()))
+      || (Number.isFinite(Number(raw)) && Number(raw) > 0);
+    if (!ok) throw new Error('budget 应为正整数 token 或百分比字符串（如 "20%"），0 表示关闭');
+    next.budget = typeof raw === 'string' ? raw.trim() : Number(raw);
+  }
+  const file = localStatePath(ws, SETTINGS_FILE);
+  fs.writeFileSync(file, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  return next;
+}
+
+/** 自动压缩是否启用：用户级设置 > kit.json > 缺省开。 */
+export function autoCompactEnabled(kit, settings) {
+  const local = settings?.autoCompact;
+  const team = kit?.autoCompact;
+  const enabled = local !== undefined ? local : (team !== undefined ? team : true);
+  if (enabled === false) return false;
+  return readContextBudget(kit, null, settings) !== 0;
+}
+
+/**
+ * 解析上下文预算。优先级：工作区设置 budget > kit.contextBudget > 窗口 20% > 20 万。
+ * 取值可以是绝对 token（200000）、百分比字符串（"20%"）或 0（关闭）。
+ * @param {object|null} kit
+ * @param {number|null} contextWindow 该会话的路由窗口（未知传 null）
+ * @param {object|null} settings 工作区级设置（.harness/local/context.json）
+ */
+export function readContextBudget(kit, contextWindow = null, settings = null) {
+  const win = Number(contextWindow);
+  const raw = settings?.budget !== undefined ? settings.budget : kit?.contextBudget;
+  if (raw === 0) return 0;
+  if (typeof raw === 'string') {
+    const m = raw.trim().match(/^(\d+(?:\.\d+)?)\s*%$/);
+    if (m && Number.isFinite(win) && win > 0) return Math.round(win * Number(m[1]) / 100);
+  }
+  const n = Number(raw);
+  if (Number.isFinite(n) && n > 0) return n;
+  return Number.isFinite(win) && win > 0 ? Math.round(win * DEFAULT_BUDGET_RATIO) : DEFAULT_CONTEXT_BUDGET;
+}
+
+/** 读取某任务最近一次 HK 压缩记录（面板展示用；无记录返回 null）。 */
+export function readCompactionRecord(ws, task) {
+  try {
+    const data = JSON.parse(fs.readFileSync(localStatePath(ws, RECORD_FILE), 'utf8'));
+    const entry = data && typeof data === 'object' ? data[task] : null;
+    return entry && typeof entry === 'object' ? entry : null;
+  } catch { return null; }
+}
+
+function writeCompactionRecord(ws, task, entry) {
+  try {
+    const file = localStatePath(ws, RECORD_FILE);
+    let data = {};
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (parsed && typeof parsed === 'object') data = parsed;
+    } catch { /* 坏文件按空处理 */ }
+    const prev = data[task] && typeof data[task] === 'object' ? data[task] : {};
+    const history = Array.isArray(prev.history) ? prev.history.slice(-(HISTORY_MAX - 1)) : [];
+    history.push(entry);
+    const count = (Number(prev.count) || 0) + 1;
+    const totalFolded = (Number(prev.totalFolded) || 0) + (Number(entry.folded) || 0);
+    // 顶层字段保持「最近一次」，便于旧版本读取；history/count/totalFolded 是新增口径
+    data[task] = { ...entry, count, totalFolded, history };
+    fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  } catch { /* 记录失败不影响压缩本身 */ }
+}
+
+/**
+ * 归集「属于 HK 任务」的在线会话：绑定会话本身，加上 parentSession 能上溯到它的子代理会话。
+ * @returns {Map<string, {agent: object, ws: string, task: string, root: boolean}>}
+ */
+export function collectOwnedAgents(agents, bound) {
+  const list = typeof agents?.list === 'function' ? agents.list() : [];
+  const owned = new Map();
+  for (const a of list) {
+    const id = a?.session?.id;
+    if (typeof id !== 'string') continue;
+    const hit = bound.get(id);
+    if (hit) owned.set(id, { agent: a, ws: hit.ws, task: hit.task, root: true });
+  }
+  // 逐级下传：新加入的会话可能又是别人的父会话（子代理再派生）
+  for (let guard = 0; guard < 8; guard += 1) {
+    let changed = false;
+    for (const a of list) {
+      const id = a?.session?.id;
+      if (typeof id !== 'string' || owned.has(id)) continue;
+      const parent = a?.session?.header?.parentSession;
+      const hit = parent ? owned.get(parent) : null;
+      if (!hit) continue;
+      owned.set(id, { agent: a, ws: hit.ws, task: hit.task, root: false });
+      changed = true;
+    }
+    if (!changed) break;
+  }
+  return owned;
+}
+
+/**
+ * 扫一遍所有已初始化工作区，对「属于活动任务 + 空闲 + 超预算」的会话压缩一次。
+ * services 全部按可选读取：非 web 组成下静默跳过。
+ * @returns {Promise<Array<{ws:string,task:string,at:string,before:number,folded:number,root:boolean}>>}
+ */
+export async function compactIdleSessions({
+  ctx, registry, logger, now = Date.now(), attempts = new Map(), maxPerTick = MAX_PER_TICK,
+} = {}) {
+  const agents = ctx?.get?.('agents');
+  const compaction = ctx?.get?.('compaction');
+  const meter = ctx?.get?.('tokenMeter');
+  if (!agents || !compaction || !meter || !registry) return [];
+  const done = [];
+  for (const w of registry.list()) {
+    if (done.length >= maxPerTick) break;
+    const ws = w?.path;
+    if (!ws || !fs.existsSync(path.join(harnessDir(ws), 'kit.json'))) continue;
+    let kit = null;
+    try { kit = readKit(ws); } catch { continue; }
+    const settings = readContextSettings(ws);
+    if (!autoCompactEnabled(kit, settings)) continue;
+    const bindings = readTaskSessions(ws);
+    const bound = new Map();
+    for (const task of activeTasks(ws)) {
+      const sessionId = bindings?.[task]?.sessionId;
+      if (typeof sessionId === 'string' && sessionId) bound.set(sessionId, { ws, task });
+    }
+    if (bound.size === 0) continue;
+    const owned = collectOwnedAgents(agents, bound);
+    for (const [sessionId, owner] of owned) {
+      if (done.length >= maxPerTick) break;
+      const key = `${ws}|${owner.task}|${sessionId}`;
+      if (now - (attempts.get(key) ?? 0) < RETRY_COOLDOWN_MS) continue;
+      let pressure = null;
+      try { pressure = meter.contextPressure(owner.agent.session); } catch { continue; }
+      const before = Number(pressure?.pressureTokens);
+      if (!Number.isFinite(before)) continue;
+      const budget = readContextBudget(kit, Number(pressure?.contextWindow), settings);
+      if (!budget || before <= budget) continue;
+      attempts.set(key, now);
+      try {
+        const result = await compaction.compactNow(owner.agent, new AbortController().signal);
+        if (!result) continue; // 没有可安全折叠的区间（历史太短/已压过）
+        const entry = {
+          at: new Date(now).toISOString(),
+          before,
+          folded: Number(result.shadowedTokenCount) || 0,
+          root: owner.root,
+        };
+        writeCompactionRecord(ws, owner.task, entry);
+        done.push({ ws, task: owner.task, ...entry });
+        logger?.info?.(`harness-kit 上下文压缩：${owner.task}${owner.root ? '' : '（Worker 会话）'} 折叠 ${entry.folded} tokens（压缩前 ${before}，预算 ${budget}）`);
+      } catch (cause) {
+        const message = String(cause?.message ?? cause);
+        // 轮次进行中（agent 非空闲）是常态：等下一个间隙，不告警
+        if (!/already has active work|busy|idle/i.test(message)) {
+          logger?.warn?.(`harness-kit 上下文压缩失败：${owner.task} → ${message}`);
+        }
+      }
+    }
+  }
+  return done;
+}
+
+/**
+ * 选「当前轮之前」的 surface 区间，用于轮首压缩。
+ * 以最后一个 turn/start 的 seq 为界：seq 更小的节点属于已完成的轮。
+ * 压缩检查点（summary）的 seq 很新但位置在前，因此会被自然排除在候选之外。
+ * @returns {{start:number,end:number}|null}
+ */
+export function selectTurnStartRange(session) {
+  const nodes = session?.surface?.nodes;
+  if (!Array.isArray(nodes) || nodes.length < 4) return null;
+  let lastTurnStart = -Infinity;
+  const events = typeof session?.ownEvents === 'function' ? session.ownEvents() : [];
+  for (const e of events) {
+    if (e?.type !== 'turn/start') continue;
+    const seq = Number(e.seq);
+    if (Number.isFinite(seq) && seq > lastTurnStart) lastTurnStart = seq;
+  }
+  if (!Number.isFinite(lastTurnStart)) return null;
+  const candidates = nodes.filter((seq) => Number(seq) < lastTurnStart);
+  if (candidates.length < 4) return null;
+  const start = candidates[0];
+  const end = candidates[candidates.length - 1];
+  return start === end ? null : { start, end };
+}
+
+/**
+ * 轮首压缩：父会话刚派活、子会话还没跑第一步时，把上一轮之前的历史折叠掉。
+ * 这是空闲看门狗的唯一补充——`compactNow` 要求 agent 空闲，这里 agent 正在起轮，
+ * 只能用 `compactRegion` 自己选区间。任何失败都吞掉，绝不阻塞本轮。
+ * 默认关闭：工作区设置 `{ "turnStartCompact": true }` 才启用。
+ */
+export async function compactAtTurnStart({ ctx, agent, logger, ws } = {}) {
+  try {
+    const session = agent?.session;
+    if (!session) return null;
+    const dir = ws ?? (typeof session.header?.cwd === 'string' ? session.header.cwd : null);
+    if (!dir || !fs.existsSync(path.join(harnessDir(dir), 'kit.json'))) return null;
+    const settings = readContextSettings(dir);
+    if (settings.turnStartCompact !== true) return null;
+    const kit = readKit(dir);
+    if (!autoCompactEnabled(kit, settings)) return null;
+    const compaction = ctx?.get?.('compaction');
+    const meter = ctx?.get?.('tokenMeter');
+    if (!compaction || !meter) return null;
+    let pressure = null;
+    try { pressure = meter.contextPressure(session); } catch { return null; }
+    const before = Number(pressure?.pressureTokens);
+    const budget = readContextBudget(kit, Number(pressure?.contextWindow), settings);
+    if (!budget || !Number.isFinite(before) || before <= budget) return null;
+    const range = selectTurnStartRange(session);
+    if (!range) return null;
+    const result = await compaction.compactRegion(range.start, range.end, agent, new AbortController().signal);
+    logger?.info?.(`harness-kit 轮首压缩：折叠 ${result?.shadowedTokenCount ?? 0} tokens（压缩前 ${before}，预算 ${budget}）`);
+    return result ?? null;
+  } catch (cause) {
+    logger?.warn?.(`harness-kit 轮首压缩跳过：${cause?.message ?? cause}`);
+    return null;
+  }
+}

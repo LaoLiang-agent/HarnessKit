@@ -32,6 +32,7 @@ import { readDecisions } from './worktree.js';
 import { readArchiveFinalizes } from './archive-finalize.js';
 import { discoverSource, readLocalFiles, writeLocalFiles, provisionAllSlots } from './local-files.js';
 import { collectTaskMetrics, readLatestTaskMetrics } from './metrics.js';
+import { compactIdleSessions, readContextSettings, writeContextSettings } from './compact.js';
 import { readLocalModels, writeLocalModels, clearLocalModels } from './local-models.js';
 import { normalizeModelMap } from './models.js';
 import { checkPluginUpdate } from './update.js';
@@ -970,6 +971,26 @@ export function registerPanelApi(ctx) {
   if (typeof advanceTimer.unref === 'function') advanceTimer.unref();
   disposers.push(() => clearInterval(advanceTimer));
 
+  // ---- HK 专属上下文压缩：只对本插件任务绑定的会话、只在空闲间隙、只超预算时压一次。
+  // 不改 DSH 全局 compaction 配置（那是 profile 级、影响所有会话且要重启）。
+  // 30s 轮一次：压缩要调一次摘要模型，不必更勤；同一会话 10 分钟冷却。
+  let compactRunning = false;
+  const compactAttempts = new Map();
+  const compactTick = async () => {
+    if (compactRunning) return;
+    compactRunning = true;
+    try {
+      await compactIdleSessions({ ctx, registry, logger, attempts: compactAttempts });
+    } catch (cause) {
+      logger?.warn?.(`harness-kit 上下文压缩异常：${cause.message}`);
+    } finally {
+      compactRunning = false;
+    }
+  };
+  const compactTimer = setInterval(() => { void compactTick(); }, 30_000);
+  if (typeof compactTimer.unref === 'function') compactTimer.unref();
+  disposers.push(() => clearInterval(compactTimer));
+
   mount({
     kind: 'exact',
     path: '/harness-kit/state',
@@ -1052,6 +1073,9 @@ export function registerPanelApi(ctx) {
               applyMode: kit.applyMode ?? 'auto',
               legacyConfig: readLegacyConfig(ws.path),
             },
+            // 上下文压缩设置：工作区级、本机、git 忽略（.harness/local/context.json）
+            context: readContextSettings(ws.path),
+            contextDefaults: { autoCompact: true, budget: '20%', turnStartCompact: false },
             sync: syncHealth(ws.path),
             catalog: await listModelCatalog(llm),
             presetModels: logicalModelNames(kit, localModels),
@@ -1075,6 +1099,18 @@ export function registerPanelApi(ctx) {
             const r = setMember(ws.path, { display: m.display.trim(), slug: m.slug.trim() });
             if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
             return sendJson(res, 200, { ok: true, member: r.member });
+          }
+          if (patch?.context !== undefined) {
+            const c = patch.context;
+            if (c == null || typeof c !== 'object' || Array.isArray(c)) {
+              return sendJson(res, 400, { ok: false, error: 'context 需为 {autoCompact?, budget?, turnStartCompact?}' });
+            }
+            try {
+              const saved = writeContextSettings(ws.path, c);
+              return sendJson(res, 200, { ok: true, context: saved });
+            } catch (err) {
+              return sendJson(res, 400, { ok: false, error: err.message });
+            }
           }
           const r = updateKit(ws.path, patch);
           if (r.error) return sendJson(res, 400, { ok: false, error: r.error });

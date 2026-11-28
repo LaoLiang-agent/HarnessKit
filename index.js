@@ -12,6 +12,7 @@ import { readKit, wsRoot } from './kernel/paths.js';
 import { collectModelRoutes } from './kernel/models.js';
 import { readLocalModels } from './kernel/local-models.js';
 import { installImBridge } from './kernel/im-bridge.js';
+import { compactAtTurnStart } from './kernel/compact.js';
 
 export const inject = ['commands', 'tools'];
 
@@ -53,6 +54,23 @@ export function apply(ctx) {
     const disposers = installImBridge(uqCtx);
     uqCtx.get('logger')?.info?.('harness-kit: IM bridge installed');
     return () => disposers.forEach((d) => d());
+  });
+
+  // 轮首压缩：父会话刚派活、子会话还没跑第一步时补一次压缩。
+  // 空闲看门狗覆盖不到「父会话立刻又派活」的场景；这里在 agent/pre-step 的
+  // 第一步之前介入（此时 agent 不是空闲态，只能用 compactRegion）。默认关闭，
+  // 由工作区设置 .harness/local/context.json 的 turnStartCompact 打开。
+  ctx.inject(['compaction', 'tokenMeter'], (compactCtx) => {
+    const logger = compactCtx.get('logger');
+    const dispose = compactCtx.on('agent/pre-step', async (payload, next) => {
+      try {
+        if (payload?.step === 1 && payload?.agent) {
+          await compactAtTurnStart({ ctx: compactCtx, agent: payload.agent, logger });
+        }
+      } catch { /* 压缩失败绝不阻塞本轮 */ }
+      return next();
+    }, { global: true });
+    return () => dispose();
   });
 
   ctx.get('logger')?.info?.('harness-kit: loaded (commands + guards)');
