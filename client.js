@@ -420,6 +420,7 @@ window.__ModuleLoader__.load({
       const [histOpen, setHistOpen] = useState(false);
       const [histQuery, setHistQuery] = useState('');
       const [modal, setModal] = useState(null); // {name, desc, refs:[{path,name,kind}], pathDraft}
+      const [claimModal, setClaimModal] = useState(null); // {tasks:[{task,status,updated,hint}], selected:Set}
       const [insightModal, setInsightModal] = useState(null); // 任务运行记录弹窗（活动/历史共用）
       const [syncPreview, setSyncPreview] = useState(null); // 资产同步预览 {data, selected}
       const [browse, setBrowse] = useState(null); // 参考材料浏览：{dir, parent, entries, selected, loading, error}
@@ -725,12 +726,17 @@ window.__ModuleLoader__.load({
       }, [ws]);
 
       const startTaskModal = useCallback(() => {
+        if (!config?.member) {
+          setView('config');
+          toast('请先在「设置 → 基础 → 成员」里设置成员名，再新建任务', false);
+          return;
+        }
         uploadBatch.current = null;
         setUploading(null);
         setBrowse(null);
         setModal({ name: '', desc: '', refs: [], pathDraft: '' });
         loadBranches();
-      }, [loadBranches]);
+      }, [loadBranches, config?.member]);
 
       const addRefs = useCallback((items) => {
         setModal((prev) => {
@@ -897,6 +903,28 @@ window.__ModuleLoader__.load({
         }).catch((e) => toast(e.message, false)).finally(() => setBusy(false));
       }, [ws, uiWorkspace, run, toast, fetchState]);
 
+      // 工作区配置预载：成员名是新建任务门禁，面板加载与切区时都要拿到。
+      useEffect(() => {
+        if (!ws) { setConfig(null); return; }
+        fetch(`/harness-kit/config?workspace=${encodeURIComponent(ws.id)}`, { cache: 'no-store' })
+          .then((r) => r.json()).then((j) => setConfig(j.ok ? j : null)).catch(() => setConfig(null));
+      }, [ws?.id]);
+      // 认领迁移（②）：设置成员名后，若遗留看板里有本机证据的进行中任务，弹窗引导迁入本人分片。
+      useEffect(() => {
+        const candidates = ws?.claimCandidates ?? [];
+        if (!ws || !config?.member || candidates.length === 0) { setClaimModal(null); return; }
+        const key = `harness-kit.claimPrompted.${ws.id}.${config.member.slug}`;
+        try {
+          if (localStorage.getItem(key)) return;
+        } catch { /* 无痕模式：每次进面板都提示一次也可接受 */ }
+        setClaimModal({ tasks: candidates, selected: new Set(candidates.map((t) => t.task)) });
+      }, [ws?.id, config?.member?.slug, JSON.stringify((ws?.claimCandidates ?? []).map((t) => t.task))]);
+      const dismissClaimModal = useCallback((remember = true) => {
+        if (remember && ws && config?.member) {
+          try { localStorage.setItem(`harness-kit.claimPrompted.${ws.id}.${config.member.slug}`, new Date().toISOString()); } catch { /* ignore */ }
+        }
+        setClaimModal(null);
+      }, [ws, config?.member?.slug]);
       // 进入配置/动态视图时拉数据
       useEffect(() => {
         if (!ws) return;
@@ -978,6 +1006,8 @@ window.__ModuleLoader__.load({
         }).then((r) => r.json()).then((j) => {
           toast(j.ok ? okMsg : j.error || '保存失败', j.ok);
           if (j.ok) {
+            // 成员名保存后立刻刷新主面板状态：新建任务门禁、泳道锚点与认领弹窗都依赖它。
+            if (patch?.member !== undefined) setTimeout(fetchState, 300);
             fetch(`/harness-kit/config?workspace=${encodeURIComponent(ws.id)}`, { cache: 'no-store' })
               .then((r) => r.json()).then((c) => setConfig(c.ok ? c : null)).catch(() => {});
           }
@@ -989,7 +1019,7 @@ window.__ModuleLoader__.load({
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, margin: '12px 0' } },
             h('button', { style: S.iconBtn, onClick: () => setView('main') }, '←'),
             h('span', { style: S.hTitle }, `工作区 · ${ws.title || ws.id}`)),
-          !config ? h('div', { style: S.empty }, '加载中…') : h(ConfigView, { config, syncMeta, ws, busy, saveConfig, runInit: runInitPanel, onOrchestrate: () => run('/hk-init'), catalog: config.catalog ?? [], toast, updateInfo, updateChecking, onCheckUpdate: checkUpdate, onShowUpdate: () => setShowUpdate(true) }),
+          !config ? h('div', { style: S.empty }, '加载中…') : h(ConfigView, { config, syncMeta, ws, busy, saveConfig, runInit: runInitPanel, onOrchestrate: () => run('/hk-init'), catalog: config.catalog ?? [], toast, updateInfo, updateChecking, onCheckUpdate: checkUpdate, onShowUpdate: () => setShowUpdate(true), onRefresh: () => { fetch(`/harness-kit/config?workspace=${encodeURIComponent(ws.id)}`, { cache: 'no-store' }).then((r) => r.json()).then((c) => setConfig(c.ok ? c : null)).catch(() => {}); fetchState(); } }),
         ), h('div', { style: S.toastWrap }, toasts.map((tst) => h('div', { key: tst.id, style: S.toast(tst.ok), onClick: () => !tst.ok && setToasts((ts) => ts.filter((x) => x.id !== tst.id)) }, tst.text))));
       }
 
@@ -1048,7 +1078,13 @@ window.__ModuleLoader__.load({
           h('div', { style: S.cardTitle },
             t.task,
             t.profile && t.profile !== '—' && h('span', { style: S.capsule }, t.profile),
-            t.claimer && h('span', { style: S.avatar, title: `认领人：${t.claimer}` }, t.claimer.slice(0, 1).toUpperCase())),
+            t.claimer && (t.ownerSlug && ws.avatars?.[t.ownerSlug]
+              ? h('img', {
+                  src: `/harness-kit/member-avatar?workspace=${encodeURIComponent(ws.id)}&slug=${encodeURIComponent(t.ownerSlug)}&v=${ws.avatars[t.ownerSlug].v}`,
+                  title: `认领人：${t.claimer}（${t.ownerSlug}）`,
+                  style: { width: 18, height: 18, borderRadius: '50%', objectFit: 'cover', flexShrink: 0 },
+                })
+              : h('span', { style: S.avatar, title: `认领人：${t.claimer}${t.ownerSlug ? `（${t.ownerSlug}）` : ''}` }, t.claimer.slice(0, 1).toUpperCase()))),
           h('div', { style: S.statusLine },
             t.status === 'AWAITING_ARCHIVE' ? '已完成' : cur ? `${cur.kind === 'approval' ? '⛔ ' : ''}${stageLabel(cur.name)}` : '—',
             ' · ', relDay(t.updated),
@@ -1138,20 +1174,36 @@ window.__ModuleLoader__.load({
               a.sync && h('button', { style: S.btn(busy, false), disabled: busy, onClick: pullSync }, '拉取远端'),
               a.sync && h('button', { style: S.btn(busy, true), disabled: busy, onClick: openSyncPreview }, '提交并同步'),
             ))),
-          // 泳道
+          // 成员名未设置：新建任务被内核/面板双重门禁阻断，常驻引导设置。
+          !config?.member && h('div', { style: { ...S.attn('warn'), marginTop: 12 } },
+            h('span', null, '👤'),
+            h('span', { style: { flex: 1 } }, '尚未设置成员名：任务看板将按成员分片归档，请先设置后再新建任务。'),
+            h('button', { style: S.btn(busy, true), disabled: busy, onClick: () => setView('config') }, '去设置')),
+          // 成员泳道（②）：本人第一行 → 其他成员按活跃度 → 未分配垫底；行内仍按 规划/实施/待归档 分列。
           active.length === 0
             ? h('div', { style: S.empty },
                 h('div', { style: { fontSize: 28, marginBottom: 8 } }, '🛠'),
                 h('div', null, '还没有进行中的任务'),
                 h('button', { style: { ...S.btn(false, true), marginTop: 10 }, onClick: startTaskModal }, '立一个新项'))
-            : h('div', { style: S.lanes },
-                LANES.map((lane) => {
-                  const ts = active.filter((t) => t.lane === lane.id);
-                  return h('div', { key: lane.id, style: S.lane },
-                    h('div', { style: S.laneHead }, h('span', null, lane.name), h('span', null, ts.length)),
-                    ts.length === 0 ? h('div', { style: { fontSize: 11, color: V.idle, textAlign: 'center', padding: '12px 0' } }, '—')
-                      : ts.map(card));
-                })),
+            : (ws.lanes ?? []).map((group) => {
+                const ts = group.tasks.filter((t) => t.lane !== 'done');
+                if (ts.length === 0 && !group.mine) return null;
+                return h('div', { key: group.kind ?? group.slug ?? 'lane', style: { marginTop: 12 } },
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 } },
+                    h('span', { style: { fontSize: 12, fontWeight: 700, color: group.mine ? V.brand : group.unassigned ? V.sub : V.text } },
+                      group.mine ? `我的看板 · ${group.display}` : group.unassigned ? '未分配 / 历史遗留' : group.display),
+                    h('span', { style: { fontSize: 11, color: V.sub } }, `${ts.length} 个进行中`),
+                    group.kind === 'others' && h('span', { style: { fontSize: 11, color: V.idle } }, '（成员归属见卡片头像/名字）'),
+                    group.unassigned && h('span', { style: { fontSize: 11, color: V.idle } }, '（旧版单一 board.md；认领后迁入个人分片）')),
+                  h('div', { style: S.lanes },
+                    LANES.map((lane) => {
+                      const laneTasks = ts.filter((t) => t.lane === lane.id);
+                      return h('div', { key: lane.id, style: S.lane },
+                        h('div', { style: S.laneHead }, h('span', null, lane.name), h('span', null, laneTasks.length)),
+                        laneTasks.length === 0 ? h('div', { style: { fontSize: 11, color: V.idle, textAlign: 'center', padding: '12px 0' } }, '—')
+                          : laneTasks.map(card));
+                    })));
+              }),
           // 历史任务板（折叠）
           done.length > 0 && h('div', { style: S.history },
             h('div', { style: S.histHead, onClick: () => setHistOpen(!histOpen) },
@@ -1159,9 +1211,10 @@ window.__ModuleLoader__.load({
             histOpen && h('div', { style: { padding: '0 12px 12px' } },
               h('input', { style: { ...S.input, width: 220, marginBottom: 8 }, placeholder: '搜索任务名…', value: histQuery, onChange: (e) => setHistQuery(e.target.value) }),
               h('table', { style: S.table },
-                h('thead', null, h('tr', null, ['任务', '流程', '完成时间', ''].map((x, i) => h('th', { key: `${x}-${i}`, style: S.th }, x)))),
+                h('thead', null, h('tr', null, ['任务', '负责人', '流程', '完成时间', ''].map((x, i) => h('th', { key: `${x}-${i}`, style: S.th }, x)))),
                 h('tbody', null, histRows.map((t) => h('tr', { key: t.task },
                   h('td', { style: S.td }, t.task),
+                  h('td', { style: S.td }, t.ownerDisplay ?? t.claimer ?? '—'),
                   h('td', { style: S.td }, t.profile),
                   h('td', { style: S.td }, relDay(t.updated)),
                   h('td', { style: S.td }, h('button', {
@@ -1374,6 +1427,42 @@ window.__ModuleLoader__.load({
                   setUploading(null);
                 },
               }, '立项')))),
+        // 认领迁移弹窗（②）：遗留 board.md 里疑似本人的进行中任务 → 迁入 tasks/<slug>/board.md。
+        claimModal && h('div', { style: S.overlayBox },
+          h('div', { style: S.modal, onClick: (e) => e.stopPropagation() },
+            h('div', { style: { ...S.hTitle, marginBottom: 8 } }, '认领进行中任务'),
+            h('div', { style: { fontSize: 12, color: V.sub, marginBottom: 10, lineHeight: 1.6 } },
+              `检测到 ${claimModal.tasks.length} 个仍在旧版统一看板、且本机有操作记录的任务。认领后它们会迁入你的分片（tasks/${config?.member?.slug}/board.md），后续看板更新只写你的分片；已完成历史任务保持不动。`),
+            h('div', { style: { maxHeight: 260, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 12 } },
+              claimModal.tasks.map((t) => h('label', { key: t.task, style: { display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 12, cursor: 'pointer', padding: '6px 8px', border: `1px solid ${V.border2}`, borderRadius: 6, background: V.fieldBg } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: claimModal.selected.has(t.task),
+                  onChange: (e) => {
+                    const next = new Set(claimModal.selected);
+                    if (e.target.checked) next.add(t.task); else next.delete(t.task);
+                    setClaimModal({ ...claimModal, selected: next });
+                  },
+                }),
+                h('span', { style: { flex: 1 } },
+                  h('div', null, h('b', null, t.task), ` · ${t.status}`),
+                  h('div', { style: { color: V.sub, fontSize: 11, marginTop: 2 } }, `${t.updated || '—'}${t.hint && t.hint !== '—' ? ` · ${t.hint}` : ''}`))))),
+            h('div', { style: { display: 'flex', gap: 8, justifyContent: 'flex-end' } },
+              h('button', { style: S.btn(false), onClick: () => dismissClaimModal(true) }, '暂不认领'),
+              h('button', {
+                style: S.btn(busy || claimModal.selected.size === 0, true),
+                disabled: busy || claimModal.selected.size === 0,
+                onClick: () => {
+                  setBusy(true);
+                  fetch('/harness-kit/claim-board', {
+                    method: 'POST', headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ workspace: ws.id, tasks: [...claimModal.selected] }),
+                  }).then((r) => r.json()).then((j) => {
+                    toast(j.ok ? `已认领 ${j.moved?.length ?? 0} 个任务到你的看板` : (j.error || '认领失败'), j.ok);
+                    if (j.ok) { dismissClaimModal(true); fetchState(); }
+                  }).catch((e) => toast(e.message, false)).finally(() => setBusy(false));
+                },
+              }, `认领 ${claimModal.selected.size} 个任务`)))),
         // Toast
         h('div', { style: S.toastWrap },
           toasts.map((tst) => h('div', {
@@ -1384,7 +1473,7 @@ window.__ModuleLoader__.load({
     }
 
     // ---------- 配置视图组件 ----------
-    function ConfigView({ config, syncMeta, ws, busy, saveConfig, runInit, onOrchestrate, catalog, toast, updateInfo, updateChecking, onCheckUpdate, onShowUpdate }) {
+    function ConfigView({ config, syncMeta, ws, busy, saveConfig, runInit, onOrchestrate, catalog, toast, updateInfo, updateChecking, onCheckUpdate, onShowUpdate, onRefresh }) {
       const k = config.kit;
       const initGap = (ws?.attention ?? []).find((a) => a.kind === 'init-incomplete') ?? null;
       const modelEntry = (provider, model) => (catalog ?? [])
@@ -1618,6 +1707,30 @@ window.__ModuleLoader__.load({
         }).catch((e) => toast(e.message, false)).finally(() => setImBusy(false));
       };
 
+      // 成员名（本机 .harness/local/member.json + 资产仓库 OWNER）：新建任务门禁。
+      const member = config.member ?? null;
+      const [memberDisplay, setMemberDisplay] = useState(member?.display ?? '');
+      const [memberSlug, setMemberSlug] = useState(member?.slug ?? '');
+      const [avatarBusy, setAvatarBusy] = useState(false);
+      const [avatarVer, setAvatarVer] = useState(0);
+      const avatarPickRef = useRef(null);
+      const memberNeedsSlug = memberDisplay.trim() && !/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(memberDisplay.trim());
+      useEffect(() => {
+        setMemberDisplay(member?.display ?? '');
+        setMemberSlug(member?.slug ?? '');
+      }, [ws.id, member?.slug, member?.display]);
+      const memberSlugOk = /^[a-z0-9][a-z0-9-]{0,31}$/.test((memberNeedsSlug ? memberSlug : memberDisplay).trim());
+      const saveMember = () => {
+        const display = memberDisplay.trim();
+        const slug = (memberNeedsSlug ? memberSlug : display).trim();
+        if (!display) { toast('成员名不能为空', false); return; }
+        if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(slug)) {
+          toast('仓库目录名只允许小写英文/数字/连字符，字母或数字开头，≤32 字符；不能输入中文', false);
+          return;
+        }
+        saveConfig({ member: { display, slug } }, '成员名已保存');
+      };
+
       const kv = (label, value) => h('div', { style: S.kv }, h('span', { style: { color: V.sub, minWidth: 96 } }, label), h('span', null, value ?? '—'));
 
       // 设置页分类 Tab
@@ -1648,6 +1761,66 @@ window.__ModuleLoader__.load({
 
         // 基础 Tab
         tab === 'basic' && h('div', null,
+          h('div', { style: S.section },
+            h('div', { style: S.secTitle }, '成员'),
+            h('div', { style: { fontSize: 12, color: V.sub, marginBottom: 8, lineHeight: 1.6 } },
+              '成员名用于看板分片与任务归属：必须设置后才能新建任务。展示名可以是中文；仓库目录名（slug）只允许小写英文/数字/连字符。'),
+            member && h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 } },
+              h('span', { style: { minWidth: 96, fontSize: 12, color: V.sub } }, '头像（可选）'),
+              member.avatar
+                ? h('img', {
+                    src: `/harness-kit/member-avatar?workspace=${encodeURIComponent(ws.id)}&slug=${encodeURIComponent(member.slug)}&v=${avatarVer}`,
+                    style: { width: 32, height: 32, borderRadius: '50%', objectFit: 'cover', border: `1px solid ${V.border2}` },
+                  })
+                : h('span', { style: { ...S.avatar, width: 32, height: 32, fontSize: 14 } }, (member.display || '?').slice(0, 1).toUpperCase()),
+              h('button', { style: S.btn(avatarBusy), disabled: avatarBusy, onClick: () => avatarPickRef.current?.click() }, avatarBusy ? '上传中…' : (member.avatar ? '更换头像' : '上传头像')),
+              member.avatar && h('button', {
+                style: S.btn(avatarBusy), disabled: avatarBusy,
+                onClick: () => {
+                  setAvatarBusy(true);
+                  fetch(`/harness-kit/member-avatar?workspace=${encodeURIComponent(ws.id)}`, { method: 'DELETE' })
+                    .then(readJsonResponse).then((j) => {
+                      toast(j.ok ? '头像已删除' : (j.error || '删除失败'), j.ok);
+                      if (j.ok) { setAvatarVer(Date.now()); onRefresh?.(); }
+                    }).catch((e) => toast(e.message, false)).finally(() => setAvatarBusy(false));
+                },
+              }, '删除'),
+              h('input', {
+                ref: avatarPickRef, type: 'file', accept: '.jpg,.jpeg,.png,image/jpeg,image/png', style: { display: 'none' },
+                onChange: (e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!f) return;
+                  if (!/\.(jpe?g|png)$/i.test(f.name)) { toast('头像只支持 JPG / JPEG / PNG 格式', false); return; }
+                  if (f.size > 2 * 1024 * 1024) { toast('头像超过 2 MB 上限', false); return; }
+                  setAvatarBusy(true);
+                  fetch(`/harness-kit/member-avatar?workspace=${encodeURIComponent(ws.id)}`, {
+                    method: 'POST', headers: { 'content-type': f.type || 'application/octet-stream' }, body: f,
+                  }).then(readJsonResponse).then((j) => {
+                    toast(j.ok ? '头像已保存' : (j.error || '上传失败'), j.ok);
+                    if (j.ok) { setAvatarVer(Date.now()); onRefresh?.(); }
+                  }).catch((err) => toast(err.message, false)).finally(() => setAvatarBusy(false));
+                },
+              }),
+              h('span', { style: { fontSize: 11, color: V.sub } }, 'JPG / JPEG / PNG，≤2MB；不上传则显示名首字母')),
+            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' } },
+              h('span', { style: { minWidth: 96, fontSize: 12, color: V.sub } }, '成员名'),
+              h('input', { style: { ...S.input, width: 180 }, value: memberDisplay, placeholder: '例如：梁亮 或 leo', onChange: (e) => setMemberDisplay(e.target.value) }),
+              memberNeedsSlug && h('span', { style: { minWidth: 120, fontSize: 12, color: V.sub } }, '仓库目录名'),
+              memberNeedsSlug && h('input', {
+                style: { ...S.input, width: 160, ...(memberSlugOk ? {} : { borderColor: V.err }), ...(member ? { opacity: 0.65, cursor: 'not-allowed' } : {}) },
+                value: memberSlug,
+                placeholder: '例如：liangliang',
+                disabled: !!member,
+                title: member ? '仓库目录名保存后不可修改' : '只允许小写英文/数字/连字符',
+                onChange: (e) => { if (!member) setMemberSlug(e.target.value.replace(/[^a-z0-9-]/gi, '').toLowerCase().slice(0, 32)); },
+              }),
+              memberNeedsSlug && !member && !memberSlugOk && h('span', { style: { fontSize: 11, color: V.err } }, '仅小写英文/数字/-'),
+              h('button', { style: S.btn(busy, true), disabled: busy || !memberDisplay.trim() || !memberSlugOk, onClick: saveMember }, '保存')),
+            member && h('div', { style: { fontSize: 12, color: V.sub } },
+              `当前：${member.display}（tasks/${member.slug}/board.md）${member.display !== member.slug ? '；展示名可随时改，slug 不可改' : ''}`),
+            !member && h('div', { style: { fontSize: 12, color: V.warn } },
+              '未设置：新建任务会被拦截，设置后自动归属到本人泳道。')),
           h('div', { style: S.section },
             h('div', { style: S.secTitle }, '资产仓库'),
             kv('地址', k.assets?.url),

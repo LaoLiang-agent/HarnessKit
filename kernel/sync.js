@@ -9,6 +9,8 @@ import { runGit } from './exec.js';
 
 const APPEND_ONLY_FILES = new Set(['memory/index.md', 'specs/_index.md', 'tasks/board.md', 'tasks/claims.json']);
 const APPEND_ONLY_RE = /^deliverables\/_archive\/[^/]+\/rounds\.md$/;
+const MEMBER_BOARD_RE = /^tasks\/[a-z0-9][a-z0-9-]{0,31}\/board\.md$/;
+// 成员分片是「单人单文件」：同步时按行三路合并，而不是前缀追加（同一人两台机器会改同一行）。
 
 // --------------------------------------------------------------- 资产冲突的三路合并
 // 看板不是“纯追加”：两边各改不同任务行、或同一任务一行先暂停后归档，都会让
@@ -108,6 +110,11 @@ function localStamp(d = new Date()) {
 
 export function isAppendOnly(rel) {
   return APPEND_ONLY_FILES.has(rel) || APPEND_ONLY_RE.test(rel);
+}
+
+/** 成员看板分片：冲突时按看板行三路合并（不是纯追加）。 */
+export function isMemberBoard(rel) {
+  return MEMBER_BOARD_RE.test(rel);
 }
 
 const ok = (text, extra) => ({ kind: 'success', text, ...(extra ?? {}) });
@@ -449,7 +456,7 @@ export async function syncAssets(ws, kit, { allowDeletions = false, paths = null
           const theirs = await g(['show', `:3:${f}`]);
           if (base.code !== 0 || ours.code !== 0 || theirs.code !== 0) continue;
 
-          if (f === 'tasks/board.md') {
+          if (f === 'tasks/board.md' || isMemberBoard(f)) {
             const text = mergeBoardText(base.stdout, ours.stdout, theirs.stdout);
             if (text === null) continue;
             fs.writeFileSync(path.join(hd, f), text, 'utf8');

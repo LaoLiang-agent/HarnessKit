@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""update_board.py — 看板（.harness/tasks/board.md）唯一写入门禁。
+"""update_board.py — 看板（.harness/tasks/board.md 与成员分片 tasks/<slug>/board.md）唯一写入门禁。
 
-纪律：PM/Worker **禁止直接编辑 board.md**，一律经本脚本更新（内核 updateBoard 只机械
+纪律：PM/Worker **禁止直接编辑看板文件**，一律经本脚本更新；已设置成员名时写 tasks/<slug>/board.md，--check/--repair 聚合遗留与全部成员分片（内核 updateBoard 只机械
 更新「状态/上次活动」两列，且本脚本提供的校验它不做）。漂移教训见 DESIGN.md：
 自由手写导致单元格混入 `|` 破列（15/16 列）、续接提示膨胀到 11 万字符。
 
@@ -169,7 +169,28 @@ TEMPLATE = """# 任务看板
 """
 
 
+root = Path.cwd()
+_member_override = ""
+
+
+def member_slug() -> str:
+    """写入目标 slug：--member 优先，其次 .harness/local/member.json；缺失/非法 → ''。"""
+    if _member_override:
+        return _member_override
+    p = root / ".harness" / "local" / "member.json"
+    try:
+        import json
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        slug = str(raw.get("slug") or "").strip()
+        return slug if re.match(r"^[a-z0-9][a-z0-9-]{0,31}$", slug) else ""
+    except Exception:
+        return ""
+
+
 def board_path(root: Path) -> Path:
+    slug = member_slug()
+    if slug:
+        return root / ".harness" / "tasks" / slug / "board.md"
     return root / ".harness" / "tasks" / "board.md"
 
 
@@ -367,37 +388,66 @@ def cmd_update(root: Path, args) -> int:
     return 0
 
 
+def board_files(root: Path):
+    """体检/修复目标：遗留 board.md + 全部成员分片（存在才返回）。"""
+    tasks = root / ".harness" / "tasks"
+    files = []
+    legacy = tasks / "board.md"
+    if legacy.is_file():
+        files.append(legacy)
+    if tasks.is_dir():
+        for entry in sorted(tasks.iterdir(), key=lambda p: p.name):
+            if entry.is_dir() and re.match(r"^[a-z0-9][a-z0-9-]{0,31}$", entry.name):
+                f = entry / "board.md"
+                if f.is_file():
+                    files.append(f)
+    return files
+
+
 def cmd_check(root: Path) -> int:
-    board = board_path(root)
-    if not board.is_file():
+    files = board_files(root)
+    if not files:
         print("ℹ️ 无 board.md，跳过")
         return 0
-    _, rows = read_rows(board.read_text(encoding="utf-8"))
     bad = 0
     seen = {}
-    for i, cells in rows:
-        if cells[0] in seen:
-            print(f"❌ 行{i + 1} [{cells[0]}] 任务名重复（首见于行{seen[cells[0]] + 1}，契约：一任务一行）")
-            bad += 1
-        else:
-            seen[cells[0]] = i
-        problems = validate(cells, root)
-        for p in problems:
-            print(f"❌ 行{i + 1} [{cells[0]}] {p}")
-            bad += 1
+    total = 0
+    for board in files:
+        _, rows = read_rows(board.read_text(encoding="utf-8"))
+        total += len(rows)
+        for i, cells in rows:
+            if cells[0] in seen:
+                print(f"❌ {board.relative_to(root)} 行{i + 1} [{cells[0]}] 任务名重复（首见于 {seen[cells[0]]}，契约：一任务一行）")
+                bad += 1
+            else:
+                seen[cells[0]] = f"{board.relative_to(root)}:{i + 1}"
+            problems = validate(cells, root)
+            for p in problems:
+                print(f"❌ {board.relative_to(root)} 行{i + 1} [{cells[0]}] {p}")
+                bad += 1
     if bad:
         print(f"看板体检 FAIL：{bad} 处违规。修复：python3 .harness/scripts/update_board.py --repair --write")
         return 1
-    print(f"✅ 看板体检 PASS（{len(rows)} 行全合规）")
+    print(f"✅ 看板体检 PASS（{len(files)} 个看板 {total} 行全合规）")
     return 0
 
 
 def cmd_repair(root: Path, write: bool) -> int:
-    """规范化存量行：破列合并、状态提纯、Profile 映射、超长截断、DONE→已归档。"""
-    board = board_path(root)
-    if not board.is_file():
+    """规范化存量行：破列合并、状态提纯、Profile 映射、超长截断、DONE→已归档。
+    覆盖遗留 board.md 与全部成员分片。"""
+    files = board_files(root)
+    if not files:
         print("ℹ️ 无 board.md，跳过")
         return 0
+    total_changed = 0
+    for board in files:
+        changed = repair_one(root, board, write)
+        total_changed += changed
+    print(f"{'已修复' if write else 'dry-run：将修复'} {total_changed} 行（{len(files)} 个看板）" + ("" if write else "（加 --write 落盘）"))
+    return 0
+
+
+def repair_one(root: Path, board: Path, write: bool) -> int:
     lines, rows = read_rows(board.read_text(encoding="utf-8"))
     changed = 0
     # 旧 4 列看板迁移（任务|状态|负责|更新）：先换成 7 列表头，再把旧列映射到新列。
@@ -518,15 +568,17 @@ def cmd_repair(root: Path, write: bool) -> int:
         # 内容合规但行文本带冗余填充（空格撑宽）时也重渲染
         if write and lines[i] != render_row(cells):
             lines[i] = render_row(cells)
-    print(f"{'已修复' if write else 'dry-run：将修复'} {changed}/{len(rows)} 行" + ("" if write else "（加 --write 落盘）"))
+    if changed:
+        print(f"── {board.relative_to(root)}：{'已修复' if write else '将修复'} {changed}/{len(rows)} 行")
     if write and changed:
         if drop:
             lines = [line for i, line in enumerate(lines) if i not in drop]
         board.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return 0
+    return changed
 
 
 def main() -> int:
+    global root
     ap = argparse.ArgumentParser(description="看板唯一写入门禁（格式契约见模块 docstring）")
     ap.add_argument("task", nargs="?", help="任务名")
     ap.add_argument("--status")
@@ -535,16 +587,25 @@ def main() -> int:
     ap.add_argument("--branch")
     ap.add_argument("--hint")
     ap.add_argument("--at", help="覆盖上次活动时间戳（YYYY-MM-DD[ HH:mm]，仅日期补 00:00）；默认当前时间")
+    ap.add_argument("--member", help="写入指定成员分片（默认按 .harness/local/member.json；--check/--repair 始终覆盖全部看板）")
     ap.add_argument("--check", action="store_true", help="校验整个看板")
     ap.add_argument("--repair", action="store_true", help="规范化存量行（默认 dry-run）")
     ap.add_argument("--write", action="store_true", help="配合 --repair 落盘")
     args = ap.parse_args()
     root = Path.cwd()
+    if args.member:
+        slug = str(args.member).strip()
+        if not re.match(r"^[a-z0-9][a-z0-9-]{0,31}$", slug):
+            print(f"❌ --member 非法：{args.member!r}（只允许小写英文/数字/连字符）")
+            return 2
+        global _member_override
+        _member_override = slug
 
     if args.check:
         return cmd_check(root)
     if args.repair:
-        return cmd_repair(root, args.write)
+        rc = cmd_repair(root, args.write)
+        return 0 if rc == 0 else rc
     if not args.task:
         ap.error("缺少任务名（或用 --check / --repair）")
     return cmd_update(root, args)

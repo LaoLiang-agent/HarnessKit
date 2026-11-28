@@ -38,6 +38,12 @@ const fake = (ws, rel, content) => {
 const gitEnv = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
 const git = (args, cwd) => execSync(`git ${args}`, { cwd, encoding: 'utf8', env: gitEnv });
 const run = (name, raw, ws, steered = []) => handlers.get(name)({ agent: agentFor(ws, steered), rawInput: raw });
+const setMember = async (ws, display = 'Tester', slug = 'tester') => {
+  const { setMember: sm } = await import(path.join(bundleRoot, 'kernel/members.js'));
+  const r = sm(ws, { display, slug });
+  if (r.error) throw new Error(r.error);
+  return r.member;
+};
 
 const cleanups = [];
 const ws0 = mkws();
@@ -59,6 +65,7 @@ section('hk-init 骨架/物化/幂等/编排');
   ok('模板使用 AGENTS 命名', fs.existsSync(path.join(ws, '.harness/templates/java/maven-multimodule/root-AGENTS.tmpl')) && !fs.existsSync(path.join(ws, '.harness/templates/java/maven-multimodule/root-CLAUDE.tmpl')));
   ok('新工作区只生成 AGENTS，不生成 CLAUDE', fs.existsSync(path.join(ws, 'AGENTS.md')) && !fs.existsSync(path.join(ws, 'CLAUDE.md')));
   ok('根 AGENTS 子工程地图带维护标记', (() => { const t = fs.readFileSync(path.join(ws, 'AGENTS.md'), 'utf8'); return t.includes('<!-- hk:sources:begin -->') && t.includes('<!-- hk:sources:end -->') && t.includes('Windows 本机'); })());
+  ok('根 AGENTS 看板资源说明含成员分片', fs.readFileSync(path.join(ws, 'AGENTS.md'), 'utf8').includes('tasks/<成员>/board.md'));
   ok('assets.mode=local（默认）', readKitJson(ws).assets?.mode === 'local');
   ok('codebase-guide/overview.md 预置骨架', fs.readFileSync(path.join(ws, '.harness/codebase-guide/overview.md'), 'utf8').includes('项目架构总览'));
   ok('specs/_index.md 预置骨架（含跨域流程节）', (() => { const t = fs.readFileSync(path.join(ws, '.harness/specs/_index.md'), 'utf8'); return t.includes('系统能力索引') && t.includes('跨域流程'); })());
@@ -170,12 +177,14 @@ const remote = (() => {
 }
 
 // ---------------------------------------------------------------- hk-fix
+await setMember(ws0);
 section('hk-fix 直通');
 {
   const ws = mkws();
   cleanups.push(ws);
   fake(ws, 'services/backend/.git/HEAD', 'x');
   await run('hk-init', '', ws);
+  await setMember(ws);
   const steered = [];
   const res = await run('hk-fix', 'login-bug 登录偶发 401', ws, steered);
   ok('bugfix.md 脚手架生成', res.kind === 'success' && fs.existsSync(path.join(ws, '.harness/deliverables/login-bug/bugfix.md')));
@@ -196,6 +205,7 @@ section('hk-fix 参考材料与 hk-new 一致');
   fake(ws, 'req.md', '# 修复要求：登录偶发 401');
   fake(ws, 'docs/proto/home.png', Buffer.from('89504e470d0a1a0a', 'hex'));
   await run('hk-init', '', ws);
+  await setMember(ws);
   const steered = [];
   const res = await run('hk-fix', 'fix-materials 修复登录偶发 401 --file req.md --file docs/proto', ws, steered);
   const taskDir = path.join(ws, '.harness/deliverables/fix-materials');
@@ -213,12 +223,69 @@ section('hk-fix 参考材料与 hk-new 一致');
 }
 
 // ---------------------------------------------------------------- hk-archive
+section('成员名门禁与分片写入');
+{
+  const ws = mkws();
+  cleanups.push(ws);
+  await run('hk-init', '', ws);
+  const blockedNew = await run('hk-new', 'gate-task 描述', ws);
+  ok('未设成员名 → /hk-new 拦截', blockedNew.kind === 'error' && blockedNew.text.includes('成员名'));
+  const blockedFix = await run('hk-fix', 'gate-fix 描述', ws);
+  ok('未设成员名 → /hk-fix 拦截', blockedFix.kind === 'error' && blockedFix.text.includes('成员名'));
+  await setMember(ws, '张三', 'zhangsan');
+  const created = await run('hk-fix', 'gate-fix 描述 --light', ws);
+  ok('设置成员名后允许新建任务', created.kind === 'success' && fs.existsSync(path.join(ws, '.harness/tasks/zhangsan/board.md')));
+  ok('OWNER 记录展示名与 slug', (() => {
+    const owner = JSON.parse(fs.readFileSync(path.join(ws, '.harness/tasks/zhangsan/OWNER'), 'utf8'));
+    return owner.slug === 'zhangsan' && owner.display === '张三' && !!owner.fingerprint;
+  })());
+  ok('新任务行进入成员分片而非遗留看板', (() => {
+    const legacy = fs.existsSync(path.join(ws, '.harness/tasks/board.md')) ? fs.readFileSync(path.join(ws, '.harness/tasks/board.md'), 'utf8') : '';
+    const shard = fs.readFileSync(path.join(ws, '.harness/tasks/zhangsan/board.md'), 'utf8');
+    return !legacy.includes('| gate-fix |') && shard.includes('| gate-fix | PENDING |');
+  })());
+  const { setMember: sm } = await import(path.join(bundleRoot, 'kernel/members.js'));
+  const conflict = sm(ws, { display: '李四', slug: 'zhangsan', fingerprint: 'hk-other' });
+  ok('同 slug 不同指纹 → 撞名拒绝', conflict.error?.includes('已被另一台机器声明'));
+  const badSlug = sm(ws, { display: '梁亮', slug: '梁亮' });
+  ok('slug 含中文 → 设置拒绝', badSlug.error?.includes('slug 非法'));
+  const changeSlug = sm(ws, { display: '张三', slug: 'zhangsan2' });
+  ok('已保存后修改 slug → 拒绝', changeSlug.error?.includes('不可修改'));
+  const changeDisplay = sm(ws, { display: '张三丰', slug: 'zhangsan' });
+  ok('已保存后展示名仍可修改', changeDisplay.ok === true && changeDisplay.member.display === '张三丰');
+  // 成员头像：魔数校验 + 存取删
+  const { detectAvatarExt, saveAvatar, findAvatar, removeAvatar, avatarMap } = await import(path.join(bundleRoot, 'kernel/members.js'));
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+  const jpg = Buffer.from('ffd8ffe000104a46494600', 'hex');
+  ok('头像魔数识别 jpg/png', detectAvatarExt(png) === 'png' && detectAvatarExt(jpg) === 'jpg');
+  ok('拒绝 gif/文本伪装', detectAvatarExt(Buffer.from('474946383961', 'hex')) === null && detectAvatarExt(Buffer.from('not an image')) === null);
+  ok('保存 png 头像并可找到', saveAvatar(ws, 'zhangsan', png).ok === true && findAvatar(ws, 'zhangsan')?.ext === 'png');
+  ok('换 jpg 清理旧 png', saveAvatar(ws, 'zhangsan', jpg).ok === true && findAvatar(ws, 'zhangsan')?.ext === 'jpg' && !fs.existsSync(path.join(ws, '.harness/tasks/zhangsan/avatar.png')));
+  ok('avatarMap 返回 ext 与缓存指纹', (() => { const m = avatarMap(ws); return m.zhangsan?.ext === 'jpg' && typeof m.zhangsan?.v === 'number'; })());
+  ok('非法格式保存被拒', saveAvatar(ws, 'zhangsan', Buffer.from('bad')).error?.includes('JPG'));
+  ok('删除头像后回退无头像', removeAvatar(ws, 'zhangsan') === true && findAvatar(ws, 'zhangsan') === null);
+  const client = fs.readFileSync(path.join(bundleRoot, 'client.js'), 'utf8');
+  ok('设置页仓库目录名输入框限制非 ASCII', client.includes("replace(/[^a-z0-9-]/gi, '').toLowerCase().slice(0, 32)") && client.includes('不能输入中文'));
+  ok('成员保存后刷新主面板状态', client.includes('if (patch?.member !== undefined) setTimeout(fetchState, 300)'));
+  ok('设置页不再用 git 身份预填成员名', !client.includes('memberSuggestion') && !client.includes('suggestion.display') && !client.includes('suggestion.slug'));
+  ok('已保存成员后目录名输入框禁用', client.includes('disabled: !!member') && client.includes('仓库目录名保存后不可修改'));
+  ok('历史任务板展示负责人列', client.includes("['任务', '负责人', '流程', '完成时间', '']") && client.includes('t.ownerDisplay ?? t.claimer ??'));
+  ok('看板卡片用头像替名首字母', client.includes('/harness-kit/member-avatar?workspace=') && client.includes('ws.avatars?.[t.ownerSlug]'));
+  ok('设置页头像上传限 jpg/png', client.includes("accept: '.jpg,.jpeg,.png,image/jpeg,image/png'") && client.includes('头像只支持 JPG / JPEG / PNG 格式'));
+  ok('头像请求用 readJsonResponse（空响应给重启提示）', (() => {
+    const at = client.indexOf('/harness-kit/member-avatar');
+    return at > 0 && !client.slice(at, at + 800).includes('.then((r) => r.json())');
+  })());
+  ok('认领弹窗只在确认后记忆', client.includes('dismissClaimModal(true)') && !client.includes('localStorage.setItem(key, new Date().toISOString());'));
+}
+
 section('hk-archive 归档与预检');
 {
   const ws = mkws();
   cleanups.push(ws);
   fake(ws, 'services/backend/.git/HEAD', 'x');
   await run('hk-init', '', ws);
+  await setMember(ws);
   await run('hk-fix', 't1 描述', ws);
   const fail = await run('hk-archive', 't1', ws);
   ok('无裁决 → 预检 FAIL', fail.kind === 'error' && fail.text.includes('预检 FAIL'));
@@ -229,7 +296,7 @@ section('hk-archive 归档与预检');
     fs.existsSync(path.join(ws, '.harness/deliverables/_archive/t1/bugfix.md')) &&
     fs.readFileSync(path.join(ws, '.harness/deliverables/_archive/t1/rounds.md'), 'utf8').includes('| R0 |') &&
     !fs.existsSync(path.join(ws, '.harness/deliverables/t1')));
-  ok('归档后看板续接提示更新为已归档', /^\| t1 \| DONE \|.*已归档 R0/m.test(fs.readFileSync(path.join(ws, '.harness/tasks/board.md'), 'utf8')));
+  ok('归档后看板续接提示更新为已归档', /^\| t1 \| DONE \|.*已归档 R0/m.test(fs.readFileSync(path.join(ws, '.harness/tasks/tester/board.md'), 'utf8')));
   const finalized = await run('hk-archive', 't1 --finalize', ws);
   ok('归档收尾可确认并清除本机状态', finalized.kind === 'success' && finalized.text.includes('归档收尾已确认'));
   // 归档命令自己的会话是最后采集点：即使任务创建/归档前没有绑定，也要写真实 token，而不是 0 stub。
@@ -258,6 +325,7 @@ section('红线护栏');
   cleanups.push(ws);
   fake(ws, 'services/backend/.git/HEAD', 'x');
   await run('hk-init', '', ws);
+  await setMember(ws);
   let guardFn;
   installGuards({ tools: { guard: (fn) => { guardFn = fn; } } }, null);
   const exec = (name, args) => guardFn({ name, arguments: args, agent: agentFor(ws) });
@@ -287,6 +355,7 @@ section('hk-doctor 体检');
   ok('含全流程定义与模型映射行', res.text.includes('standard ✅') && res.text.includes('_router ✅') && res.text.includes('模型映射'));
   ok('初始化资产全量对账齐全', res.text.includes('初始化资产：✅') && !res.text.includes('初始化资产：❌'));
   ok('看板契约 7 列 ✅', res.text.includes('看板契约：✅'));
+  ok('doctor 含成员配置行', res.text.includes('成员配置：'));
   ok('运行时脚本与 pack 一致 ✅', res.text.includes('运行时脚本：✅'));
   // 手改 scripts → 漂移被点名；重跑 init 刷新后恢复一致
   fs.appendFileSync(path.join(ws, '.harness/scripts/verify.py'), '\n# hand tweak\n');
@@ -332,6 +401,7 @@ section('/hk 统一入口：init / task / close / doctor');
   ok('/hk 无参数返回入口说明', help.kind === 'success' && help.text.includes('/hk init') && help.text.includes('/hk close'));
   const init = await run('hk', 'init', ws);
   ok('/hk init 等价初始化', init.kind === 'success' && fs.existsSync(path.join(ws, '.harness/kit.json')));
+  await setMember(ws);
   const task = await run('hk', 'task unified-one 统一入口立项', ws, []);
   ok('/hk task 等价 /hk-new', task.kind === 'success' && fs.existsSync(path.join(ws, '.harness/deliverables/unified-one/proposal.md')));
   const doctor = await run('hk', 'doctor', ws);
@@ -354,6 +424,7 @@ section('hk-new Bootstrap 脚手架');
   fake(ws, 'docs/proto/login.html', '<main>登录原型</main>');
   fake(ws, 'docs/space name.md', '# 带空格的文件名');
   await run('hk-init', '', ws);
+  await setMember(ws);
   const steered = [];
   const res = await run('hk-new', 'device-onboard 新增设备接入 --file req.md --file docs/proto --file "docs/space name.md"', ws, steered);
   const taskDir = path.join(ws, '.harness/deliverables/device-onboard');
@@ -374,7 +445,7 @@ section('hk-new Bootstrap 脚手架');
   const index = fs.readFileSync(path.join(taskDir, 'inputs/INDEX.md'), 'utf8');
   ok('索引列出文件/图片并提示 read_image', index.includes('proto/home.png') && index.includes('space name.md') && index.includes('图片 1') && index.includes('read_image'));
   ok('立项即生成 handoff（含任务名/读取清单）', (() => { const t = fs.readFileSync(path.join(taskDir, 'handoff.md'), 'utf8'); return t.includes('Handoff — device-onboard') && t.includes('读取清单'); })());
-  ok('看板登记 PENDING（7 列契约）', (() => { const t = fs.readFileSync(path.join(ws, '.harness/tasks/board.md'), 'utf8'); return t.includes('| device-onboard | PENDING |') && t.includes('| 任务名 | 状态 | Profile | Apply进度 | 分支 | 上次活动 | 续接提示 |') && t.includes('状态机'); })());
+  ok('看板登记 PENDING（7 列契约）', (() => { const t = fs.readFileSync(path.join(ws, '.harness/tasks/tester/board.md'), 'utf8'); return t.includes('| device-onboard | PENDING |') && t.includes('| 任务名 | 状态 | Profile | Apply进度 | 分支 | 上次活动 | 续接提示 |') && t.includes('状态机'); })());
   ok('steer bootstrap 剧本（路由表/反问/定稿）', steered.length === 1 && steered[0].includes('路由表') && steered[0].includes('ask_user_question'));
   ok('steer 指向参考材料索引并提示看图', steered[0].includes('inputs/INDEX.md') && steered[0].includes('read_image'));
   const dup = await run('hk-new', 'device-onboard 重复', ws, []);
@@ -435,13 +506,14 @@ section('任务名：ASCII 限制与 --auto');
   cleanups.push(ws);
   fake(ws, 'services/backend/.git/HEAD', 'x');
   await run('hk-init', '', ws);
+  await setMember(ws);
   const cn = await run('hk-new', '设备接入优化 中文任务名描述', ws, []);
   ok('中文任务名 → 拒绝（提示英文命名）', cn.kind === 'error');
   const auto1 = await run('hk-new', '--auto 纯中文描述没有英文词', ws, []);
   ok('hk-new --auto 纯中文 → 时间戳名', auto1.kind === 'success' && /auto-\d{8}-\d{4}/.test(auto1.text) && auto1.text.includes('自动生成'));
   const auto2 = await run('hk-fix', '--auto fix login timeout retry', ws, []);
   ok('hk-fix --auto → 英文词 kebab 名', auto2.kind === 'success' && fs.existsSync(path.join(ws, '.harness/deliverables/fix-login-timeout-retry/bugfix.md')));
-  ok('hk-fix 登记看板 PENDING', fs.readFileSync(path.join(ws, '.harness/tasks/board.md'), 'utf8').includes('| fix-login-timeout-retry | PENDING |'));
+  ok('hk-fix 登记看板 PENDING', fs.readFileSync(path.join(ws, '.harness/tasks/tester/board.md'), 'utf8').includes('| fix-login-timeout-retry | PENDING |'));
   const bad = await run('hk-new', '-x 描述', ws, []);
   ok('非法任务名（符号开头）→ 拒绝', bad.kind === 'error');
   const autoDup = await run('hk-fix', '--auto fix login timeout retry', ws, []);
@@ -455,6 +527,7 @@ section('全流程 propose/apply/archive');
   cleanups.push(ws);
   fake(ws, 'services/backend/.git/HEAD', 'x');
   await run('hk-init', '', ws);
+  await setMember(ws);
   const steered = [];
   await run('hk-new', 'feat-x 新增能力 X', ws, steered);
   const taskDir = path.join(ws, '.harness/deliverables/feat-x');
@@ -487,10 +560,10 @@ section('全流程 propose/apply/archive');
     steered[steered.length - 1].includes('就绪评审') &&
     !steered[steered.length - 1].includes('### 阶段 5') &&
     steered[steered.length - 1].includes('模型路由'));
-  ok('看板转 IN_PROGRESS', fs.readFileSync(path.join(ws, '.harness/tasks/board.md'), 'utf8').includes('| feat-x | IN_PROGRESS |'));
+  ok('看板转 IN_PROGRESS', fs.readFileSync(path.join(ws, '.harness/tasks/tester/board.md'), 'utf8').includes('| feat-x | IN_PROGRESS |'));
   // 模拟 PM 维护看板：补 Profile/分支列，验证后续状态迁移保留这些列
   {
-    const bp = path.join(ws, '.harness/tasks/board.md');
+    const bp = path.join(ws, '.harness/tasks/tester/board.md');
     fs.writeFileSync(bp, fs.readFileSync(bp, 'utf8').replace(/^\| feat-x \|.*$/m,
       '| feat-x | IN_PROGRESS | standard | — | feat/harness-feat-x (backend) | 2026-11-10 | Dev 进行中 |'), 'utf8');
   }
@@ -540,8 +613,8 @@ section('全流程 propose/apply/archive');
     steered[steered.length - 1].includes('spec-template.md') &&
     steered[steered.length - 1].includes('memory/templates/entry.md') &&
     steered[steered.length - 1].includes('流程优化排除'));
-  ok('看板转 DONE（保留 Profile/分支等既有列）', (() => { const t = fs.readFileSync(path.join(ws, '.harness/tasks/board.md'), 'utf8'); return t.includes('| feat-x | DONE |') && t.includes('| feat-x | DONE | standard | — | feat/harness-feat-x (backend) |'); })());
-  ok('看板上次活动为分钟级时间戳', /\| feat-x \| DONE \| standard \| — \| feat\/harness-feat-x \(backend\) \| \d{4}-\d{2}-\d{2} \d{2}:\d{2} \|/.test(fs.readFileSync(path.join(ws, '.harness/tasks/board.md'), 'utf8')));
+  ok('看板转 DONE（保留 Profile/分支等既有列）', (() => { const t = fs.readFileSync(path.join(ws, '.harness/tasks/tester/board.md'), 'utf8'); return t.includes('| feat-x | DONE |') && t.includes('| feat-x | DONE | standard | — | feat/harness-feat-x (backend) |'); })());
+  ok('看板上次活动为分钟级时间戳', /\| feat-x \| DONE \| standard \| — \| feat\/harness-feat-x \(backend\) \| \d{4}-\d{2}-\d{2} \d{2}:\d{2} \|/.test(fs.readFileSync(path.join(ws, '.harness/tasks/tester/board.md'), 'utf8')));
 }
 
 // ---------------------------------------------------------------- 看板防漂移（破列容错）
@@ -590,6 +663,40 @@ section('看板防漂移（破列容错）');
   ok('updateBoard 新行紧随最后表格行', lines[newIdx - 1].startsWith('| feat-y '));
   const nb = parseBoard(lines.join('\n'));
   ok('updateBoard 新行可被 parseBoard 读回', nb.rows.some((x) => x.task === 'brand-new-task' && x.status === 'IN_PROGRESS'));
+  // 成员分片：设置成员名后 updateBoard 写入 tasks/<slug>/board.md；面板聚合遗留+分片
+  await setMember(ws, '测试员', 'tester');
+  updateBoard(ws, 'member-task', 'PENDING', { profile: 'fix-light', apply: 'R1：质量门▶ Dev… CR— TE— 验证…' });
+  const memberBoard = path.join(ws, '.harness/tasks/tester/board.md');
+  ok('设置成员后新行写入成员分片', fs.existsSync(memberBoard) && fs.readFileSync(memberBoard, 'utf8').includes('| member-task | PENDING | fix-light |'));
+  const { workspaceState } = await import(path.join(bundleRoot, 'kernel/panel.js'));
+  const st = workspaceState(ws);
+  ok('面板聚合遗留看板与成员分片', st.tasks.some((x) => x.task === 'brand-new-task') && st.tasks.some((x) => x.task === 'member-task' && x.ownerSlug === 'tester' && x.member === '测试员'));
+  ok('本机成员信息随状态返回', st.member?.slug === 'tester' && st.member?.display === '测试员');
+  ok('未上传头像时 member.avatar=false 且 avatars 为空', st.member?.avatar === false && Object.keys(st.avatars ?? {}).length === 0);
+  const { saveAvatar: saveAv } = await import(path.join(bundleRoot, 'kernel/members.js'));
+  saveAv(ws, 'tester', Buffer.from('89504e470d0a1a0a', 'hex'));
+  const stAv = workspaceState(ws);
+  ok('上传后状态带 avatars 表与 member.avatar', stAv.member?.avatar === true && stAv.avatars?.tester?.ext === 'png');
+  // ② 泳道：本人第一行、未分配垫底；认领候选来自遗留看板 + 本机证据
+  ok('泳道本人第一行', st.lanes[0]?.slug === 'tester' && st.lanes[0]?.mine === true);
+  ok('未分配泳道垫底', st.lanes[st.lanes.length - 1]?.slug === null && st.lanes[st.lanes.length - 1]?.unassigned === true);
+  // 三行固定结构：其他成员合并为一行（不按成员各占一行）
+  fake(ws, '.harness/tasks/alice/board.md', '| 任务名 | 状态 | Profile | Apply进度 | 分支 | 上次活动 | 续接提示 |\n|---|---|---|---|---|---|---|\n| alice-task | IN_PROGRESS | standard | — | — | 2026-11-27 12:00 | — |\n');
+  fake(ws, '.harness/tasks/bob/board.md', '| 任务名 | 状态 | Profile | Apply进度 | 分支 | 上次活动 | 续接提示 |\n|---|---|---|---|---|---|---|\n| bob-task | PENDING | — | — | — | 2026-11-27 13:00 | — |\n');
+  const st3 = workspaceState(ws);
+  const otherLanes = st3.lanes.filter((l) => l.kind === 'others');
+  ok('其他成员合并为一行', otherLanes.length === 1 && otherLanes[0].tasks.some((t) => t.task === 'alice-task') && otherLanes[0].tasks.some((t) => t.task === 'bob-task'));
+  ok('三行顺序：本人 → 其他人 → 未分配', st3.lanes[0]?.kind === 'mine' && st3.lanes[1]?.kind === 'others' && st3.lanes[st3.lanes.length - 1]?.kind === 'unassigned');
+  ok('其他人行显示成员数量', otherLanes[0].display.includes('2'));
+  fs.rmSync(path.join(ws, '.harness/tasks/alice'), { recursive: true, force: true });
+  fs.rmSync(path.join(ws, '.harness/tasks/bob'), { recursive: true, force: true });
+  fake(ws, '.harness/tasks/claims.json', '{"task":"brand-new-task","by":"Tester","ts":"2026-11-27T00:00:00Z"}\n');
+  const st2 = workspaceState(ws);
+  ok('认领候选只含遗留进行中任务', st2.claimCandidates.some((x) => x.task === 'brand-new-task') && !st2.claimCandidates.some((x) => x.task === 'member-task'));
+  fake(ws, '.harness/tasks/other/board.md', fs.readFileSync(memberBoard, 'utf8'));
+  const stDup = workspaceState(ws);
+  ok('重复归属进 panel 状态并出注意力', stDup.boardDuplicates.some((d) => d.task === 'member-task') && stDup.attention.some((i) => i.kind === 'board-duplicate' && i.task === 'member-task'));
+  fs.rmSync(path.join(ws, '.harness/tasks/other'), { recursive: true, force: true });
   // update_board.py 存在且语法可解析（列格式契约强校验的唯一写入门禁）
   ok('update_board.py 随包分发且可编译', (() => {
     const p = path.join(bundleRoot, 'packs/ai-coding/assets/scripts/update_board.py');
@@ -597,8 +704,16 @@ section('看板防漂移（破列容错）');
     return true;
   })());
   ok('init 资产清单含 update_board.py', fs.readFileSync(path.join(bundleRoot, 'kernel/commands.js'), 'utf8').includes("'scripts/update_board.py'"));
-  // 重复任务行（契约：一任务一行）：--check 检出、--repair 合并（保留非 DONE 行）、写入拒绝
+  // update_board.py --member 与 local/member.json 路由
   const ub = `python3 ${path.join(bundleRoot, 'packs/ai-coding/assets/scripts/update_board.py')}`;
+  execSync(`${ub} member-task --status IN_PROGRESS --member tester`, { cwd: ws, stdio: 'pipe' });
+  ok('update_board.py --member 写成员分片', fs.readFileSync(memberBoard, 'utf8').includes('| member-task | IN_PROGRESS |'));
+  execSync(`${ub} legacy-task --status PENDING`, { cwd: ws, stdio: 'pipe' });
+  ok('无 --member 时按 local/member.json 写分片', fs.readFileSync(memberBoard, 'utf8').includes('| legacy-task | PENDING |'));
+  ok('--check 聚合遗留与分片且无重复', (() => {
+    try { execSync(`${ub} --check`, { cwd: ws, stdio: 'pipe' }); return true; } catch { return false; }
+  })());
+  // 重复任务行（契约：一任务一行）：--check 检出、--repair 合并（保留非 DONE 行）、写入拒绝
   const boardFile = path.join(ws, '.harness/tasks/board.md');
   fs.appendFileSync(boardFile, '| kafka-forward-sasl | PENDING | — | — | — | 2026-11-12 | 延期尾巴 |\n| kafka-forward-sasl | PENDING | — | — | — | 2026-11-12 | 重复二号 |\n');
   ok('--check 检出重复任务行', (() => {
@@ -610,11 +725,12 @@ section('看板防漂移（破列容错）');
     const rows = parseBoard(fs.readFileSync(boardFile, 'utf8')).rows.filter((r) => r.task === 'kafka-forward-sasl');
     return rows.length === 1 && rows[0].status === 'PENDING';
   })());
-  ok('写入时拒绝重复任务（提示先 repair）', (() => {
+  ok('写入走成员分片，不受遗留重复行影响', (() => {
     fs.appendFileSync(boardFile, '| feat-y | PENDING | — | — | — | 2026-11-12 | 重复 |\n');
-    try { execSync(`${ub} feat-y --status IN_PROGRESS`, { cwd: ws, stdio: 'pipe' }); return false; }
-    catch (e) { return e.status === 2; }
-    finally { execSync(`${ub} --repair --write`, { cwd: ws, stdio: 'pipe' }); }
+    execSync(`${ub} feat-y --status IN_PROGRESS`, { cwd: ws, stdio: 'pipe' });
+    const shard = fs.readFileSync(memberBoard, 'utf8');
+    execSync(`${ub} --repair --write`, { cwd: ws, stdio: 'pipe' });
+    return shard.includes('| feat-y | IN_PROGRESS |');
   })());
   // v4：链必须完整等于 profile 固定流程模板（省略即违规；— 仅 fix 直通轻量 CR/TE）
   ok('省略阶段的链写入被拒（standard 缺 propose/审批1）', (() => {
@@ -628,7 +744,7 @@ section('看板防漂移（破列容错）');
   })());
   ok('fix-light 轻量链（CR— TE—）合法；fix-full / 裸 fix 拒绝 —', (() => {
     execSync(`${ub} vt2 --status IN_PROGRESS --profile fix-light --apply 'R1：质量门✅ Dev✅ CR— TE— 验证▶'`, { cwd: ws, stdio: 'pipe' });
-    const legal = !!parseBoard(fs.readFileSync(boardFile, 'utf8')).rows.find((r) => r.task === 'vt2')?.apply.includes('CR— TE—');
+    const legal = !!parseBoard(fs.readFileSync(memberBoard, 'utf8')).rows.find((r) => r.task === 'vt2')?.apply.includes('CR— TE—');
     let fullRejected = false;
     try { execSync(`${ub} vt2b --status PENDING --profile fix-full --apply 'R1：质量门▶ Dev… CR— TE— 验证…'`, { cwd: ws, stdio: 'pipe' }); }
     catch (e) { fullRejected = e.status === 2 && String(e.stdout).includes('不允许标'); }
@@ -686,6 +802,7 @@ section('hk-archive fix --full 一致性预检');
   cleanups.push(ws);
   fake(ws, 'services/backend/.git/HEAD', 'x');
   await run('hk-init', '', ws);
+  await setMember(ws);
   await run('hk-fix', 'fb 描述 --full', ws);
   const dir = path.join(ws, '.harness/deliverables/fb');
   fs.appendFileSync(path.join(dir, 'bugfix.md'), '\n\n裁决：--full\n');
@@ -704,6 +821,7 @@ section('模型路由解析');
   cleanups.push(ws);
   fake(ws, 'services/backend/.git/HEAD', 'x');
   await run('hk-init', '', ws);
+  await setMember(ws);
   // write logical model mapping into kit.json
   const kitFile = path.join(ws, '.harness/kit.json');
   const kit = JSON.parse(fs.readFileSync(kitFile, 'utf8'));
@@ -800,6 +918,7 @@ section('池化工作区（主树优先 + slot 池）');
   git('add .', repo);
   git('commit -m init', repo);
   await run('hk-init', '', ws);
+  await setMember(ws);
   const steered = [];
   await run('hk-new', 'wt-e2e 池化工作区集成', ws, steered);
   const proposalPath = path.join(ws, '.harness/deliverables/wt-e2e/proposal.md');
@@ -1293,6 +1412,7 @@ section('基线分析镜像（设计期只读）');
   git('add .', repo2);
   git('commit -m init', repo2);
   await run('hk-init', '', ws2);
+  await setMember(ws2);
   const steered = [];
   await run('hk-new', 'mir-e2e 镜像集成', ws2, steered);
   const pp = path.join(ws2, '.harness/deliverables/mir-e2e/proposal.md');
@@ -1370,6 +1490,7 @@ section('任务专属分析基点（--base 按仓指定）');
   git('commit -m init', repo3);
   git('branch release/1.2', repo3);
   await run('hk-init', '', ws3);
+  await setMember(ws3);
   const steered = [];
   await run('hk-new', 'base-e2e 专属基点', ws3, steered);
   const pp = path.join(ws3, '.harness/deliverables/base-e2e/proposal.md');
@@ -1396,6 +1517,7 @@ section('任务专属分析基点（--base 按仓指定）');
   const all = await listAllGitBranches(ws, { sources: [{ name: 'backend', path: 'services/backend' }] });
   ok('全仓分支清单按键归仓', Array.isArray(all.backend) && all.backend.length === branches.length);  // /hk-new --base：spec 落盘 + 立即建分析区 + 返回文本提示
   await run('hk-init', '', ws);
+  await setMember(ws);
   const r = await run('hk-new', 'ui-task 面板选分支 --base backend:release/1.2', ws, []);
   ok('hk-new --base 返回分析基点摘要', r.kind === 'success' && r.text.includes('release/1.2') && r.text.includes('分析基点'));
   ok('hk-new --base 立项即建任务专属分析区', fs.existsSync(path.join(ws, '.worktrees/backend/_task-ui-task')));
@@ -1473,6 +1595,7 @@ section('结构化决策点（外来占用 → 可点选项 + 引擎停重试）
   git('add .', repo);
   git('commit -m init', repo);
   await run('hk-init', '', ws);
+  await setMember(ws);
   const steered = [];
   await run('hk-new', 'dec-task 决策点测试', ws, steered);
   const pp = path.join(ws, '.harness/deliverables/dec-task/proposal.md');
@@ -1956,6 +2079,8 @@ section('hk-sync 资产同步');
   ok('看板三路合并：不同任务取并集', !!merged && merged.includes('| t2 |') && merged.includes('| t3 |'));
   const ambiguous = mergeBoardText(header + '| t1 | IN_PROGRESS | — | — | — | 2026-11-26 10:00 | — |\n', header + '| t1 | IN_PROGRESS | — | — | — | 2026-11-26 10:00 | A |\n', header + '| t1 | IN_PROGRESS | — | — | — | 2026-11-26 10:00 | B |\n');
   ok('看板三路合并：同状态同时间双改 → 交人工', ambiguous === null);
+  const { isMemberBoard, isAppendOnly } = await import(path.join(bundleRoot, 'kernel/sync.js'));
+  ok('成员分片识别为看板合并对象', isMemberBoard('tasks/leo/board.md') && !isAppendOnly('tasks/leo/board.md'));
 }
 const { pullAssets, syncAssets } = await import(path.join(bundleRoot, 'kernel/sync.js'));
 {
@@ -2358,6 +2483,7 @@ section('自动续接引擎：定稿→propose、审批1→apply 扫描与一次
   ok('无 proposal.md 的行跳过', scanAutoAdvance(ws).length === 0);
   // kernel 命令内绑定 + 重建清标记（手敲命令入口）
   await run('hk-init', '', ws, []);
+  await setMember(ws);
   markAdvanceFired(ws, 'adv-b', 'propose');
   const agent = { ...agentFor(ws, []), id: 'sess-xyz' };
   const resNew = await handlers.get('hk-new')({ agent, rawInput: 'adv-b 自动续接绑定测试' });
@@ -3154,6 +3280,78 @@ section('panel.js：本机参考材料上传暂存');
   const delRes = response();
   await route.handler(del, delRes);
   ok('取消立项清理上传批次', delRes.code === 200 && !fs.existsSync(path.join(ws, '.harness/local/staging/stage-batch-01')));
+  disposers.forEach((d) => d());
+}
+
+// ---------------------------------------------------------------- 认领迁移路由
+section('claim-board：遗留看板任务迁入成员分片');
+{
+  const { registerPanelApi } = await import(path.join(bundleRoot, 'kernel/panel.js'));
+  const { EventEmitter } = await import('node:events');
+  const ws = mkws();
+  cleanups.push(ws);
+  await run('hk-init', '', ws);
+  await setMember(ws, '测试员', 'tester');
+  fake(ws, '.harness/tasks/board.md', [
+    '# 任务看板', '',
+    '| 任务名 | 状态 | Profile | Apply进度 | 分支 | 上次活动 | 续接提示 |',
+    '|--------|------|---------|-----------|------|---------|----------|',
+    '| legacy-live | IN_PROGRESS | standard | — | — | 2026-11-27 10:00 | 待认领 |',
+    '| legacy-done | DONE | standard | 已归档 | — | 2026-11-26 10:00 | 已归档 R0 |',
+    '',
+  ].join('\n'));
+  const routes = new Map();
+  const ctx = {
+    get(name) {
+      if (name === 'webServer') return { register: (r) => { routes.set(r.path, r.handler); return () => routes.delete(r.path); }, exact: routes, prefixes: new Map() };
+      if (name === 'workspaceRegistry') return { list: () => [{ id: 'ws-claim', path: ws, sessionIds: [] }] };
+      if (name === 'connection') return { requestRejection: () => undefined };
+      return null;
+    },
+  };
+  const disposers = registerPanelApi(ctx);
+  const handler = routes.get('/harness-kit/claim-board');
+  const response = () => ({ code: 0, body: null, writeHead(code) { this.code = code; }, end(body) { this.body = JSON.parse(body); } });
+  const req = new EventEmitter();
+  req.method = 'POST';
+  req.url = '/harness-kit/claim-board';
+  req.headers = {};
+  const postRes = response();
+  const pending = handler(req, postRes);
+  queueMicrotask(() => { req.emit('data', Buffer.from(JSON.stringify({ workspace: 'ws-claim', tasks: ['legacy-live', 'legacy-done'] }))); req.emit('end'); });
+  await pending;
+  ok('认领路由成功且只迁移进行中任务', postRes.code === 200 && postRes.body.moved.join(',') === 'legacy-live');
+  const shard = fs.readFileSync(path.join(ws, '.harness/tasks/tester/board.md'), 'utf8');
+  const legacy = fs.readFileSync(path.join(ws, '.harness/tasks/board.md'), 'utf8');
+  ok('进行中任务迁入成员分片', shard.includes('| legacy-live | IN_PROGRESS |') && !legacy.includes('| legacy-live |'));
+  ok('DONE 历史任务保留在遗留看板', legacy.includes('| legacy-done | DONE |') && !shard.includes('| legacy-done |'));
+  // 头像路由：POST 上传 → GET 读回 → DELETE 删除
+  const avRes = response();
+  const avReq = new EventEmitter();
+  avReq.method = 'POST';
+  avReq.url = '/harness-kit/member-avatar?workspace=ws-claim';
+  avReq.headers = {};
+  const avPending = routes.get('/harness-kit/member-avatar')(avReq, avRes);
+  queueMicrotask(() => { avReq.emit('data', Buffer.from('89504e470d0a1a0a', 'hex')); avReq.emit('end'); });
+  await avPending;
+  ok('头像上传成功', avRes.code === 200 && avRes.body.ok === true && avRes.body.ext === 'png');
+  const badRes = response();
+  const badReq = new EventEmitter();
+  badReq.method = 'POST';
+  badReq.url = '/harness-kit/member-avatar?workspace=ws-claim';
+  badReq.headers = {};
+  const badPending = routes.get('/harness-kit/member-avatar')(badReq, badRes);
+  queueMicrotask(() => { badReq.emit('data', Buffer.from('gif89a-not-allowed')); badReq.emit('end'); });
+  await badPending;
+  ok('非 jpg/png 上传被拒', badRes.code === 400 && badRes.body.error.includes('JPG'));
+  const getRes2 = response();
+  let imgBody = null;
+  getRes2.end = (b) => { imgBody = b; };
+  await routes.get('/harness-kit/member-avatar')({ method: 'GET', url: '/harness-kit/member-avatar?workspace=ws-claim&slug=tester', headers: {} }, getRes2);
+  ok('GET 读回头像字节', getRes2.code === 200 && Buffer.isBuffer(imgBody) && imgBody.length > 0);
+  const delRes2 = response();
+  await routes.get('/harness-kit/member-avatar')({ method: 'DELETE', url: '/harness-kit/member-avatar?workspace=ws-claim', headers: {} }, delRes2);
+  ok('DELETE 删除头像', delRes2.code === 200 && delRes2.body.removed === true);
   disposers.forEach((d) => d());
 }
 

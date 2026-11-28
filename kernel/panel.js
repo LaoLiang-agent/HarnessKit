@@ -38,6 +38,7 @@ import { checkPluginUpdate } from './update.js';
 import { stageUpload, clearStage, MAX_UPLOAD_BYTES } from './materials.js';
 import { readImConfig, writeImConfig, appendImAudit, readImAudit, hasEnabledChannel } from './im/config.js';
 import { ApprovalBridge } from './im/bridge.js';
+import { readMember, setMember, readBoardSources, readOwner, findAvatar, saveAvatar, removeAvatar, avatarMap, AVATAR_MAX_BYTES } from './members.js';
 
 /** 解析看板 markdown 表（7 列契约，见 commands.js boardTemplate）。
  *  容错与 commands.js parseBoardRow 同源：超列溢出并入「续接提示」，不足补 —。 */
@@ -444,8 +445,37 @@ export function updateKit(ws, patch) {
 /** 汇总一个工作区的面板状态；无 .harness 返回 null。 */
 export function workspaceState(ws, { sync = null } = {}) {
   if (!fs.existsSync(harnessDir(ws))) return null;
-  const boardFile = path.join(harnessDir(ws), 'tasks', 'board.md');
-  const board = fs.existsSync(boardFile) ? parseBoard(fs.readFileSync(boardFile, 'utf8')) : { headers: [], rows: [] };
+  const member = readMember(ws);
+  const sources = readBoardSources(ws);
+  const boardFiles = sources.map((s) => s.file);
+  // 行归属：同名任务出现在多个分片时，按「较新时间戳 + DONE 优先」裁决展示一条。
+  const chooseRow = (a, b) => {
+    if (!a) return b;
+    if (!b) return a;
+    if (a.updated && b.updated && a.updated !== b.updated) return a.updated > b.updated ? a : b;
+    if (a.status !== b.status) {
+      if (a.status === 'DONE' && b.status !== 'DONE') return a;
+      if (b.status === 'DONE' && a.status !== 'DONE') return b;
+    }
+    return a;
+  };
+  const merged = { headers: [], rows: [] };
+  const duplicates = [];
+  for (const src of sources) {
+    const parsed = fs.existsSync(src.file) ? parseBoard(fs.readFileSync(src.file, 'utf8')) : { headers: [], rows: [] };
+    if (!merged.headers.length && parsed.headers.length) merged.headers = parsed.headers;
+    for (const row of parsed.rows) {
+      const existing = merged.rows.find((x) => x.task === row.task);
+      if (!existing) merged.rows.push({ ...row, ownerSlug: src.slug, sourceFile: src.file });
+      else {
+        duplicates.push({ task: row.task, kept: existing.sourceFile, dropped: src.file });
+        const keep = chooseRow(existing, { ...row, ownerSlug: src.slug, sourceFile: src.file });
+        if (keep !== existing) Object.assign(existing, keep);
+        else if (!existing.ownerSlug && src.slug) existing.ownerSlug = src.slug;
+      }
+    }
+  }
+  const board = merged;
   let kit = null;
   try { kit = readKit(ws) ?? defaultKit(); } catch { kit = defaultKit(); }
   const claimsFile = path.join(harnessDir(ws), 'tasks', 'claims.json');
@@ -464,6 +494,24 @@ export function workspaceState(ws, { sync = null } = {}) {
       && new RegExp(`(?:重命名|改名|更名为)为?[\\s:：]*${escaped}(?![\\w-])`).test(r.hint ?? ''));
     return alias ? claims[alias.task] : null;
   };
+  // 认领迁移候选（②）：本机有 claims/sessions 证据、且仍躺在遗留「未分配」泳道的进行中任务。
+  const legacyClaims = claims;
+  const claimCandidates = member
+    ? board.rows.filter((row) => !row.ownerSlug && row.status !== 'DONE'
+      && (legacyClaims[row.task] || taskSessions[row.task]))
+      .map((row) => ({ task: row.task, status: row.status, updated: row.updated, hint: row.hint }))
+    : [];
+  const ownerCache = new Map();
+  const ownerFor = (slug) => {
+    if (!slug) return null;
+    if (!ownerCache.has(slug)) ownerCache.set(slug, readOwner(ws, slug));
+    return ownerCache.get(slug);
+  };
+  const displayFor = (row) => {
+    if (!row.ownerSlug) return null;
+    if (member && row.ownerSlug === member.slug) return member.display;
+    return ownerFor(row.ownerSlug)?.display || row.ownerSlug;
+  };
   const tasks = board.rows.map((row) => {
     const progress = taskProgress(ws, kit, row.task, row.profile, row.status, row.apply);
     return {
@@ -471,7 +519,9 @@ export function workspaceState(ws, { sync = null } = {}) {
       progress,
       action: nextAction(row, progress),
       lane: laneOf(row, progress),
-      claimer: claimFor(row.task)?.by ?? null,
+      claimer: displayFor(row) ?? claimFor(row.task)?.by ?? null,
+      member: member && row.ownerSlug === member.slug ? member.display : null,
+      ownerDisplay: displayFor(row),
       sessionId: taskSessions[row.task]?.sessionId ?? null,
       // M2 工作区分配（本机台账）：{ <repo>: { placement: 'main'|'slot-N', branch, base } } | null
       workspace: ledger.tasks[row.task]?.repos ?? null,
@@ -479,6 +529,21 @@ export function workspaceState(ws, { sync = null } = {}) {
       teHolder: ledgerTe.holder === row.task,
     };
   });
+  // 泳道分组（三行固定结构，2026-11-28 定）：
+  //   第一行 = 本人（未设成员名时不出现）；第二行 = 所有其他成员合并一行（卡片上显示归属人）；
+  //   最后一行 = 默认看板（遗留 board.md 的未分配任务）垫底。
+  const lanes = (() => {
+    const mine = member ? tasks.filter((t) => t.ownerSlug === member.slug) : [];
+    const others = tasks.filter((t) => t.ownerSlug && t.ownerSlug !== member?.slug)
+      .sort((a, b) => String(b.updated ?? '').localeCompare(String(a.updated ?? '')));
+    const unassigned = tasks.filter((t) => !t.ownerSlug);
+    const otherSlugs = [...new Set(others.map((t) => t.ownerSlug))];
+    const out = [];
+    if (member) out.push({ slug: member.slug, kind: 'mine', display: member.display, tasks: mine, mine: true, unassigned: false });
+    if (others.length > 0) out.push({ slug: null, kind: 'others', display: `其他人（${otherSlugs.length}）`, tasks: others, mine: false, unassigned: false });
+    if (unassigned.length > 0) out.push({ slug: null, kind: 'unassigned', display: '未分配', tasks: unassigned, mine: false, unassigned: true });
+    return out;
+  })();
   // M2 slot 池概览 + stale 清单（未合入保留的槽位，需人确认后重跑归档释放）
   const slots = Object.fromEntries(Object.entries(ledger.slots).map(([repo, m]) => [repo,
     Object.entries(m).map(([slot, b]) => ({ slot, task: b.task, branch: b.branch, state: b.state ?? 'bound' }))]));
@@ -498,8 +563,17 @@ export function workspaceState(ws, { sync = null } = {}) {
     te: ledgerTe,
     finalize: finalize.tasks ?? {},
     initGaps: gapItems,
+    member: member ? { ...member, avatar: !!findAvatar(ws, member.slug) } : null,
+    avatars: avatarMap(ws),
+    boardFiles,
+    lanes,
+    claimCandidates,
+    boardDuplicates: duplicates,
     attention: (() => {
       const items = attentionItems(tasks, sync, gapItems.map((g) => g.label), staleSlots, ledgerTe, readDecisions(ws), archivedLedger, finalize.tasks ?? {});
+      for (const d of duplicates.slice(0, 5)) {
+        items.push({ level: 'warn', kind: 'board-duplicate', task: d.task, text: `${d.task} · 看板重复归属：同时出现在 ${d.kept} 与 ${d.dropped}，已按较新/DONE 优先展示一条；请人工删除多余行` });
+      }
       // 初始化失败 → block 级常驻提示（页面重开仍可见；成功后自动消失）
       const initJob = initProgress.get(ws);
       if (initJob?.done && initJob.error) {
@@ -962,8 +1036,10 @@ export function registerPanelApi(ctx) {
           const kit = readKit(ws.path);
           if (!kit) return sendJson(res, 404, { ok: false, error: '尚未初始化' });
           const localModels = readLocalModels(ws.path);
+          const member = readMember(ws.path);
           sendJson(res, 200, {
             ok: true,
+            member: member ? { ...member, avatar: !!findAvatar(ws.path, member.slug) } : null,
             kit: {
               pack: kit.pack ?? 'ai-coding',
               hosts: kit.hosts ?? [],
@@ -991,6 +1067,15 @@ export function registerPanelApi(ctx) {
           const { workspace, patch } = JSON.parse(await readBody(req) || '{}');
           const ws = findWs(registry, workspace);
           if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
+          if (patch?.member !== undefined) {
+            const m = patch.member;
+            if (m == null || typeof m !== 'object' || typeof m.slug !== 'string' || typeof m.display !== 'string') {
+              return sendJson(res, 400, { ok: false, error: 'member 需为 {display, slug}' });
+            }
+            const r = setMember(ws.path, { display: m.display.trim(), slug: m.slug.trim() });
+            if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
+            return sendJson(res, 200, { ok: true, member: r.member });
+          }
           const r = updateKit(ws.path, patch);
           if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
           sendJson(res, 200, { ok: true });
@@ -1269,6 +1354,106 @@ export function registerPanelApi(ctx) {
         sendJson(res, r.kind === 'success' ? 200 : 409, { ok: r.kind === 'success', text: r.text });
       } catch (cause) {
         sendJson(res, 500, { ok: false, error: cause.message });
+      }
+    },
+  });
+
+  // 认领迁移（②）：把遗留 board.md 里的进行中任务行搬到本人分片；DONE 历史行永不迁移。
+  mount({
+    kind: 'exact',
+    path: '/harness-kit/claim-board',
+    async handler(req, res) {
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
+      try {
+        const { workspace, tasks: wanted } = JSON.parse(await readBody(req) || '{}');
+        const ws = findWs(registry, workspace);
+        if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
+        const member = readMember(ws.path);
+        if (!member) return sendJson(res, 400, { ok: false, error: '尚未设置成员名' });
+        if (!Array.isArray(wanted) || wanted.length === 0) return sendJson(res, 400, { ok: false, error: '缺少要认领的任务列表' });
+        const names = new Set(wanted.map((x) => String(x ?? '').trim()).filter(Boolean));
+        const legacyFile = path.join(harnessDir(ws.path), 'tasks', 'board.md');
+        if (!fs.existsSync(legacyFile)) return sendJson(res, 200, { ok: true, moved: [] });
+        const text = fs.readFileSync(legacyFile, 'utf8');
+        const lines = text.split('\n');
+        const moved = [];
+        const kept = [];
+        for (const line of lines) {
+          const m = line.match(/^\|\s*([A-Za-z0-9][A-Za-z0-9_-]*)\s*\|/);
+          const name = m?.[1];
+          const isHeader = name === '任务名' || (name && !name.trim('-: '));
+          if (!name || isHeader || !names.has(name)) { kept.push(line); continue; }
+          const cells = line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+          while (cells.length < 7) cells.push('—');
+          if (cells[1] === 'DONE') { kept.push(line); continue; } // 已完成历史行留在遗留看板
+          moved.push({ task: name, line });
+        }
+        if (moved.length === 0) return sendJson(res, 200, { ok: true, moved: [] });
+        const shardDir = path.join(harnessDir(ws.path), 'tasks', member.slug);
+        const shardFile = path.join(shardDir, 'board.md');
+        fs.mkdirSync(shardDir, { recursive: true });
+        let shard = fs.existsSync(shardFile) ? fs.readFileSync(shardFile, 'utf8') : null;
+        if (!shard) {
+          // 从遗留看板提取表头/分隔线/引用块作为分片骨架，不带数据行。
+          shard = fs.readFileSync(legacyFile, 'utf8')
+            .split('\n')
+            .filter((l) => !l.startsWith('|') || l.includes('任务名') || /^\|[-: |]+\|$/.test(l.trim()))
+            .join('\n');
+        }
+        const shardLines = shard.split('\n');
+        let lastRow = -1;
+        for (let i = 0; i < shardLines.length; i += 1) if (shardLines[i].startsWith('|')) lastRow = i;
+        shardLines.splice(lastRow + 1, 0, ...moved.map((x) => x.line));
+        fs.writeFileSync(shardFile, shardLines.join('\n'), 'utf8');
+        fs.writeFileSync(legacyFile, kept.join('\n'), 'utf8');
+        sendJson(res, 200, { ok: true, moved: moved.map((x) => x.task) });
+      } catch (cause) {
+        sendJson(res, 500, { ok: false, error: cause.message });
+      }
+    },
+  });
+
+  // 成员头像（可选）：GET 读图（团队共享，看板卡片用）；POST 上传（仅 jpg/jpeg/png，≤2MB）；
+  // DELETE 删除（回退名首字母）。存 tasks/<slug>/avatar.<ext>，随资产仓库同步。
+  mount({
+    kind: 'exact',
+    path: '/harness-kit/member-avatar',
+    async handler(req, res) {
+      try {
+        const url = new URL(req.url, 'http://x');
+        const ws = findWs(registry, url.searchParams.get('workspace'));
+        if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
+        if (req.method === 'GET') {
+          const slug = url.searchParams.get('slug') ?? readMember(ws.path)?.slug;
+          const hit = slug ? findAvatar(ws.path, slug) : null;
+          if (!hit) return sendJson(res, 404, { ok: false, error: '无头像' });
+          const body = fs.readFileSync(hit.file);
+          res.writeHead(200, {
+            'content-type': hit.ext === 'png' ? 'image/png' : 'image/jpeg',
+            'cache-control': 'no-cache',
+          });
+          return res.end(body);
+        }
+        if (req.method === 'POST') {
+          const member = readMember(ws.path);
+          if (!member) return sendJson(res, 400, { ok: false, error: '尚未设置成员名' });
+          const declared = Number(req.headers?.['content-length'] ?? 0);
+          if (Number.isFinite(declared) && declared > AVATAR_MAX_BYTES) {
+            return sendJson(res, 413, { ok: false, error: '头像超过 2 MB 上限' });
+          }
+          const buffer = await readBodyBuffer(req, AVATAR_MAX_BYTES);
+          const r = saveAvatar(ws.path, member.slug, buffer);
+          if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
+          return sendJson(res, 200, { ok: true, ext: r.ext });
+        }
+        if (req.method === 'DELETE') {
+          const member = readMember(ws.path);
+          if (!member) return sendJson(res, 400, { ok: false, error: '尚未设置成员名' });
+          return sendJson(res, 200, { ok: true, removed: removeAvatar(ws.path, member.slug) });
+        }
+        return sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
+      } catch (cause) {
+        sendJson(res, cause.code === 'too-large' ? 413 : 500, { ok: false, error: cause.message });
       }
     },
   });

@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { harnessDir, localStatePath } from './paths.js';
+import { readBoardSources } from './members.js';
 
 // 与 kernel/commands.js 的闸门正则同源（那边用于命令准入，这边用于触发扫描）。
 const APPROVAL1 = /审批\s*1[^0-9\n]{0,20}(通过|PASS)/i;
@@ -71,10 +72,11 @@ function boardRows(text) {
  * @returns {{task: string, hop: 'propose'|'apply'|'archive', line: string}[]}
  */
 export function scanAutoAdvance(ws) {
-  const boardFile = path.join(harnessDir(ws), 'tasks', 'board.md');
-  if (!fs.existsSync(boardFile)) return [];
-  let rows;
-  try { rows = boardRows(fs.readFileSync(boardFile, 'utf8')); } catch { return []; }
+  let rows = [];
+  for (const src of readBoardSources(ws)) {
+    try { rows.push(...boardRows(fs.readFileSync(src.file, 'utf8'))); } catch { /* 单个分片损坏不影响其他 */ }
+  }
+  if (rows.length === 0) return [];
   const marks = readAdvanceMarks(ws);
   const out = [];
   for (const row of rows) {

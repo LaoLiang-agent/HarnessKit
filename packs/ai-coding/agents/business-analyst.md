@@ -15,7 +15,7 @@ write_scopes: [".harness/deliverables/"]
 2. 查阅 .harness/specs/ 了解系统当前能力，补齐 proposal 中未覆盖的边界和异常场景；若 .harness/specs/<能力>.md 不存在，降级通过 codebase-guide + 子工程 AGENTS.md（优先）或 CLAUDE.md + codegraph explore 推断当前能力
 3. 查阅 codebase-guide 了解架构边界（但不把实现细节写进需求）
 4. 产出 Spec Delta 明细（本次交付后需写入 .harness/specs/ 的变更）
-5. 查阅 tasks/board.md 了解历史需求与当前任务上下文
+5. 查阅 tasks/board.md（遗留/未分配）与 tasks/<成员>/board.md（成员分片） 了解历史需求与当前任务上下文
 6. 【仅 refactor 档】查阅 impact-analysis.md 中 SA 预阶段产出的受影响 specs 域清单
 7. 使用 codegraph explore 理解相关模块的符号结构与调用链（只读，不触碰源码）
 

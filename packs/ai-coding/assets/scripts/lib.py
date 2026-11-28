@@ -1446,24 +1446,33 @@ def _board_rows(root: Path) -> list:
     「未参与本轮」而**不合并、不推送、不 bump 指针**，且**退出码 0**。
     静默幅度与「状态零命中」同级，故此处必须精确判据（不阻塞、不猜测，只把可见性还回去）。
     """
-    board = root / ".harness" / "tasks" / "board.md"
-    if not board.is_file():
-        return []
+    tasks = root / ".harness" / "tasks"
+    boards = []
+    legacy = tasks / "board.md"
+    if legacy.is_file():
+        boards.append(legacy)
+    if tasks.is_dir():
+        for entry in sorted(tasks.iterdir(), key=lambda p: p.name):
+            if entry.is_dir() and re.match(r"^[a-z0-9][a-z0-9-]{0,31}$", entry.name):
+                shard = entry / "board.md"
+                if shard.is_file():
+                    boards.append(shard)
     out = []
-    for line in board.read_text(encoding="utf-8").splitlines():
-        if not line.startswith("|"):
-            continue
-        cells = [c.strip() for c in line.strip("|").split("|")]
-        head = cells[0] if cells else ""
-        if head == "任务名" or (head and not head.strip("-: ")):
-            continue
-        # 容错与内核 parseBoardRow 同源：超列（自由文本混入 |）溢出并入末列「续接提示」，
-        # 保证 [1]状态 [2]Profile [4]分支 下标永不因坏行错位。
-        if len(cells) > 7:
-            cells = cells[:6] + [" / ".join(cells[6:])]
-        while len(cells) < 7:
-            cells.append("—")
-        out.append(cells)
+    for board in boards:
+        for line in board.read_text(encoding="utf-8").splitlines():
+            if not line.startswith("|"):
+                continue
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            head = cells[0] if cells else ""
+            if head == "任务名" or (head and not head.strip("-: ")):
+                continue
+            # 容错与内核 parseBoardRow 同源：超列（自由文本混入 |）溢出并入末列「续接提示」，
+            # 保证 [1]状态 [2]Profile [4]分支 下标永不因坏行错位。
+            if len(cells) > 7:
+                cells = cells[:6] + [" / ".join(cells[6:])]
+            while len(cells) < 7:
+                cells.append("—")
+            out.append(cells)
     return out
 
 
@@ -1551,22 +1560,35 @@ def get_board_branch(root: Path, task: str) -> str:
 
 
 def set_board_branch(root: Path, task: str, branch: str) -> None:
-    """写看板某任务「分支」列；行不存在则不动。列不足补 '—'。"""
-    board = root / ".harness" / "tasks" / "board.md"
-    if not board.is_file():
-        return
-    lines = board.read_text(encoding="utf-8").splitlines()
-    for i, line in enumerate(lines):
-        if not line.startswith("|"):
-            continue
-        cells = [c.strip() for c in line.strip("|").split("|")]
-        if cells and cells[0] == task:
-            while len(cells) < 5:
-                cells.append("—")
-            cells[4] = branch
-            lines[i] = "| " + " | ".join(cells) + " |"
-            break
-    board.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    """写看板某任务「分支」列；行不存在则不动。列不足补 '—'。覆盖遗留与成员分片。"""
+    tasks = root / ".harness" / "tasks"
+    boards = []
+    legacy = tasks / "board.md"
+    if legacy.is_file():
+        boards.append(legacy)
+    if tasks.is_dir():
+        for entry in sorted(tasks.iterdir(), key=lambda p: p.name):
+            if entry.is_dir() and re.match(r"^[a-z0-9][a-z0-9-]{0,31}$", entry.name):
+                shard = entry / "board.md"
+                if shard.is_file():
+                    boards.append(shard)
+    for board in boards:
+        lines = board.read_text(encoding="utf-8").splitlines()
+        changed = False
+        for i, line in enumerate(lines):
+            if not line.startswith("|"):
+                continue
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if cells and cells[0] == task:
+                while len(cells) < 5:
+                    cells.append("—")
+                cells[4] = branch
+                lines[i] = "| " + " | ".join(cells) + " |"
+                changed = True
+                break
+        if changed:
+            board.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return
 
 
 def _is_done_status(status: str) -> bool:

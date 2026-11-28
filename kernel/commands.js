@@ -25,6 +25,7 @@ import { dispatchSection, describeWorkerModel } from './models.js';
 import { readLocalModels } from './local-models.js';
 import { collectTaskMetrics, writeTaskMetrics } from './metrics.js';
 import { copyMaterials, cleanupStages } from './materials.js';
+import { writeBoardTarget, requireMember, readMember } from './members.js';
 
 const ok = (text) => ({ kind: 'success', text });
 const err = (text) => ({ kind: 'error', text });
@@ -237,9 +238,8 @@ function parseBoardRow(line) {
  * 更新既有行时保留其余列。
  */
 export function updateBoard(ws, task, status, opts = {}) {
-  const boardDir = path.join(harnessDir(ws), 'tasks');
-  fs.mkdirSync(boardDir, { recursive: true });
-  const board = path.join(boardDir, 'board.md');
+  const board = writeBoardTarget(ws);
+  fs.mkdirSync(path.dirname(board), { recursive: true });
   if (!fs.existsSync(board)) {
     fs.writeFileSync(board, boardTemplate(), 'utf8');
   }
@@ -359,6 +359,9 @@ async function hkFix({ agent, rawInput }) {
   // 先清旧决策，避免本次命令在更早的校验处失败时，面板误用上次的决策点。
   clearDecision(ws, task);
 
+  const membership = requireMember(ws);
+  if (membership.error) return err(membership.error);
+
   const taskDir = path.join(harnessDir(ws), 'deliverables', task);
   if (fs.existsSync(taskDir)) {
     // 空目录（上次执行中断/手动清理后的残留）直接复用；有内容才判撞名
@@ -472,6 +475,8 @@ async function hkNew({ agent, rawInput }) {
   const kit = readKit(ws);
   if (!kit) return err('尚未初始化：请先运行 `/hk-init`。');
   await reconcileArchivedQuiet(ws, kit);
+  const membership = requireMember(ws);
+  if (membership.error) return err(membership.error);
   const { flags, positional } = parseArgs(rawInput);
   // parseArgs 会把 --auto 后首个词吞为旗标值；先还原完整词序再解构
   const words = typeof flags.auto === 'string' ? [flags.auto, ...positional] : positional;
@@ -1488,17 +1493,44 @@ async function hkDoctor({ agent, rawInput }) {
     `- 初始化资产：${missing.length === 0 ? `✅ ${assetChecks.length} 项脚本/规范/模板 + templates 齐全` : `❌ 缺 ${missing.length} 项：${missing.map((m) => `\`${m}\``).join('、')} → 重跑 \`/hk-init\` 补齐`}`,
   );
   // 看板 7 列契约（lib.py _board_rows 硬编码列序；4 列旧简表会使分支列读取落空）
-  const boardPath = path.join(harnessDir(ws), 'tasks', 'board.md');
-  if (fs.existsSync(boardPath)) {
-    const boardText = fs.readFileSync(boardPath, 'utf8');
-    lines.push(`- 看板契约：${boardText.includes('| 任务名 | 状态 | Profile |') ? '✅ 7 列契约' : '⚠️ 非 7 列格式（缺 Profile/分支/续接提示列，lib.py 将读取落空）→ 按 boardTemplate 7 列表头整改'}`);
+  const member = readMember(ws);
+  const boardFiles = [];
+  const legacyBoard = path.join(harnessDir(ws), 'tasks', 'board.md');
+  if (fs.existsSync(legacyBoard)) boardFiles.push(legacyBoard);
+  const tasksDir = path.join(harnessDir(ws), 'tasks');
+  if (fs.existsSync(tasksDir)) {
+    for (const e of fs.readdirSync(tasksDir, { withFileTypes: true })) {
+      if (e.isDirectory() && /^[a-z0-9][a-z0-9-]{0,31}$/.test(e.name)) {
+        const shard = path.join(tasksDir, e.name, 'board.md');
+        if (fs.existsSync(shard)) boardFiles.push(shard);
+      }
+    }
+  }
+  if (boardFiles.length > 0) {
+    const badHeader = boardFiles.filter((f) => !fs.readFileSync(f, 'utf8').includes('| 任务名 | 状态 | Profile |'));
+    lines.push(`- 看板契约：${badHeader.length === 0 ? `✅ 7 列契约（${boardFiles.length} 个看板）` : `⚠️ 非 7 列格式：${badHeader.map((f) => path.relative(harnessDir(ws), f)).join('、')} → 按 boardTemplate 7 列表头整改`}`);
     // 看板内容体检（列格式契约，唯一写入门禁 update_board.py --check；脚本缺失则跳过，由上方资产检查报缺件）
     const ub = path.join(harnessDir(ws), 'scripts', 'update_board.py');
     if (fs.existsSync(ub)) {
       const chk = await runPython([ub, '--check'], { cwd: ws, timeoutMs: 15_000 });
       lines.push(`- 看板体检：${chk.code === 0 ? '✅ 全行合规' : `❌ 列格式违规 → python3 .harness/scripts/update_board.py --repair --write 修复\n${(chk.stdout || '').trim().split('\n').map((l) => `  ${l}`).join('\n')}`}`);
     }
+    // 重复归属：同一任务出现在多个看板分片（认领迁移残留/手工复制），需人工删除多余行。
+    const seen = new Map();
+    const dup = [];
+    for (const f of boardFiles) {
+      const rel = path.relative(harnessDir(ws), f);
+      for (const line of fs.readFileSync(f, 'utf8').split('\n')) {
+        const m = line.match(/^\|\s*([A-Za-z0-9][A-Za-z0-9_-]*)\s*\|/);
+        const task = m?.[1];
+        if (!task || task === '任务名' || !task.trim('-: ')) continue;
+        if (seen.has(task)) dup.push(`${task}（${seen.get(task)} / ${rel}）`);
+        else seen.set(task, rel);
+      }
+    }
+    lines.push(`- 看板归属：${dup.length === 0 ? '✅ 无重复归属' : `⚠️ 重复归属 ${dup.length} 项：${dup.slice(0, 5).join('、')}${dup.length > 5 ? ' 等' : ''} → 人工保留一个分片，删除其余行`}`);
   }
+  lines.push(`- 成员配置：${member ? `✅ ${member.display}（tasks/${member.slug}/board.md）` : '⚠️ 未设置（新建任务会被拦截；到设置页「基础 → 成员」配置）'}`);
   // memory hot/cold 索引体检（脚本存在时；老工作区尚未迁移时给出明确提示）
   const memIndex = path.join(harnessDir(ws), 'scripts', 'memory_index.py');
   if (fs.existsSync(memIndex)) {
