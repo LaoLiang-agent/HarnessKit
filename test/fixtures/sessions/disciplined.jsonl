@@ -1,0 +1,30 @@
+{"type":"request/context","seq":46,"time":1700000000000,"data":{"provider":"p","model":"m","contextWindow":1048576}}
+{"type":"request/header","seq":47,"time":1700000000000,"data":{"header":{"config":{"provider":"p","model":"m","maxTokens":256000}}}}
+{"type":"turn/start","seq":48,"time":1700000001000,"data":{"turn":1}}
+{"type":"step/start","seq":49,"time":1700000001000,"data":{"turn":1,"step":1}}
+{"type":"assistant/message","seq":50,"time":1700000001800,"data":{"turn":1,"step":1,"message":{"role":"assistant","content":[{"type":"tool-call","id":"c1_1","name":"bash","arguments":"{}"}]},"usage":{"inputTokens":20000,"cacheReadTokens":30000,"outputTokens":100}}}
+{"type":"tool/call","seq":51,"time":1700000001800,"data":{"turn":1,"step":1,"callId":"c1_1","name":"bash","arguments":"{\"command\":\"python3 .harness/scripts/wait_ready.py --file /tmp/be.log --grep Started --timeout 300\"}"}}
+{"type":"tool/result","seq":52,"time":1700000011800,"data":{"turn":1,"step":1,"message":{"role":"tool","toolCallId":"c1_1","content":[{"type":"text","text":"…"}]}}}
+{"type":"step/start","seq":53,"time":1700000012000,"data":{"turn":1,"step":2}}
+{"type":"assistant/message","seq":54,"time":1700000012800,"data":{"turn":1,"step":2,"message":{"role":"assistant","content":[{"type":"tool-call","id":"c1_2","name":"bash","arguments":"{}"}]},"usage":{"inputTokens":21000,"cacheReadTokens":32000,"outputTokens":100}}}
+{"type":"tool/call","seq":55,"time":1700000012800,"data":{"turn":1,"step":2,"callId":"c1_2","name":"bash","arguments":"{\"command\":\"mvn -o -q compile\"}"}}
+{"type":"tool/result","seq":56,"time":1700000017800,"data":{"turn":1,"step":2,"message":{"role":"tool","toolCallId":"c1_2","content":[{"type":"text","text":"…"}]}}}
+{"type":"step/start","seq":57,"time":1700000018000,"data":{"turn":1,"step":3}}
+{"type":"assistant/message","seq":58,"time":1700000018800,"data":{"turn":1,"step":3,"message":{"role":"assistant","content":[{"type":"tool-call","id":"c1_3","name":"bash","arguments":"{}"}]},"usage":{"inputTokens":22000,"cacheReadTokens":34000,"outputTokens":100}}}
+{"type":"tool/call","seq":59,"time":1700000018800,"data":{"turn":1,"step":3,"callId":"c1_3","name":"bash","arguments":"{\"command\":\"python3 .harness/scripts/probe.py /tmp/x.js --timeout 90\"}"}}
+{"type":"tool/result","seq":60,"time":1700000026800,"data":{"turn":1,"step":3,"message":{"role":"tool","toolCallId":"c1_3","content":[{"type":"text","text":"…"}]}}}
+{"type":"turn/end","seq":61,"time":1700000027000,"data":{"turn":1,"reason":{"kind":"completed"}}}
+{"type":"turn/start","seq":62,"time":1700000032000,"data":{"turn":2}}
+{"type":"step/start","seq":63,"time":1700000032000,"data":{"turn":2,"step":1}}
+{"type":"assistant/message","seq":64,"time":1700000032800,"data":{"turn":2,"step":1,"message":{"role":"assistant","content":[{"type":"tool-call","id":"c2_1","name":"bash","arguments":"{}"}]},"usage":{"inputTokens":23000,"cacheReadTokens":36000,"outputTokens":100}}}
+{"type":"tool/call","seq":65,"time":1700000032800,"data":{"turn":2,"step":1,"callId":"c2_1","name":"bash","arguments":"{\"command\":\"python3 .harness/scripts/wait_ready.py --port 127.0.0.1:9778 --timeout 120\"}"}}
+{"type":"tool/result","seq":66,"time":1700000034800,"data":{"turn":2,"step":1,"message":{"role":"tool","toolCallId":"c2_1","content":[{"type":"text","text":"…"}]}}}
+{"type":"step/start","seq":67,"time":1700000035000,"data":{"turn":2,"step":2}}
+{"type":"assistant/message","seq":68,"time":1700000035800,"data":{"turn":2,"step":2,"message":{"role":"assistant","content":[{"type":"tool-call","id":"c2_2","name":"bash","arguments":"{}"}]},"usage":{"inputTokens":24000,"cacheReadTokens":38000,"outputTokens":100}}}
+{"type":"tool/call","seq":69,"time":1700000035800,"data":{"turn":2,"step":2,"callId":"c2_2","name":"bash","arguments":"{\"command\":\"python3 .harness/scripts/probe.py /tmp/y.js --timeout 90\"}"}}
+{"type":"tool/result","seq":70,"time":1700000041800,"data":{"turn":2,"step":2,"message":{"role":"tool","toolCallId":"c2_2","content":[{"type":"text","text":"…"}]}}}
+{"type":"step/start","seq":71,"time":1700000042000,"data":{"turn":2,"step":3}}
+{"type":"assistant/message","seq":72,"time":1700000042800,"data":{"turn":2,"step":3,"message":{"role":"assistant","content":[{"type":"tool-call","id":"c2_3","name":"bash","arguments":"{}"}]},"usage":{"inputTokens":25000,"cacheReadTokens":40000,"outputTokens":100}}}
+{"type":"tool/call","seq":73,"time":1700000042800,"data":{"turn":2,"step":3,"callId":"c2_3","name":"bash","arguments":"{\"command\":\"grep -n \\\"foo\\\" /ws/src/A.java\"}"}}
+{"type":"tool/result","seq":74,"time":1700000042850,"data":{"turn":2,"step":3,"message":{"role":"tool","toolCallId":"c2_3","content":[{"type":"text","text":"…"}]}}}
+{"type":"turn/end","seq":75,"time":1700000043050,"data":{"turn":2,"reason":{"kind":"completed"}}}

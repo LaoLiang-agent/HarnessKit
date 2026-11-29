@@ -1,0 +1,154 @@
+{
+  "poller": {
+    "schemaVersion": 1,
+    "window": 1048576,
+    "turns": 2,
+    "steps": 10,
+    "toolCalls": 10,
+    "toolFailures": 1,
+    "timeMs": {
+      "wall": 250050,
+      "active": 244050,
+      "llm": 8000,
+      "tool": 234050,
+      "wait": 6000
+    },
+    "tokens": {
+      "uncachedInput": 811000,
+      "cacheRead": 570000,
+      "output": 1000,
+      "cacheHitRate": 0.41274438812454745
+    },
+    "context": {
+      "peak": 375000,
+      "avg": 138100,
+      "budget": 209715,
+      "overBudgetSteps": 2
+    },
+    "tools": {
+      "sleep": {
+        "count": 3,
+        "ms": 180000,
+        "targets": {
+          "backend": 2,
+          "e2e": 1,
+          "other": 0
+        }
+      },
+      "probe": {
+        "count": 3,
+        "ms": 45000,
+        "maxMs": 30000,
+        "repeatedScripts": 1
+      },
+      "waitReady": {
+        "count": 0,
+        "ms": 0
+      },
+      "build": {
+        "count": 1,
+        "ms": 5000
+      },
+      "backendStart": {
+        "count": 2,
+        "ms": 4000
+      },
+      "readOnly": {
+        "count": 1,
+        "ms": 50
+      },
+      "http": {
+        "count": 0,
+        "ms": 0
+      },
+      "git": {
+        "count": 0,
+        "ms": 0
+      },
+      "other": {
+        "count": 0,
+        "ms": 0
+      }
+    },
+    "compaction": {
+      "prune": 0,
+      "summary": 0
+    }
+  },
+  "disciplined": {
+    "schemaVersion": 1,
+    "window": 1048576,
+    "turns": 2,
+    "steps": 6,
+    "toolCalls": 6,
+    "toolFailures": 0,
+    "timeMs": {
+      "wall": 43050,
+      "active": 37050,
+      "llm": 4800,
+      "tool": 31050,
+      "wait": 6000
+    },
+    "tokens": {
+      "uncachedInput": 135000,
+      "cacheRead": 210000,
+      "output": 600,
+      "cacheHitRate": 0.6086956521739131
+    },
+    "context": {
+      "peak": 65000,
+      "avg": 57500,
+      "budget": 209715,
+      "overBudgetSteps": 0
+    },
+    "tools": {
+      "sleep": {
+        "count": 0,
+        "ms": 0,
+        "targets": {
+          "backend": 0,
+          "e2e": 0,
+          "other": 0
+        }
+      },
+      "probe": {
+        "count": 2,
+        "ms": 14000,
+        "maxMs": 8000,
+        "repeatedScripts": 0
+      },
+      "waitReady": {
+        "count": 2,
+        "ms": 12000
+      },
+      "build": {
+        "count": 1,
+        "ms": 5000
+      },
+      "backendStart": {
+        "count": 0,
+        "ms": 0
+      },
+      "readOnly": {
+        "count": 1,
+        "ms": 50
+      },
+      "http": {
+        "count": 0,
+        "ms": 0
+      },
+      "git": {
+        "count": 0,
+        "ms": 0
+      },
+      "other": {
+        "count": 0,
+        "ms": 0
+      }
+    },
+    "compaction": {
+      "prune": 0,
+      "summary": 0
+    }
+  }
+}

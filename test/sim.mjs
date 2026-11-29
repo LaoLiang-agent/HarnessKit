@@ -3934,6 +3934,42 @@ section('初始化：根 AGENTS 子工程地图同步');
   ok('迁移保留表外内容', migratedText.includes('## 工作区资源（.harness/）') && migratedText.includes('保留。'));
 }
 
+// ------------------------------------------- 会话分析器 + 合成夹具（数据安全）
+section('会话分析器与合成夹具：指标可比对、夹具不含真实数据');
+{
+  const fixtures = path.join(bundleRoot, 'test/fixtures/sessions');
+  const baseline = JSON.parse(fs.readFileSync(path.join(bundleRoot, 'test/fixtures/eval-baseline.json'), 'utf8'));
+  const analyzer = path.join(bundleRoot, 'scripts/eval-session.mjs');
+  const runJson = (name) => JSON.parse(execFileSync(process.execPath, [analyzer, path.join(fixtures, `${name}.jsonl`), '--json'], { encoding: 'utf8' }));
+
+  const poller = runJson('poller');
+  const disciplined = runJson('disciplined');
+  ok('分析器输出与基线一致（poller）', JSON.stringify(poller) === JSON.stringify(baseline.poller));
+  ok('分析器输出与基线一致（disciplined）', JSON.stringify(disciplined) === JSON.stringify(baseline.disciplined));
+  ok('能识别轮询、探针重复、后端重启',
+    poller.tools.sleep.count === 3 && poller.tools.sleep.targets.backend === 2
+    && poller.tools.probe.repeatedScripts === 1 && poller.tools.backendStart.count === 2);
+  ok('能识别就绪脚本与探针脚本，且无 sleep',
+    disciplined.tools.sleep.count === 0 && disciplined.tools.waitReady.count === 2 && disciplined.tools.probe.count === 2);
+  ok('超预算步数按窗口 20% 计算',
+    poller.context.budget === 209_715 && poller.context.overBudgetSteps === 2 && disciplined.context.overBudgetSteps === 0);
+
+  // --json 不得吐命令原文 / 路径 / 正文
+  const raw = execFileSync(process.execPath, [analyzer, path.join(fixtures, 'poller.jsonl'), '--json'], { encoding: 'utf8' });
+  ok('--json 输出不含命令原文与路径', !/sleep |mvn |java -jar|node \/|\/tmp\/|\.jar/.test(raw));
+
+  // 夹具自身不得含真实项目痕迹（数据安全红线，见 AGENTS.md）
+  const forbidden = [/\/Users\//, /iot-harnessKit|sie-iiot|sie-iot-web/, /sk-[A-Za-z0-9]{16,}/, /Bearer\s/i, /password\s*[:=]/i, /\b10\.\d+\.\d+\.\d+/];
+  const leaks = [];
+  for (const name of fs.readdirSync(fixtures)) {
+    const text = fs.readFileSync(path.join(fixtures, name), 'utf8');
+    for (const re of forbidden) if (re.test(text)) leaks.push(`${name}:${re}`);
+  }
+  ok('合成夹具不含真实路径/凭据/项目名', leaks.length === 0);
+  ok('AGENTS.md 记录了数据安全红线',
+    fs.readFileSync(path.join(bundleRoot, 'AGENTS.md'), 'utf8').includes('数据安全红线'));
+}
+
 // ---------------------------------------------------------------- report
 
 let pass = 0;
