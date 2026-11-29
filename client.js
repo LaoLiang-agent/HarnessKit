@@ -1587,6 +1587,13 @@ window.__ModuleLoader__.load({
             h('div', { style: { ...S.hTitle, marginBottom: 6 } }, 'Harness Kit 有新版本'),
             h('div', { style: { fontSize: 13, marginBottom: 4 } },
               `${updateInfo.latest} 可用（当前 ${updateInfo.current}）`),
+            // 本版看点：host 从 registry manifest 的 highlights 字段取 1~3 条；取不到就整块不显示。
+            Array.isArray(updateInfo.highlights) && updateInfo.highlights.length > 0 && h('div', {
+              style: { textAlign: 'left', margin: '10px 0 12px', padding: '10px 12px', borderRadius: 8, background: V.bg },
+            },
+              h('div', { style: { fontSize: 12, color: V.sub, marginBottom: 6 } }, '本版看点'),
+              h('ul', { style: { margin: 0, paddingLeft: 18, fontSize: 13, lineHeight: 1.8 } },
+                updateInfo.highlights.map((x, i) => h('li', { key: i }, x)))),
             h('div', { style: { fontSize: 12, color: V.sub, marginBottom: 14, lineHeight: 1.6 } },
               '到 Plugins → Harness Kit → Update 一键更新；更新后重启 DSH 生效。'),
             h('div', { style: { display: 'flex', gap: 8, justifyContent: 'center' } },

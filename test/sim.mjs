@@ -3718,7 +3718,9 @@ section('插件版本更新检查');
   resetUpdateCache();
   let calls = 0;
   let now = Date.now();
-  const fetchImpl = async () => {
+  // 只数 registry 请求：看点请求（raw.githubusercontent.com）单独测试，不混进缓存断言。
+  const fetchImpl = async (url) => {
+    if (!String(url).includes('registry.npmjs.org')) return { ok: false, status: 404 };
     calls += 1;
     return { ok: true, json: async () => ({ version: '99.0.0' }) };
   };
@@ -3733,6 +3735,55 @@ section('插件版本更新检查');
   resetUpdateCache();
   const failed = await checkPluginUpdate({ fetchImpl: async () => ({ ok: false, status: 503 }), now: () => Date.now() });
   ok('registry 失败静默', failed.ok === false && failed.updateAvailable === false);
+
+  // 本版看点：随 package.json 发布，取自同一次 registry 请求的 manifest，不额外联网。
+  const { readHighlights, currentPluginVersion } = await import(path.join(bundleRoot, 'kernel/update.js'));
+  ok('看点最多 3 条，非字符串与空串忽略',
+    (() => {
+      const list = readHighlights({ highlights: ['  一  ', '', 42, '二', '三', '四'] });
+      return list.length === 3 && list[0] === '一' && list[1] === '二' && list[2] === '三';
+    })());
+  ok('看点超长按字符截断到 48', (() => {
+    const [only] = readHighlights({ highlights: ['长'.repeat(60)] });
+    return Array.from(only).length === 48 && only.endsWith('…');
+  })());
+  ok('没有 highlights 字段时为空', readHighlights({}).length === 0 && readHighlights(null).length === 0 && readHighlights({ highlights: 'x' }).length === 0);
+
+  resetUpdateCache();
+  const wired = await checkPluginUpdate({
+    fetchImpl: async () => ({ ok: true, json: async () => ({ version: '99.0.0', highlights: ['新增设置页开关', '长任务更省'] }) }),
+    now: () => Date.now(),
+  });
+  ok('更新可用时附带 manifest 里的看点',
+    Array.isArray(wired.highlights) && wired.highlights.length === 2 && wired.highlights[0] === '新增设置页开关');
+
+  const cachedHit = await checkPluginUpdate({
+    fetchImpl: async () => { throw new Error('1 小时内不应再请求'); },
+    now: () => Date.now() + 60 * 1000,
+  });
+  ok('缓存命中仍带看点', Array.isArray(cachedHit.highlights) && cachedHit.highlights.length === 2);
+
+  resetUpdateCache();
+  const bare = await checkPluginUpdate({
+    fetchImpl: async () => ({ ok: true, json: async () => ({ version: '99.0.0' }) }),
+    now: () => Date.now(),
+  });
+  ok('新版没有 highlights 字段时不加看点', bare.updateAvailable === true && bare.highlights === undefined);
+
+  resetUpdateCache();
+  const same = await checkPluginUpdate({
+    fetchImpl: async () => ({ ok: true, json: async () => ({ version: currentPluginVersion(), highlights: ['x'] }) }),
+    now: () => Date.now(),
+  });
+  ok('已是最新时不带看点', same.updateAvailable === false && same.highlights === undefined);
+
+  const pkgHl = JSON.parse(fs.readFileSync(path.join(bundleRoot, 'package.json'), 'utf8')).highlights;
+  ok('package.json 的 highlights 合法或未设置（发版时由 release.sh 校验必须存在）',
+    pkgHl === undefined || (Array.isArray(pkgHl) && pkgHl.length >= 1 && pkgHl.length <= 3
+      && pkgHl.every((x) => typeof x === 'string' && Array.from(x).length <= 48)));
+
+  const clientSrc = fs.readFileSync(path.join(bundleRoot, 'client.js'), 'utf8');
+  ok('更新弹窗展示本版看点', clientSrc.includes('本版看点') && clientSrc.includes('updateInfo.highlights'));
 }
 
 section('client：工作区提醒');

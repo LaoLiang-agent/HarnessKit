@@ -36,6 +36,10 @@
 
 - `package.json` 的 `version`（语义化版本；0.x 阶段破坏性变更走 minor）。
 - `CHANGELOG.md` 增加条目，写清新增/变更/修复、DSH 兼容范围变化、用户需要做的迁移。
+- `package.json` 的 `highlights`：更新弹窗里那 1~3 行「本版看点」，只写用户看得见的界面变化与
+  体感优化（每条 ≤48 字符）。它随包发布，Host 从 npm registry 的 manifest 里读取，不需要额外请求，
+  也不依赖 GitHub 可达性。`scripts/release.sh` 校验条数与长度；`release.yml` 额外对比已发布的最新版，
+  跟上一版一字未改会直接失败。
 - 如果改动了 DSH 兼容范围，同步更新 `engines.dsh`、`README.md`、`README.zh-CN.md`、
   `docs/DETAIL.md`、`docs/DETAIL.en.md`、`.github` 中的说明，以及市场条目的描述（如涉及）。
 

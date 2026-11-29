@@ -35,6 +35,9 @@ All notable changes to Harness Kit are documented here. The format follows
   用于改动前后对比。真实会话日志不入库。
 - 检测到新版本时，除左上角横幅外再弹一次居中提示（版本对比、更新指引、更新说明链接）；按版本号
   记录，每个版本只弹一次，横幅逻辑不变。
+- 更新弹窗新增「本版看点」：亮点随 `package.json` 的 `highlights` 一起发布，Host 从 npm registry
+  的 manifest 里读取（与更新检查同一次请求，不额外联网、不依赖 GitHub 可达性），最多 3 条短句，
+  取不到就整块不显示。`release.sh` 校验条数与长度，`release.yml` 额外对比已发布版本，防止漏改。
 
 ### Changed
 

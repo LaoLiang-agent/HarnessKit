@@ -7,6 +7,7 @@
 3. 发版顺序固定为：
    - 用户明确版本号
    - 更新 `package.json` / `package-lock.json` / `CHANGELOG.md` / README 安装版本
+   - 在 `package.json` 写 `highlights`（1~3 条用户可见变化，每条 ≤48 字符；更新弹窗的「本版看点」）
    - `npm test` + `npm run pack:check`
    - 提交 `chore: release X.Y.Z`
    - 打 annotated tag `vX.Y.Z`

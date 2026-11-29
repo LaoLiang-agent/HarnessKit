@@ -36,6 +36,43 @@ jobs:
       - name: Regression suite
         run: node test/sim.mjs
 
+      - name: Verify release highlights
+        run: |
+          node -e "
+          const pkg = require('./package.json');
+          const list = Array.isArray(pkg.highlights) ? pkg.highlights : null;
+          if (!list || list.length < 1 || list.length > 3) {
+            console.error('package.json.highlights 需为 1~3 条数组，当前：' + (list ? list.length + ' 条' : '缺失'));
+            process.exit(1);
+          }
+          for (const it of list) {
+            if (typeof it !== 'string' || !it.trim()) { console.error('看点必须是非空字符串'); process.exit(1); }
+            const n = Array.from(it.trim()).length;
+            if (n > 48) { console.error('看点超过 48 字符（' + n + '）：' + it); process.exit(1); }
+          }
+          console.log('highlights ok: ' + list.length + ' 条');
+          "
+
+      - name: Verify highlights were updated for this release
+        run: |
+          node -e "
+          const pkg = require('./package.json');
+          fetch('https://registry.npmjs.org/dsh-harness-kit', { headers: { accept: 'application/json' } })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((doc) => {
+              const latestTag = doc?.['dist-tags']?.latest;
+              const prev = latestTag ? doc.versions?.[latestTag] : null;
+              if (!prev || prev.version === pkg.version) { console.log('跳过对比（无上一版或该版本已发布）'); return; }
+              if (Array.isArray(prev.highlights) && JSON.stringify(prev.highlights) === JSON.stringify(pkg.highlights)) {
+                console.error('本版看点与已发布的最新版完全相同：发版前请改写 package.json.highlights');
+                process.exit(1);
+              }
+              console.log('highlights 已更新');
+            })
+            .catch((e) => console.log('跳过对比（registry 不可达）：' + e.message));
+          "
+
+
       - name: Skip a version that is already published
         run: |
           VERSION=$(node -p "require('./package.json').version")

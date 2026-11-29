@@ -11,7 +11,8 @@ usage() {
   --dry-run    只做校验和打印，不修改文件、不提交、不打 tag
   --no-push    完成 commit + tag，但不 push（留给你检查）
 
-发版前需先手动写好 CHANGELOG.md 的 ## [<version>] 段落。
+发版前需先手动写好 CHANGELOG.md 的 ## [<version>] 段落，并在 package.json
+写 highlights（1~3 条用户可见变化，每条 ≤48 字符）。
 脚本不会执行 npm publish；推送 tag 后由 CI 自动发布。
 USAGE
 }
@@ -67,6 +68,25 @@ grep -q "^## \[$VERSION\]" CHANGELOG.md || {
   echo "CHANGELOG.md 缺少 ## [$VERSION] 段落；请先手写本轮变更。" >&2
   exit 1
 }
+
+node - "$VERSION" <<'NODE'
+const fs = require('fs');
+const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+const list = Array.isArray(pkg.highlights) ? pkg.highlights : null;
+if (!list) {
+  console.error('package.json 缺少 highlights：更新弹窗的「本版看点」来自这个字段（1~3 条用户可见变化，每条 ≤48 字符）');
+  process.exit(1);
+}
+if (list.length < 1 || list.length > 3) {
+  console.error(`highlights 需为 1~3 条，当前 ${list.length} 条`);
+  process.exit(1);
+}
+for (const it of list) {
+  if (typeof it !== 'string' || !it.trim()) { console.error('highlights 每条都必须是非空字符串'); process.exit(1); }
+  const n = Array.from(it.trim()).length;
+  if (n > 48) { console.error(`看点超过 48 字符（${n}）：${it}`); process.exit(1); }
+}
+NODE
 
 BRANCH="$(git branch --show-current)"
 echo "当前版本：$CURRENT"
