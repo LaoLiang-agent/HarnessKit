@@ -3397,12 +3397,14 @@ section('sync.js/panel.js：embedded 资产布局（.harness 随根仓库管理�
 {
   const { assetsLayout, syncAssets } = await import(path.join(bundleRoot, 'kernel/sync.js'));
   const { syncHealth } = await import(path.join(bundleRoot, 'kernel/panel.js'));
-  const waitSync = async (ws) => {
-    syncHealth(ws, { force: true });
-    for (let i = 0; i < 30; i++) {
+  // 后台刷新是异步的：force 之后必须按条件轮询，不能用「state 不是 checking」当完成信号——
+  // 那会立刻返回上一次的缓存快照（改完文件仍读到旧的 dirty=false）。
+  const waitSync = async (ws, pred) => {
+    for (let i = 0; i < 60; i++) {
+      syncHealth(ws, { force: true });
       await new Promise((r) => setTimeout(r, 100));
       const d = syncHealth(ws);
-      if (d.state !== 'checking') return d;
+      if (pred(d)) return d;
     }
     return syncHealth(ws);
   };
@@ -3416,7 +3418,7 @@ section('sync.js/panel.js：embedded 资产布局（.harness 随根仓库管理�
     ok('assetsLayout 纯本地 → plain', lay.layout === 'plain');
     const r = await syncAssets(ws, readKitJson(ws));
     ok('plain /hk-sync 指引绑定', r.kind === 'error' && r.text.includes('本地模式'));
-    const d = await waitSync(ws);
+    const d = await waitSync(ws, (x) => x.state === 'local');
     ok('plain 同步健康 = local', d.state === 'local' && d.layout === undefined);
   }
 
@@ -3441,10 +3443,10 @@ section('sync.js/panel.js：embedded 资产布局（.harness 随根仓库管理�
     ok('assetsLayout 根仓跟踪 .harness → embedded', lay.layout === 'embedded' && lay.rel === '.harness');
     const r = await syncAssets(ws, readKitJson(ws));
     ok('embedded /hk-sync 解释随根仓库管理', r.kind === 'error' && r.text.includes('随工作区根仓库') && r.text.includes('不适用'));
-    const d1 = await waitSync(ws);
+    const d1 = await waitSync(ws, (x) => x.state === 'embedded' && x.dirty === false);
     ok('embedded 无远端同步健康 = embedded（干净）', d1.state === 'embedded' && d1.layout === 'embedded' && d1.dirty === false);
     fs.appendFileSync(path.join(ws, '.harness/kit.json'), '\n', 'utf8');
-    const d2 = await waitSync(ws);
+    const d2 = await waitSync(ws, (x) => x.dirty === true);
     ok('embedded dirty 只看 .harness 范围（改动后 dirty）', d2.dirty === true);
     // 物理嵌套但未跟踪 → plain
     const ws2 = mkws();
