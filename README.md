@@ -112,7 +112,9 @@ The result: **the more tasks you run, the thicker the assets get; the next round
 The wizard runs an **environment check** first: if `git` or `Python 3` is missing, it shows the
 install command for your platform instead of failing after submission. Initialization runs in the
 background, survives a page refresh, and reports back in the panel; then **Start initialization
-orchestration** probes the repositories and generates the docs and indexes described above.
+orchestration** probes the repositories and generates the docs and indexes described above. The same
+report verifies the real git remote, current branch and uncommitted files of the asset repository and
+every source repository — read-only, so you never have to run `git status` by hand.
 
 ![New workspace: directory, asset repository, source repositories and environment check](docs/assets/ui-onboarding.png)
 
@@ -126,6 +128,11 @@ orchestration** probes the repositories and generates the docs and indexes descr
 Creating the task opens a dedicated session: requirement mode starts from the proposal, fix mode
 starts from the defect document and the quality gate.
 
+> Boards are sharded per member (`tasks/<member>/board.md`), so **set your member name under ⚙
+> configuration before creating the first task**: the display name may be any language, the
+> repository directory name only lowercase ASCII letters, digits and hyphens, and it cannot change
+> afterwards. Without it, task creation is blocked with a persistent prompt.
+
 ![New task: requirement/fix, multiple reference materials and per-repository development base (illustration of current fields)](docs/assets/ui-new-task.png)
 
 ### 3. Work from the panel
@@ -138,7 +145,8 @@ starts from the defect document and the quality gate.
   phase automatically (set `autoAdvance: false` in `.harness/kit.json` to disable)
 - archive finished work into the collapsible history board
 - 🕘 team activity shows who archived what and when
-- ⚙ configuration edits source branches, auto-sync and team/per-machine model mappings
+- ⚙ configuration edits the member name and avatar, source branches, auto-sync, team/per-machine
+  model mappings and context compaction
 
 ![War room: needs-you list, planning/implementing/to-archive lanes and history board](docs/assets/ui-war-room.png)
 
@@ -216,7 +224,9 @@ starts from zero.** Templates and rules live under `.harness/` too, ready to ada
 
 The plugin runs locally with zero runtime dependencies and no install scripts, and collects no
 telemetry. Project assets live in your own git repository (your team's when shared); model requests
-go only to the provider you configure.
+go only to the provider you configure. Run records and the local analysis tool only handle numbers
+(token components, steps, durations, tool-name classes) — no prompts, message bodies or raw session
+ids.
 
 ---
 
@@ -265,6 +275,10 @@ go only to the provider you configure.
   DSH partial answers stay client-side.
 - Guards: source writes are blocked until the quality gate is recorded; destructive git commands
   (`reset --hard`, `clean -f`, `push --force`) are rejected
+- Execution discipline (part of every worker's contract): no full E2E suites, no `sleep` polling;
+  wait for readiness with `wait_ready.py`, run probes only through `probe.py` with a hard timeout,
+  at most 2 runs of the same probe script and ≤90 seconds each; the test engineer reuses one backend
+  per round instead of restarting it repeatedly
 
 ### The asset repository
 
@@ -281,6 +295,29 @@ go only to the provider you configure.
 ├── agents/ flows/        # project-level role and flow overrides
 └── scripts/ rules/       # refreshed with the plugin, not committed
 ```
+
+### Context budget and auto-compaction
+
+Most of a long task's bill is context: every extra step re-bills the whole history. Harness Kit
+therefore carries its own budget layer. It **only applies to Harness Kit task sessions — the PM and
+the workers it spawns — and never changes DSH's global compaction settings**:
+
+- **The default budget is 20% of the context window** (about 210K tokens on a 1M window). That value
+  came from replaying 34 real sessions: at 20%, roughly 28% of steps run over budget with 55
+  compactions in total; raising it to 30% cuts compactions to 25 but pushes over-budget steps to 36%.
+  Compaction only happens while a session is idle, while an over-budget step pays every time, so
+  Harness Kit picks the former
+- Idle sessions over budget compact automatically (a 30-second sweep, a 10-minute cooldown per
+  session, at most 2 per tick). Compaction is recorded per task, so you can see how often it ran,
+  how much it folded and what it bought
+- The settings page exposes the switch, the trigger budget (`20%` or an absolute token count) and
+  turn-start compaction; precedence is machine-local `.harness/local/context.json` > `kit.json` >
+  built-in default. Turn-start compaction is off by default and always fails open, so it can never
+  block a round
+- The panel's run records show context peak/average, the share of over-budget steps and which
+  reference was used — answering "did our policy hold?" rather than "did DSH's threshold hit?".
+  When a session really reaches DSH's compaction point, the card says so separately: DSH caught
+  that one, not Harness Kit
 
 ### Parallelism and model routing
 
@@ -299,8 +336,13 @@ go only to the provider you configure.
   and ambiguous targets stop before archiving. `--no-merge` archives documents only, `--dry-run`
   previews the plan.
 - Per-round run records: every archive writes `_archive/<task>/metrics/R<N>.json` with the actual
-  provider/model/effort, token components, active duration and tool failures. The panel shows the
-  same summary live. No prompts, message bodies or raw session ids are recorded.
+  provider/model/effort, token components (uncached input / cache read / output / cache hit rate),
+  steps and tool calls, active duration versus wall clock, tool failures and context cost (peak /
+  average / over-budget steps). The panel shows the same summary live. No prompts, message bodies or
+  raw session ids are recorded.
+- Sharded boards: claims and board writes land in `tasks/<member>/board.md`, so each person only
+  edits their own shard and concurrent writers no longer overwrite each other. The legacy single
+  `board.md` stays as a permanent "unassigned" lane, so old and new plugin versions coexist.
 
 ---
 
@@ -410,7 +452,12 @@ are.
 ```sh
 npm test              # mock-agent regression suite
 npm run pack:check    # pack the tarball and verify its contents
+npm run eval:session <session-file> [--json]   # session log → numeric metrics for before/after
 ```
+
+`eval:session` reduces a session to numbers only — steps, tool-call classes, wait and probe time.
+`--json` contains no command text or paths, and this repository never stores real session logs:
+everything under `test/fixtures/` is a hand-built synthetic fixture.
 
 Client and panel changes still need a manual check in the real Web GUI.
 
