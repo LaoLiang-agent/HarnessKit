@@ -6,6 +6,12 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- 新增作者侧资产成本分析器 `npm run eval:assets <任务>`：从会话日志统计每角色资产读取、
+  跨会话交接、真重复读、整份读、归档读取与返工信号，用于判断契约和派发该改哪里；
+  逐文件明细仅本机定位用，`--json` 默认只输出数字。
+
 ## [0.3.4] - 2026-11-29
 
 ### Added

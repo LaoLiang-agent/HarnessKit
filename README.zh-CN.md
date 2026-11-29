@@ -347,9 +347,12 @@ IM 配置只存本机 `.harness/local/im-config.json`，按工作区隔离，不
 npm test              # mock agent 回归套件
 npm run pack:check    # 打包并校验发布内容
 npm run eval:session <会话文件> [--json]   # 会话日志 → 纯数字指标，用于改动前后对比
+npm run eval:assets <任务>              # 作者侧：资产读取成本（逐文件明细仅本机）
 ```
 
 `eval:session` 只折算步数、工具调用分类和等待/探针耗时这类数字，`--json` 不含命令原文与路径；本仓库不收录真实会话日志，`test/fixtures/` 全是人工构造的合成夹具。
+
+`eval:assets` 面向插件作者：统计每个角色读了哪些资产、跨会话交接、真重复读、整份读与返工信号；默认人读输出含逐文件明细并标注「仅本机」，`--json` 只出数字。
 
 Client 与面板改动仍需在真实 Web GUI 里手动验证。
 

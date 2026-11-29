@@ -33,7 +33,8 @@
     "test": "node test/sim.mjs",
     "pack:check": "node test/pack-check.mjs",
     "vendor:feishu": "node scripts/vendor-feishu.mjs",
-    "eval:session": "node scripts/eval-session.mjs"
+    "eval:session": "node scripts/eval-session.mjs",
+    "eval:assets": "node scripts/eval-assets.mjs"
   },
   "exports": {
     ".": "./index.js",

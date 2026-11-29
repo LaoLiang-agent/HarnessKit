@@ -453,11 +453,14 @@ are.
 npm test              # mock-agent regression suite
 npm run pack:check    # pack the tarball and verify its contents
 npm run eval:session <session-file> [--json]   # session log → numeric metrics for before/after
+npm run eval:assets <task>              # author-side: asset read cost (per-file detail, local only)
 ```
 
 `eval:session` reduces a session to numbers only — steps, tool-call classes, wait and probe time.
 `--json` contains no command text or paths, and this repository never stores real session logs:
 everything under `test/fixtures/` is a hand-built synthetic fixture.
+
+`eval:assets` is for plugin authors: per-role asset reads, cross-session handoff, true duplicate reads, whole-file reads and rework signals. Human output lists files and is labelled local-only; `--json` is numbers only.
 
 Client and panel changes still need a manual check in the real Web GUI.
 

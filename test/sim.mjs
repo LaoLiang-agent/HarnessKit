@@ -3458,6 +3458,58 @@ section('sync.js/panel.js：embedded 资产布局（.harness 随根仓库管理�
   }
 }
 
+// ---------------------------------------------------------------- 作者侧资产成本分析
+section('scripts/eval-assets.mjs：作者侧资产成本分析器');
+{
+  const scriptPath = path.join(bundleRoot, 'scripts/eval-assets.mjs');
+  const mod = await import(scriptPath);
+  ok('会话目录名编码：斜杠与非 ASCII',
+    mod.encodeSessionDir('/Users/a/架构/b') === '--Users-a-~67B6~6784-b--');
+  ok('路径提取折叠为 .harness 相对路径',
+    (() => {
+      const abs = mod.assetPathsFromArgs('read', { file_path: '/ws/.harness/specs/x.md' }, '/ws');
+      const rel = mod.assetPathsFromArgs('bash', { command: 'sed -n 1,20p .harness/rules/core.md' }, '/ws');
+      const outside = mod.assetPathsFromArgs('read', { file_path: '/ws/src/a.js' }, '/ws');
+      return abs[0] === '.harness/specs/x.md' && rel[0] === '.harness/rules/core.md' && outside.length === 0;
+    })());
+  ok('调用分类：读/写/内容命令/扫描/其他',
+    mod.classifyCall('read', {}) === 'read' && mod.classifyCall('edit', {}) === 'write'
+    && mod.classifyCall('bash', { command: 'grep -n x .harness/a.md' }) === 'contentBash'
+    && mod.classifyCall('bash', { command: 'ls -la .harness' }) === 'scanBash'
+    && mod.classifyCall('glob', { pattern: '**' }) === 'other');
+  ok('整份读判定：read 且无 offset/limit 且 ≥8K',
+    mod.isWholeFileRead('read', {}, 9000) && !mod.isWholeFileRead('read', { offset: 1 }, 9000)
+    && !mod.isWholeFileRead('read', {}, 100) && !mod.isWholeFileRead('bash', {}, 9000));
+
+  const calls = [
+    { sessionId: 's1', role: 'dev', tool: 'read', kind: 'read', paths: ['.harness/deliverables/t/design.md'], chars: 9000, offset: null, limit: null },
+    { sessionId: 's1', role: 'dev', tool: 'read', kind: 'read', paths: ['.harness/deliverables/t/design.md'], chars: 9000, offset: null, limit: null },
+    { sessionId: 's1', role: 'dev', tool: 'read', kind: 'read', paths: ['.harness/deliverables/t/design.md'], chars: 400, offset: 10, limit: 20 },
+    { sessionId: 's1', role: 'dev', tool: 'bash', kind: 'contentBash', paths: ['.harness/deliverables/t/design.md'], chars: 300 },
+    { sessionId: 's1', role: 'dev', tool: 'bash', kind: 'contentBash', paths: ['.harness/deliverables/t/design.md'], chars: 300 },
+    { sessionId: 's1', role: 'dev', tool: 'bash', kind: 'contentBash', paths: ['.harness/deliverables/t'], chars: 200 },
+    { sessionId: 's1', role: 'dev', tool: 'edit', kind: 'write', paths: ['.harness/deliverables/t/design.md'], chars: 10 },
+    { sessionId: 's2', role: 'te', tool: 'bash', kind: 'scanBash', paths: ['.harness/deliverables/t'], chars: 100 },
+  ];
+  const agg = mod.aggregate(calls, { calls: 100, chars: 40000 });
+  ok('聚合：真重复只算 read 同路径同位置', agg.dup.calls === 1 && agg.dup.chars === 9000 && Math.abs(agg.dupRate - 1 / 6) < 1e-9);
+  ok('聚合：bash 反复读同一文件单独计', agg.bashRepeats.calls === 1 && agg.bashRepeats.chars === 300);
+  ok('聚合：目录路径不进文件明细', agg.files.length === 1 && agg.files[0].path.endsWith('design.md') && agg.dirReads.calls === 1);
+  ok('聚合：写回不计入内容读', agg.writeCalls === 1 && agg.contentReadCalls === 6);
+  ok('聚合：整份读只算 read 工具且忽略分段读', agg.wholeFile.calls === 2);
+  ok('聚合：占比以全部工具输出为分母', Math.abs(agg.share - 19310 / 40000) < 1e-9);
+  ok('聚合：角色家族与返工信号', agg.rework.length === 0
+    && agg.roleFamilies.find((r) => r.role === 'dev')?.sessions === 1
+    && agg.roleFamilies.find((r) => r.role === 'te')?.sessions === 1);
+  const src = fs.readFileSync(scriptPath, 'utf8');
+  ok('逐文件明细标注仅本机', src.includes('仅本机、用于定位'));
+  ok('--json 默认不含路径', (() => {
+    // 源码层断言：files 只在显式 --files 时才写进 payload
+    const hits = src.split('payload.files').length - 1;
+    return hits === 1 && src.includes('if (files) payload.files =');
+  })());
+}
+
 // ---------------------------------------------------------------- 文件浏览
 section('panel.js：browseDir 工作区内文件浏览');
 {

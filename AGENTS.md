@@ -30,6 +30,8 @@
    不得出现真实项目名、代码、SQL、IP、域名、凭据。
 3. **分析/统计产物只保留数字**：`scripts/eval-session.mjs --json` 不得输出命令原文、文件路径、
    消息正文；人读输出默认也不打印命令，只有显式 `--commands` 才显示，且仅限本机终端。
+   `scripts/eval-assets.mjs` 是作者侧工具：人读输出含逐文件明细时必须在标题显式标注
+   「仅本机、用于定位」，`--json` 默认只输出数字，逐文件明细要显式 `--files`。
 4. **真实会话只在本机读**：直接读 `~/.dsh/sessions/…`，不复制、不缓存到仓库目录；
    确需留档的脱敏结果写入 `<工作区>/.harness/local/`（已 gitignore）。
 5. **归档 metrics 仍只收元数据**：`kernel/metrics.js` 不得采集 prompt / 消息正文 / 工具参数 / 原始 session id。
