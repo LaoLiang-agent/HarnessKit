@@ -536,7 +536,7 @@ async function hkNew({ agent, rawInput }) {
     .replaceAll('{{file}}', materialSummary)
     .replaceAll('{{files}}', materialSummary);
   fs.writeFileSync(path.join(taskDir, 'proposal.md'), doc, 'utf8');
-  // 交接摘要模板：PM 在每次派发前更新，Worker 只读 handoff + 指定章节，不整份重读上游文档。
+  // 交接摘要模板：PM 在每次派发前更新，Worker 只读 handoff + 清单里的 文件:行范围。
   const handoffTplPath = path.join(packDir(kit), 'assets', 'templates', 'handoff.md');
   if (fs.existsSync(handoffTplPath)) {
     const handoff = fs.readFileSync(handoffTplPath, 'utf8')
@@ -1370,6 +1370,24 @@ async function hkLocal({ agent, rawInput }) {
 }
 
 // ---------------------------------------------------------------- /hk-doctor
+/** 大交付文档缺「阅读索引」的清单（>300 行且无 `## 阅读索引`），供 /hk-doctor 提醒。 */
+export function docsMissingIndex(ws) {
+  const dir = path.join(harnessDir(ws), 'deliverables');
+  const missing = [];
+  if (!fs.existsSync(dir)) return missing;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!e.isDirectory() || e.name.startsWith('_')) continue;
+    const taskDir = path.join(dir, e.name);
+    for (const f of fs.readdirSync(taskDir)) {
+      if (!f.endsWith('.md')) continue;
+      let text = '';
+      try { text = fs.readFileSync(path.join(taskDir, f), 'utf8'); } catch { continue; }
+      if (text.split('\n').length > 300 && !/^##\s*阅读索引/m.test(text)) missing.push(`${e.name}/${f}`);
+    }
+  }
+  return missing;
+}
+
 async function hkDoctor({ agent, rawInput }) {
   const ws = wsRoot(agent);
   const { flags } = parseArgs(rawInput ?? '');
@@ -1437,6 +1455,13 @@ async function hkDoctor({ agent, rawInput }) {
     );
   } else {
     lines.push('- 归档工作区台账：⚠️ 对账失败（下一次命令或重跑 /hk-doctor 再试）');
+  }
+  if (!fs.existsSync(path.join(harnessDir(ws), 'templates', 'handoff.md'))) {
+    lines.push('- handoff 模板缺失：`.harness/templates/handoff.md` → 运行 `/hk-doctor --fix` 物化（否则 PM 会自拟格式，交接摘要容易写成几十 KB）');
+  }
+  const noIndex = docsMissingIndex(ws);
+  if (noIndex.length > 0) {
+    lines.push(`- 交付文档缺「阅读索引」（>300 行）：${noIndex.slice(0, 4).join('、')}${noIndex.length > 4 ? ' 等' : ''}（用 \`.harness/scripts/doc_index.py <文件>\` 生成章节表）`);
   }
   lines.push(`- kit.json：✅（pack: ${kit.pack ?? 'ai-coding'}，sources: ${kit.sources.length} 个）`);
   for (const s of kit.sources) {

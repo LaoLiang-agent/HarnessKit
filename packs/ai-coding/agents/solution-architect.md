@@ -12,7 +12,7 @@ write_scopes: [".harness/deliverables/"]
 
 ## 输入（Inputs）
 
-- `deliverables/<任务名>/handoff.md`（存在时先读；只按「读取清单」取章节，不整份重读 requirements/design/spec）
+- `deliverables/<任务名>/handoff.md`（存在时先读；按「读取清单」的 文件:行范围 取数；清单外按 core §10 读取分级，禁止整份读）
 - deliverables/<任务名>/requirements.md                  # BA 产出的 GWT 需求（必须是 PASS 状态）
 - services/<端>/AGENTS.md（优先）或 CLAUDE.md（兼容）                                # 各子工程 L1 — 技术栈、框架模式（端 = services/ 下的子工程；不存在时忽略）
 - services/<端>/<模块>/AGENTS.md（优先）或 CLAUDE.md（兼容；按需）                    # 受影响模块的职责、框架模式清单（不存在时忽略）
@@ -27,6 +27,8 @@ write_scopes: [".harness/deliverables/"]
 
 ## 产出（Outputs）
 - deliverables/<任务名>/design.md                        # 技术方案
+
+- **格式要求**：`design.md` 开头固定放「结论先行 + 阅读索引」（≤15 行，不写行号），每个 `##` 章节首行写 `> 本节：<一句话>`；§9 Tasks 之前不得出现实现细节的重复叙述。
 
 ## design.md 的 11 个必备章节
 

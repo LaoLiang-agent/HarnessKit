@@ -108,14 +108,25 @@ LOG_FILE=<仓库根绝对路径>/.harness/.logs/<TASK_NAME>/worker-<role>.log
 
 ## 阶段交接 handoff（控制 Token 的核心）
 
-每个任务在 `deliverables/<TASK_NAME>/handoff.md` 维护一份阶段交接摘要，不是需求全文：
+每个任务在 `deliverables/<TASK_NAME>/handoff.md` 维护阶段交接摘要，不是需求全文。模板见
+`.harness/templates/handoff.md`（`/hk-init` 物化到工作区），固定 5 段：当前阶段 / 本轮目标与决策 /
+读取清单 / 改动范围与验证 / 回看。
 
-- 审批 1 前创建/更新：本轮目标、已确认决策、AC、读取清单（文档 + 章节/行号）、未决风险。
-- 每次派发 Worker 前更新「读取清单」；Worker 只读 handoff + 清单中的章节，**不整份重读** requirements/design/spec。
+- **硬预算：≤150 行、≤6K 字符**。超了说明该把细节写回 deliverables，而不是搬进 handoff——它是每个
+  Worker 的必读，每多 1K 每个 Worker 都要付一次。
+- **读取清单只认 `文件:行范围` 或 `文件§章节`，禁止写「全文」**（≤300 行的小文件除外）。行号让 Worker 用
+  `python3 .harness/scripts/doc_index.py <文件>` 或 `grep -n '^## '` 现场取，PM 不要手写行号（会失效）。
+- 审批 1 前创建/更新：本轮目标、已确认决策（≤5 条，完整原文在 requirements）、AC 摘要、读取清单、未决风险。
 - Dev 完成后更新「改动文件 / 验证命令 / 已知风险」，CR/TE 以 handoff + 实际 diff 为输入。
-- 归档时 handoff 作为本轮材料一并归档；下一轮重开时先读 handoff，不重讲背景。
+- **回看段**：打回/返工时把原始问题原文摘 ≤3 条放进来，Worker 不再翻归档全文；只有回看段不足时，才授权定点读上一轮文件（单次 ≤200 行）。
+- 归档时 handoff 随本轮材料归档；下一轮重开先读 handoff，不重讲背景。
 
-模板见 `.harness/templates/handoff.md`（`/hk-init` 物化到工作区）。
+## 返工收敛（2026-11-29 定）
+
+- 实测单任务出现 te×5、rr×4、dev×4、cr×4 个同类会话——返工比读文档更贵。
+- CR/TE 打回必须给**可执行项**：`文件:行 + 现象 + 期望结果 + 归属角色`；禁止「建议优化」「再检查一下」这类无定位意见。
+- **同一阶段连续 2 次打回**（同一 finding 或同一文件）→ PM 停止自动重跑，把两次意见并列呈报给人裁决（改方案 / 接受现状 / 拆任务）。
+- 打回后派发前必须更新 handoff「回看」段，避免 Worker 重读上一轮报告全文。
 
 ## Memory 读取纪律（2026-11-19 定）
 

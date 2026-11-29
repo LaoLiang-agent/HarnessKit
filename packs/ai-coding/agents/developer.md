@@ -40,7 +40,7 @@ PM 在首条消息必须告知 `PROFILE=<quick|standard|refactor>`。Dev 按下�
 
 ## 输入（Inputs）
 
-- `deliverables/<任务名>/handoff.md`（存在时先读；只按「读取清单」取章节，不整份重读 requirements/design/spec）
+- `deliverables/<任务名>/handoff.md`（存在时先读；按「读取清单」的 文件:行范围 取数；清单外按 core §10 读取分级，禁止整份读）
 - deliverables/<任务名>/requirements.md                  # GWT 场景
 - deliverables/<任务名>/design.md                        # 技术方案（含 W-xx Tasks）
 - deliverables/<任务名>/readiness-report.md              # 就绪评审（standard/refactor）
@@ -48,6 +48,8 @@ PM 在首条消息必须告知 `PROFILE=<quick|standard|refactor>`。Dev 按下�
 - 对应模块/应用的 AGENTS.md（优先）或 CLAUDE.md（必读）                      # 代码地图
 
 ## 产出（Outputs）
+- **格式要求**：`dev-log.md` 开头写「本轮改动摘要 + 偏离 design 的地方」；实施过程只记关键决策与验证结论，不复制代码全文与整段日志。
+
 - services/ 下的代码变更（唯一可修改源码的角色）
 - 单元测试代码
 - deliverables/<任务名>/dev-log.md                       # 开发日志

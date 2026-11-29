@@ -41,7 +41,7 @@ write_scopes: [".harness/deliverables/"]
 
 ## 输入（Inputs）
 
-- `deliverables/<任务名>/handoff.md`（存在时先读；只按「读取清单」取章节，不整份重读 requirements/design/spec）
+- `deliverables/<任务名>/handoff.md`（存在时先读；按「读取清单」的 文件:行范围 取数；清单外按 core §10 读取分级，禁止整份读）
 - deliverables/<任务名>/proposal.md              # 已打磨的需求提案
 - .harness/specs/_index.md                             # 能力索引（按需读取相关域 spec 全文）
 - .harness/specs/<相关能力>.md                          # 受影响的能力详情全文
@@ -52,6 +52,8 @@ write_scopes: [".harness/deliverables/"]
 ## 产出（Outputs）
 - deliverables/<任务名>/requirements.md           # GWT 格式需求规格
 - deliverables/<任务名>/bugfix.md                 # 【bugfix profile】合并的缺陷修复文档（根因+影响面+验收GWT+就绪自评）
+
+- **格式要求**：`requirements.md` 开头固定放「结论先行 + 阅读索引」（≤15 行，不写行号：章节 / 一句话 / 建议读者 / 能回答什么问题），每个 `##` 章节首行写 `> 本节：<一句话>`。
 
 ## requirements.md 的 9 个必备章节
 

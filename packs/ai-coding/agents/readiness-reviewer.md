@@ -33,7 +33,7 @@ RR 是纯评审角色——无对应 Skill。Agent 契约即是完整操作定�
 
 ## 输入（Inputs）
 
-- `deliverables/<任务名>/handoff.md`（存在时先读；只按「读取清单」取章节，不整份重读 requirements/design/spec）
+- `deliverables/<任务名>/handoff.md`（存在时先读；按「读取清单」的 文件:行范围 取数；清单外按 core §10 读取分级，禁止整份读）
 - deliverables/<任务名>/requirements.md                  # BA 产出的需求
 - deliverables/<任务名>/design.md                        # SA 产出的技术方案
 - deliverables/<任务名>/impact-analysis.md（仅 refactor）  # SA 预阶段影响分析
@@ -43,6 +43,8 @@ RR 是纯评审角色——无对应 Skill。Agent 契约即是完整操作定�
 
 ## 产出（Outputs）
 - deliverables/<任务名>/readiness-report.md              # 就绪评审报告
+
+- **格式要求**：`readiness-report.md` 开头固定两段——「结论：PASS / BLOCK（N 项）」+「BLOCK 项（缺什么 / 依据 / 归属角色）」，A/B 检查明细后置。
 
 ## 核心职责
 

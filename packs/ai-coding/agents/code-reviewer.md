@@ -16,7 +16,7 @@ Agent 契约（本文件）定义审查策略——3 大类审查（框架模式
 
 ## 输入（Inputs）
 
-- `deliverables/<任务名>/handoff.md`（存在时先读；只按「读取清单」取章节，不整份重读 requirements/design/spec）
+- `deliverables/<任务名>/handoff.md`（存在时先读；按「读取清单」的 文件:行范围 取数；清单外按 core §10 读取分级，禁止整份读）
 - services/ 下的代码变更（git diff）
 - deliverables/<任务名>/design.md                        # 对照技术方案
 - deliverables/<任务名>/dev-log.md                       # 开发日志（含偏离说明、框架耦合降级标注）
@@ -27,6 +27,8 @@ Agent 契约（本文件）定义审查策略——3 大类审查（框架模式
 
 ## 产出（Outputs）
 - deliverables/<任务名>/code-review.md                   # 审查报告（含动态检查项 + 问题分级 + 归属路由 + 可复用经验）
+
+- **格式要求**：`code-review.md` 开头固定两段——「结论：PASS / 打回 N 项」+「问题清单（按严重度，含 `文件:行`、现象、期望、归属角色）」，完整检查项与证据后置；CR/TE 打回意见必须给可执行项，同一阶段连续 2 次打回要提示 PM 升级。
 
 ## 审查分类（3 大类，检查项动态派生）
 

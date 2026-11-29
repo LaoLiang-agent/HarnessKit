@@ -12,6 +12,22 @@ All notable changes to Harness Kit are documented here. The format follows
   跨会话交接、真重复读、整份读、归档读取与返工信号，用于判断契约和派发该改哪里；
   逐文件明细仅本机定位用，`--json` 默认只输出数字。
 
+### Changed
+
+- 阅读纪律改版（按 `phm-feature-binding-R2` 实测：工具输出 41% 是 `.harness/` 资产、单角色每会话读
+  9~31 万字符、整份读 34 次 / 49.6 万字符）：上下文读取改为三级——L1 清单内直接读；L2 当前轮资产可读，
+  >300 行先取章节表；L3 历史归档默认不读，需 PM 在 handoff「回看」段授权、单次 ≤200 行。
+  handoff 预算 ≤150 行 / ≤6K 字符，读取清单禁止写「全文」（≤300 行小文件除外）。
+- 大产出物统一「结论先行 + 阅读索引」：`requirements.md` / `design.md` / `code-review.md` /
+  `test-report.md` / `readiness-report.md` 开头放结论（PASS/BLOCK、失败项、问题清单）与索引表
+  （≤15 行，不写死行号），每节首行一句话摘要；CR/TE 只读结论与失败项即可判断。
+- 新增 `.harness/scripts/doc_index.py`：现场生成带行号的章节表（`--max-level` / `--json`），
+  配合 `read --offset/--limit` 定位，避免把行号写进文档后失效。
+- 新增返工收敛纪律：CR/TE 打回必须给 `文件:行 + 现象 + 期望 + 归属角色`；同一阶段连续 2 次打回由
+  PM 呈报人裁决，不再自动重跑。
+- `/hk-doctor` 新增两项提醒：>300 行交付文档缺「阅读索引」、handoff 模板未物化（`--fix` 补齐）。
+  handoff 模板此前已随包分发，但老工作区不会自动获得，PM 因此自拟格式写出了 383 行 / 45K 字符的摘要。
+
 ## [0.3.4] - 2026-11-29
 
 ### Added

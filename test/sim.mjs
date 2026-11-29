@@ -3458,6 +3458,80 @@ section('sync.js/panel.js：embedded 资产布局（.harness 随根仓库管理�
   }
 }
 
+// ---------------------------------------------------------------- 阅读纪律与文档索引
+section('阅读纪律：分级读取、handoff 模板、文档索引与 doctor 提醒');
+{
+  const agentsDir = path.join(bundleRoot, 'packs/ai-coding/agents');
+  const tpl = path.join(bundleRoot, 'packs/ai-coding/assets/templates/handoff.md');
+  ok('handoff 模板存在且固定 5 段', fs.existsSync(tpl) && (() => {
+    const t = fs.readFileSync(tpl, 'utf8');
+    return ['当前阶段', '本轮目标与决策', '读取清单', '改动范围与验证', '回看'].every((x) => t.includes(`## ${x}`));
+  })());
+  ok('handoff 模板含预算与禁止全文', (() => {
+    const t = fs.readFileSync(tpl, 'utf8');
+    return t.includes('≤150 行') && t.includes('≤6K 字符') && t.includes('禁止写「全文」');
+  })());
+  const pm = fs.readFileSync(path.join(agentsDir, 'project-manager.md'), 'utf8');
+  ok('PM 契约引用 handoff 模板与预算', pm.includes('.harness/templates/handoff.md') && pm.includes('≤150 行'));
+  ok('PM 契约禁止清单写全文并要求回看段', pm.includes('禁止写「全文」') && pm.includes('回看段'));
+  ok('PM 契约含返工收敛（连续 2 次打回升级）', pm.includes('返工收敛') && pm.includes('连续 2 次打回'));
+  const core = fs.readFileSync(path.join(bundleRoot, 'packs/ai-coding/rules/core.md'), 'utf8');
+  ok('core 含三级读取分级', core.includes('L1 清单内') && core.includes('L2 当前轮资产') && core.includes('L3 历史归档'));
+  ok('core 要求先取章节表再局部读', core.includes('doc_index.py') && core.includes("grep -n '^## '") && core.includes('单次 ≤300 行'));
+  const needFormat = { 'business-analyst': 'requirements.md', 'solution-architect': 'design.md', 'code-reviewer': 'code-review.md', 'test-engineer': 'test-report.md', 'readiness-reviewer': 'readiness-report.md', developer: 'dev-log.md' };
+  for (const [role, doc] of Object.entries(needFormat)) {
+    const t = fs.readFileSync(path.join(agentsDir, `${role}.md`), 'utf8');
+    ok(`${role} 契约要求 ${doc} 结论先行/索引`, t.includes('格式要求') && t.includes(doc)
+      && (t.includes('阅读索引') || t.includes('结论：PASS') || t.includes('判定：PASS') || t.includes('本轮改动摘要')));
+    ok(`${role} 契约引用读取分级`, t.includes('core §10') && t.includes('禁止整份读'));
+  }
+
+  // doc_index.py：现场生成章节表
+  const py = path.join(bundleRoot, 'packs/ai-coding/assets/scripts/doc_index.py');
+  ok('doc_index.py 随包分发', fs.existsSync(py) && fs.readFileSync(py, 'utf8').includes('--max-level'));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hk-docindex-'));
+  cleanups.push(tmp);
+  const doc = path.join(tmp, 'sample.md');
+  fs.writeFileSync(doc, '# 标题\n\n## 1. 需求\nSHALL 做一些事情。\n\n### 1.1 细节\n更多细节。\n\n## 2. 设计\n\n| a | b |\n', 'utf8');
+  const docIndex = (args) => execFileSync('python3', [py, doc, ...args], { encoding: 'utf8' });
+  const text = docIndex(['--max-level', '2']);
+  ok('doc_index 输出行号与标题', /L\s+1\b/.test(text) && text.includes('1. 需求') && text.includes('2. 设计'));
+  ok('doc_index 默认截到指定级别', !text.includes('1.1 细节'));
+  const json = JSON.parse(docIndex(['--json']));
+  const rows = json[doc];
+  ok('doc_index --json 结构正确', Array.isArray(rows) && rows[0].line === 1 && rows.some((r) => r.title === '1. 需求' && r.summary.includes('SHALL')));
+
+  // doctor：大文档缺阅读索引
+  const { docsMissingIndex } = await import(path.join(bundleRoot, 'kernel/commands.js'));
+  const ws = mkws();
+  cleanups.push(ws);
+  const big = Array.from({ length: 320 }, (_, i) => `第 ${i} 行`).join('\n');
+  fake(ws, '.harness/deliverables/t1/design.md', `# 设计\n${big}`);
+  fake(ws, '.harness/deliverables/t1/requirements.md', `## 阅读索引\n| a | b |\n${big}`);
+  fake(ws, '.harness/deliverables/t2/small.md', '# 小文件\n只有几行。');
+  const missing = docsMissingIndex(ws);
+  ok('doctor 只报大且无索引的交付文档', missing.length === 1 && missing[0] === 't1/design.md');
+
+  // init 物化 handoff 模板；缺失时 doctor 点名，--fix 修复
+  const ws2 = mkws();
+  cleanups.push(ws2);
+  await run('hk-init', '', ws2);
+  ok('/hk-init 物化 handoff 模板', fs.existsSync(path.join(ws2, '.harness/templates/handoff.md')));
+  fs.rmSync(path.join(ws2, '.harness/templates/handoff.md'));
+  const resNoTpl = await run('hk-doctor', '', ws2);
+  ok('doctor 点名 handoff 模板缺失', resNoTpl.text.includes('handoff 模板缺失'));
+  await run('hk-doctor', '--fix', ws2);
+  ok('doctor --fix 补 handoff 模板', fs.existsSync(path.join(ws2, '.harness/templates/handoff.md')));
+
+  // doctor：大交付文档缺阅读索引
+  const ws3 = mkws();
+  cleanups.push(ws3);
+  await run('hk-init', '', ws3);
+  fake(ws3, '.harness/deliverables/t9/design.md', `# 设计\n${Array.from({ length: 320 }, (_, i) => `第 ${i} 行`).join('\n')}`);
+  const resBig = await run('hk-doctor', '', ws3);
+  ok('doctor 点名缺阅读索引的大文档', resBig.text.includes('缺「阅读索引」') && resBig.text.includes('t9/design.md'));
+}
+
 // ---------------------------------------------------------------- 作者侧资产成本分析
 section('scripts/eval-assets.mjs：作者侧资产成本分析器');
 {
@@ -3804,11 +3878,11 @@ section('flows：审批材料必须可见且带文件链接');
   ok('PM 角色包含审批材料可见规则', pm.includes('审批材料必须可见可点'));
   ok('core 规则包含审批材料可见规则', core.includes('审批材料必须可见可点'));
   ok('PM 角色包含 handoff/等待纪律', pm.includes('handoff.md') && pm.includes('不要 5 分钟轮询') && pm.includes('3600000'));
-  ok('core 规则包含等待/读取纪律', core.includes('子代理等待纪律') && core.includes('上下文读取纪律') && core.includes('不整份重读'));
+  ok('core 规则包含等待/读取分级纪律', core.includes('子代理等待纪律') && core.includes('上下文读取纪律') && core.includes('L3 历史归档') && core.includes('单次 ≤300 行'));
   ok('PM/core 包含看板与命令批处理纪律', pm.includes('看板与命令批处理纪律') && core.includes('编排噪音纪律') && core.includes('阶段边界') && core.includes('合并'));
   const { dispatchSection } = await import(path.join(bundleRoot, 'kernel/models.js'));
   const dispatch = dispatchSection({}, [{ role: 'business-analyst', logical: 'fast' }]);
-  ok('派发附录注入 handoff/等待纪律', dispatch.includes('handoff.md') && dispatch.includes('wait_agent') && dispatch.includes('3600000') && dispatch.includes('不整份重读'));
+  ok('派发附录注入 handoff/等待纪律', dispatch.includes('handoff.md') && dispatch.includes('wait_agent') && dispatch.includes('3600000') && dispatch.includes('L3 历史归档'));
   ok('派发附录注入编排噪音纪律', dispatch.includes('看板只在阶段边界') && dispatch.includes('合并成一条 bash') && dispatch.includes('失败摘要'));
 }
 

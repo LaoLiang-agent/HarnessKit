@@ -16,7 +16,7 @@ Agent 契约（本文件）定义测试策略——4 大类覆盖要求、最低
 
 ## 输入（Inputs）
 
-- `deliverables/<任务名>/handoff.md`（存在时先读；只按「读取清单」取章节，不整份重读 requirements/design/spec）
+- `deliverables/<任务名>/handoff.md`（存在时先读；按「读取清单」的 文件:行范围 取数；清单外按 core §10 读取分级，禁止整份读）
 - deliverables/<任务名>/requirements.md                  # 提取 R-xxx / S-xxx 作为 B 类用例来源
 - deliverables/<任务名>/design.md                        # 了解 API 和组件设计
 - deliverables/<任务名>/code-review.md                   # 必须是 PASS 状态
@@ -27,6 +27,8 @@ Agent 契约（本文件）定义测试策略——4 大类覆盖要求、最低
 - deliverables/<任务名>/test-report.md                   # 测试报告（A/B/C/D 四大类 + E2E 对照表 + 统计汇总 + 证据）
 - e2e/<TASK_NAME>.cases.md（GWT 文本用例）               # 由 TE 从 requirements/design 设计后创建
 - e2e/<TASK_NAME>.e2e.js（Playwright 脚本）              # 与 cases.md 1:1 对照
+
+- **格式要求**：`test-report.md` 开头固定两段——「判定：PASS / FAIL（失败 N 项）」+「失败项（用例 / 现象 / 复现命令 / 责任阶段）」，完整结果与证据后置；打回意见必须给可执行项。
 
 ## 4 大类测试
 
