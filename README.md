@@ -296,28 +296,28 @@ ids.
 └── scripts/ rules/       # refreshed with the plugin, not committed
 ```
 
-### Context budget and auto-compaction
+### Context cost: bounded by default
 
-Most of a long task's bill is context: every extra step re-bills the whole history. Harness Kit
-therefore carries its own budget layer. It **only applies to Harness Kit task sessions — the PM and
-the workers it spawns — and never changes DSH's global compaction settings**:
+A long task gets expensive not because the model got pricier, but because every step re-bills all
+the history before it. So Harness Kit gives each task session a **budget line**: 20% of the context
+window by default (about 210K tokens on a 1M window). Once crossed, an idle session folds older
+history into a summary and keeps the recent turns going. The ratio came from replaying real tasks —
+higher means more steps pay for excess context, lower means compaction runs often enough to
+interrupt the rhythm.
 
-- **The default budget is 20% of the context window** (about 210K tokens on a 1M window). That value
-  came from replaying 34 real sessions: at 20%, roughly 28% of steps run over budget with 55
-  compactions in total; raising it to 30% cuts compactions to 25 but pushes over-budget steps to 36%.
-  Compaction only happens while a session is idle, while an over-budget step pays every time, so
-  Harness Kit picks the former
-- Idle sessions over budget compact automatically (a 30-second sweep, a 10-minute cooldown per
-  session, at most 2 per tick). Compaction is recorded per task, so you can see how often it ran,
-  how much it folded and what it bought
-- The settings page exposes the switch, the trigger budget (`20%` or an absolute token count) and
-  turn-start compaction; precedence is machine-local `.harness/local/context.json` > `kit.json` >
-  built-in default. Turn-start compaction is off by default and always fails open, so it can never
-  block a round
-- The panel's run records show context peak/average, the share of over-budget steps and which
-  reference was used — answering "did our policy hold?" rather than "did DSH's threshold hit?".
-  When a session really reaches DSH's compaction point, the card says so separately: DSH caught
-  that one, not Harness Kit
+Most of the time you do nothing:
+
+- **On by default, and scoped to task sessions Harness Kit created** (including the roles it spawns):
+  it never changes DSH's global settings and never touches sessions you open yourself. The switch
+  lives under "context auto-compaction" in the settings page if you want it off
+- **When it is worth tuning**: if the over-budget share in the run records stays high, lower the
+  budget; if a task needs to read many files at once and keeps re-reading after compaction, raise
+  it. The budget accepts a percentage or an absolute token count. Team defaults live in `kit.json`;
+  machine-local settings win and are never synced
+- **The effect is visible**: the same run records list context peak, average and over-budget share
+  per agent, and tally per task how many compactions ran and how much history they folded — enough
+  to judge whether the line fits you. If a session actually reaches DSH's own compaction point, the
+  card says so separately: that one was not caught by Harness Kit
 
 ### Parallelism and model routing
 
