@@ -141,6 +141,7 @@ PM 在首条消息必须告知 `PROFILE=<quick|standard|refactor>`。Dev 按下�
   ① 单次 ≤ 90 秒：用 `python3 .harness/scripts/probe.py /tmp/x.js --timeout 90`（**macOS 没有 `timeout` 命令**，不要写 `timeout 90 node ...`；超时会杀进程并只回尾部日志）；
   ② **同一脚本最多跑 2 次**，改完代码再跑；第 3 次前先改代码，不要靠反复重试碰运气；
   ③ 只验证「本轮改动的那一个点」，不做跨需求验收；探针脚本与结论写进 dev-log 的验证证据链
+  - 若 `.harness/scripts/probe.py` 不存在（老工程未物化）：先跑 `/hk-doctor --fix` 补齐；临时替代用 `node /tmp/x.js 2>&1 | tail -40`，不要绕回 `sleep` 或无超时运行
 - **构建命令**：常规增量构建带 `-o -q`（离线 + 静默），避免每次检查远程仓库、也避免把整份构建日志灌进上下文；新增依赖导致离线失败时再去掉 `-o`
 
 ## 结论判定

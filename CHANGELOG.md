@@ -25,6 +25,11 @@ All notable changes to Harness Kit are documented here. The format follows
   配合 `read --offset/--limit` 定位，避免把行号写进文档后失效。
 - 新增返工收敛纪律：CR/TE 打回必须给 `文件:行 + 现象 + 期望 + 归属角色`；同一阶段连续 2 次打回由
   PM 呈报人裁决，不再自动重跑。
+- 升级兼容：`/hk-new`、`/hk-fix`（含面板立项）在创建任务前只补缺失的 `.harness/scripts` 与
+  `.harness/templates` 文件，不覆盖已有文件、不跑迁移、不碰 git——老工作区升级插件后不必等
+  `/hk-init` 才拿到新脚本/模板（`wait_ready.py`、`probe.py`、`doc_index.py` 与 handoff 模板此前都会缺）。
+- 契约补齐缺件兜底：handoff 模板缺失时 PM 按内置 5 段自建并提示 `/hk-doctor --fix`；
+  `probe.py` 缺失时改用带尾部截断的临时命令；`doc_index.py` 缺失时退回 `grep -n '^## '`。
 - `/hk-doctor` 新增两项提醒：>300 行交付文档缺「阅读索引」、handoff 模板未物化（`--fix` 补齐）。
   handoff 模板此前已随包分发，但老工作区不会自动获得，PM 因此自拟格式写出了 383 行 / 45K 字符的摘要。
 

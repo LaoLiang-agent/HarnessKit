@@ -34,6 +34,22 @@ export function boardTemplate() {
   ].join('\n');
 }
 
+/** 升级兼容：只补包内缺失的运行时文件（scripts/templates），不覆盖、不跑迁移、不碰 git。
+ *  任务创建前调用——老工作区升级插件后不会自动获得新脚本/模板，等到跑 /hk-init 往往已经晚了。 */
+export function ensurePackFiles(ws) {
+  const kit = readKit(ws);
+  if (!kit) return { added: [] };
+  const hd = harnessDir(ws);
+  const added = [];
+  for (const [sub, label] of [['scripts', 'scripts'], ['templates', 'templates']]) {
+    const src = path.join(packDir(kit), 'assets', sub);
+    if (!fs.existsSync(src)) continue;
+    const { added: n } = copyNew(src, path.join(hd, sub), false);
+    if (n > 0) added.push(`.harness/${label}（补 ${n} 个）`);
+  }
+  return { added };
+}
+
 /** Recursively copy pack files. Default never overwrites; managed=true refreshes differing files (pack 管理运行时). */
 export function copyNew(srcDir, dstDir, managed = false) {
   let added = 0;

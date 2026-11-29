@@ -105,7 +105,7 @@ Bootstrap 阶段                              PM 调度阶段
   - **L1 清单内**：直接读。
   - **L2 当前轮资产**（本任务 `deliverables/**`、`specs`、`memory/index`、`codebase-guide`）：可读；>300 行先定位；读完后在 handoff「使用的资产」记一行 `文件:行范围 — 目的`。
   - **L3 历史归档**（`_archive/**`、上轮 `test-report` / `code-review` / `readiness-report` 全文）：默认不读；需要时由 PM 在 handoff「回看」段给条目（≤3 条），Worker 按条目定点读，单次 ≤200 行，禁止整份。
-- **大文件先定位**：>300 行的文件先跑 `python3 .harness/scripts/doc_index.py <文件>` 或 `grep -n '^## ' <文件>` 拿章节表，再用 `read` 的 `offset`/`limit` 读目标段，**单次 ≤300 行**；禁止无差别整文件读取。
+- **大文件先定位**：>300 行的文件先跑 `python3 .harness/scripts/doc_index.py <文件>`（缺失时退回 `grep -n '^## ' <文件>`，并提示跑 `/hk-doctor --fix` 补齐）拿章节表，再用 `read` 的 `offset`/`limit` 读目标段，**单次 ≤300 行**；禁止无差别整文件读取。
 - **同一文件同一轮只读一次**：修改后用 `git diff` 或局部读取验证，不重新通读全文。
 - **工具输出只留结论**：测试/构建日志用 `tail`/`grep` 取失败摘要；不要把整段日志或整份报告贴回上下文。
 - **交接摘要代替全文转发**：PM 在 `handoff.md` 写本轮决策、AC、读取清单和风险（≤150 行 / ≤6K 字符）；Worker 不通过复制上游全文来获得上下文。

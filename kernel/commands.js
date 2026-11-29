@@ -20,7 +20,7 @@ import { readArchiveFinalizes, readTaskArchiveFinalize, setTaskArchiveFinalize, 
 import { acquireTestEnv, releaseTestEnv, describeTestEnv } from './te.js';
 import { discoverAll, discoverSource, readLocalFiles, writeLocalFiles, provisionAllSlots } from './local-files.js';
 import { recordTaskSession } from './bindings.js';
-import { addSource, runInit, formatInitReport, guessRole, boardTemplate } from './setup.js';
+import { ensurePackFiles, addSource, runInit, formatInitReport, guessRole, boardTemplate } from './setup.js';
 import { dispatchSection, describeWorkerModel } from './models.js';
 import { readLocalModels } from './local-models.js';
 import { collectTaskMetrics, writeTaskMetrics } from './metrics.js';
@@ -340,6 +340,7 @@ async function hkFix({ agent, rawInput }) {
   const ws = wsRoot(agent);
   const kit = readKit(ws);
   if (!kit) return err('尚未初始化：请先运行 `/hk-init`。');
+  try { ensurePackFiles(ws); } catch { /* 补缺件失败不阻断立项，doctor --fix 仍可补 */ }
   await reconcileArchivedQuiet(ws, kit);
   const { flags, positional } = parseArgs(rawInput);
   // parseArgs 会把 --auto 后首个词吞为旗标值；先还原完整词序再解构
@@ -476,6 +477,7 @@ async function hkNew({ agent, rawInput }) {
   const ws = wsRoot(agent);
   const kit = readKit(ws);
   if (!kit) return err('尚未初始化：请先运行 `/hk-init`。');
+  try { ensurePackFiles(ws); } catch { /* 补缺件失败不阻断立项，doctor --fix 仍可补 */ }
   await reconcileArchivedQuiet(ws, kit);
   const membership = requireMember(ws);
   if (membership.error) return err(membership.error);

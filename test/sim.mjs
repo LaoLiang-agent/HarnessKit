@@ -3479,6 +3479,11 @@ section('阅读纪律：分级读取、handoff 模板、文档索引与 doctor �
   ok('core 含三级读取分级', core.includes('L1 清单内') && core.includes('L2 当前轮资产') && core.includes('L3 历史归档'));
   ok('core 要求先取章节表再局部读', core.includes('doc_index.py') && core.includes("grep -n '^## '") && core.includes('单次 ≤300 行'));
   const needFormat = { 'business-analyst': 'requirements.md', 'solution-architect': 'design.md', 'code-reviewer': 'code-review.md', 'test-engineer': 'test-report.md', 'readiness-reviewer': 'readiness-report.md', developer: 'dev-log.md' };
+  ok('PM 契约含模板缺失时的内置 5 段兜底',
+    pm.includes('模板缺失时') && pm.includes('## 当前阶段') && pm.includes('## 回看'));
+  const devSrc = fs.readFileSync(path.join(agentsDir, 'developer.md'), 'utf8');
+  ok('Developer 契约含 probe.py 缺件兜底', devSrc.includes('probe.py` 不存在') && devSrc.includes('/hk-doctor --fix'));
+  ok('core 规则含 doc_index 缺件兜底', core.includes('缺失时退回') && core.includes('/hk-doctor --fix'));
   for (const [role, doc] of Object.entries(needFormat)) {
     const t = fs.readFileSync(path.join(agentsDir, `${role}.md`), 'utf8');
     ok(`${role} 契约要求 ${doc} 结论先行/索引`, t.includes('格式要求') && t.includes(doc)
@@ -3511,6 +3516,29 @@ section('阅读纪律：分级读取、handoff 模板、文档索引与 doctor �
   fake(ws, '.harness/deliverables/t2/small.md', '# 小文件\n只有几行。');
   const missing = docsMissingIndex(ws);
   ok('doctor 只报大且无索引的交付文档', missing.length === 1 && missing[0] === 't1/design.md');
+
+  // 升级兼容：ensurePackFiles 只补缺件、不覆盖；任务创建前自动补齐
+  {
+    const { ensurePackFiles } = await import(path.join(bundleRoot, 'kernel/setup.js'));
+    const wsE = mkws();
+    cleanups.push(wsE);
+    await run('hk-init', '', wsE);
+    fs.rmSync(path.join(wsE, '.harness/templates/handoff.md'));
+    fs.rmSync(path.join(wsE, '.harness/scripts/doc_index.py'));
+    const r = ensurePackFiles(wsE);
+    ok('ensurePackFiles 补回缺失的模板与脚本',
+      r.added.length === 2 && fs.existsSync(path.join(wsE, '.harness/templates/handoff.md'))
+      && fs.existsSync(path.join(wsE, '.harness/scripts/doc_index.py')));
+    const vs = path.join(wsE, '.harness/scripts/verify.py');
+    fs.writeFileSync(vs, `${fs.readFileSync(vs, 'utf8')}\n# 人工改动\n`);
+    ensurePackFiles(wsE);
+    ok('ensurePackFiles 不覆盖已存在文件', fs.readFileSync(vs, 'utf8').includes('# 人工改动'));
+
+    // 任务创建前触发：没设成员名也会先补缺件（然后在成员门禁处报错）
+    fs.rmSync(path.join(wsE, '.harness/templates/handoff.md'));
+    const resNew = await run('hk-new', 'demo 一句话需求', wsE);
+    ok('创建任务前自动补齐缺件', resNew.kind === 'error' && fs.existsSync(path.join(wsE, '.harness/templates/handoff.md')));
+  }
 
   // init 物化 handoff 模板；缺失时 doctor 点名，--fix 修复
   const ws2 = mkws();
