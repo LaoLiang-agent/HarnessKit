@@ -6,6 +6,8 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-11-29
+
 ### Added
 
 - 面板运行记录拆分输入 token：区分「未缓存输入 / 缓存读取 / 输出」并给出缓存命中率，表格补
@@ -491,6 +493,7 @@ First public release.
 - Screenshots of the war-room panel, the new-workspace wizard and the task dialog, rendered from a
   sample workspace; declared in `screenshots.json` for marketplace storefronts.
 
+[0.3.4]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.4
 [0.3.3]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.3
 [0.3.2]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.2
 [0.3.1]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.1

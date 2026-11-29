@@ -1,6 +1,6 @@
 {
   "name": "dsh-harness-kit",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Multi-agent engineering workflow for DeepSeek Harness: roles, flows, guards and workspace assets.",
   "private": false,
   "license": "MIT",
@@ -54,6 +54,11 @@
     "docs/DETAIL.en.md",
     "docs/assets/*.png",
     "screenshots.json"
+  ],
+  "highlights": [
+    "长任务默认自动压缩上下文，跑得越久越省",
+    "面板能看到每步上下文成本和缓存命中率",
+    "看板按成员分片，多人同时推进不再撞同一行"
   ],
   "dsh": {
     "bundle": {
