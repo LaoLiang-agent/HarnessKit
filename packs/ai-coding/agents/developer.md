@@ -134,7 +134,12 @@ PM 在首条消息必须告知 `PROFILE=<quick|standard|refactor>`。Dev 按下�
 - **打包纪律**：全量基线已由 `/hk-apply` 前置校验 3c+ 自动执行（`build_baseline.py`），Dev **禁止手动/重复执行全量 package**。改码后由 dev-gate hook 自动执行差量打包（`package-incr`）。**禁止**在 build-test / verify.py / TE 阶段重复执行全量 package——全量只跑一次（基线），之后一律增量
 - **子模块流程**：修改 services/ 后必须按流程走（本地 commit → CR → TE → archive 时 push）
 - **同步 codebase-guide**：如有架构变动，同步更新受影响的 codebase-guide 文件
-- **禁止越界测试**：不创建、不修改、不运行 E2E 或集成测试，那是 TE 的职责
+- **禁止越界测试**：不创建、不修改、不运行**整套 E2E**（`npx playwright test` / 跑 `e2e/` 目录用例），整套验收是 TE 的职责
+- **受限探针（2026-11-29 定；实测某任务 Dev 跑了 46 次浏览器探针、58 分钟）**：为自查自己这轮改动的 UI 渲染，允许写一次性探针脚本，但必须满足三条——
+  ① 单次 ≤ 90 秒：用 `python3 .harness/scripts/probe.py /tmp/x.js --timeout 90`（**macOS 没有 `timeout` 命令**，不要写 `timeout 90 node ...`；超时会杀进程并只回尾部日志）；
+  ② **同一脚本最多跑 2 次**，改完代码再跑；第 3 次前先改代码，不要靠反复重试碰运气；
+  ③ 只验证「本轮改动的那一个点」，不做跨需求验收；探针脚本与结论写进 dev-log 的验证证据链
+- **构建命令**：常规增量构建带 `-o -q`（离线 + 静默），避免每次检查远程仓库、也避免把整份构建日志灌进上下文；新增依赖导致离线失败时再去掉 `-o`
 
 ## 结论判定
 

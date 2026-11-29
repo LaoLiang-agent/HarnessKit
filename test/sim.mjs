@@ -2821,6 +2821,41 @@ section('上下文成本诊断：峰值/平均/超预算步数/压缩阈值');
   ok('totals.route 带压缩阈值', m.totals.route?.compactionThreshold === 727_040 && m.totals.route?.thresholdRatio === 0.8);
   ok('上下文统计不携带 session id', !JSON.stringify(m).includes('s-ctx'));
 }
+// ------------------------------------------------ 探针与等待纪律（时间优化）
+section('探针与等待纪律：probe.py 超时、Dev 探针限流、TE 轮内复用后端');
+{
+  const scripts = path.join(bundleRoot, 'packs/ai-coding/assets/scripts');
+  const dev = fs.readFileSync(path.join(bundleRoot, 'packs/ai-coding/agents/developer.md'), 'utf8');
+  const te = fs.readFileSync(path.join(bundleRoot, 'packs/ai-coding/agents/test-engineer.md'), 'utf8');
+  ok('Dev 契约：整套 E2E 禁止、探针限 2 次且必须用 probe.py',
+    dev.includes('probe.py') && dev.includes('同一脚本最多跑 2 次') && dev.includes('整套 E2E'));
+  ok('Dev 契约：常规构建带 -o -q', dev.includes('`-o -q`'));
+  ok('TE 契约：禁止 sleep 轮询、轮内复用后端',
+    te.includes('wait_ready.py') && te.includes('禁止 sleep 轮询') && te.includes('轮内复用同一个后端'));
+
+  const probe = path.join(scripts, 'probe.py');
+  ok('probe.py 随包分发', fs.existsSync(probe) && fs.readFileSync(probe, 'utf8').includes('PROBE TIMEOUT'));
+  const okJs = path.join(os.tmpdir(), `hk-probe-ok-${process.pid}.js`);
+  const hangJs = path.join(os.tmpdir(), `hk-probe-hang-${process.pid}.js`);
+  fs.writeFileSync(okJs, "console.log('hello');\n", 'utf8');
+  fs.writeFileSync(hangJs, "setTimeout(() => console.log('never'), 20000);\n", 'utf8');
+  try {
+    const good = execFileSync('python3', [probe, okJs, '--timeout', '10'], { encoding: 'utf8' });
+    ok('probe.py 正常跑完并回尾部日志', good.includes('hello') && good.includes('PROBE OK'));
+    let code = 0;
+    let out = '';
+    try {
+      out = execFileSync('python3', [probe, hangJs, '--timeout', '1'], { encoding: 'utf8' });
+    } catch (e) {
+      code = e.status ?? -1;
+      out = String(e.stdout ?? '');
+    }
+    ok('probe.py 超时杀进程并返回 124', code === 124 && out.includes('PROBE TIMEOUT'));
+  } finally {
+    fs.rmSync(okJs, { force: true });
+    fs.rmSync(hangJs, { force: true });
+  }
+}
 // --------------------------------------------- HK 专属上下文压缩（不动全局配置）
 section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压、忙时跳过、有冷却');
 {
