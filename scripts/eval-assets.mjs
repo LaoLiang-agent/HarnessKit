@@ -82,7 +82,10 @@ export function aggregate(calls, totals = {}) {
   const dup = { calls: 0, chars: 0 };
   const dirReads = { calls: 0, chars: 0 };
   const dupFiles = new Map();
+  const wholeFiles = new Map();
+  const archiveFiles = new Map();
   const bashRepeats = { calls: 0, chars: 0 };
+  const bashRepeatFiles = new Map();
   const dedupe = (bucket, map, c, p) => {
     bucket.calls += 1; bucket.chars += c.chars / c.paths.length;
     const d = map.get(p) ?? { path: p, calls: 0, chars: 0, roles: new Set() };
@@ -114,11 +117,23 @@ export function aggregate(calls, totals = {}) {
       const key = isToolRead ? `${p}@${c.offset ?? '-'}:${c.limit ?? '-'}` : `${p}#bash`;
       const seen = sessionSeen.get(key) ?? 0;
       if (seen >= 1 && isToolRead) dedupe(dup, dupFiles, c, p);
-      else if (seen >= 1 && c.kind === 'contentBash') dedupe(bashRepeats, dupFiles, c, p);
+      else if (seen >= 1 && c.kind === 'contentBash') dedupe(bashRepeats, bashRepeatFiles, c, p);
       sessionSeen.set(key, seen + 1);
-      if (p.includes('/_archive/')) { archive.calls += 1; archive.chars += c.chars / c.paths.length; }
+      if (p.includes('/_archive/')) {
+        archive.calls += 1; archive.chars += c.chars / c.paths.length;
+        const a = archiveFiles.get(p) ?? { path: p, calls: 0, chars: 0, roles: new Set() };
+        a.calls += 1; a.chars += c.chars / c.paths.length; a.roles.add(c.role);
+        archiveFiles.set(p, a);
+      }
     }
-    if (c.paths.some(isFilePath) && isWholeFileRead(c.tool, c.args, c.chars)) { whole.calls += 1; whole.chars += c.chars; }
+    if (c.paths.some(isFilePath) && isWholeFileRead(c.tool, c.args, c.chars)) {
+      whole.calls += 1; whole.chars += c.chars;
+      for (const p of c.paths.filter(isFilePath)) {
+        const w = wholeFiles.get(p) ?? { path: p, calls: 0, chars: 0, roles: new Set() };
+        w.calls += 1; w.chars += c.chars / c.paths.length; w.roles.add(c.role);
+        wholeFiles.set(p, w);
+      }
+    }
     if (c.searchedBefore) searchBeforeRead += 1;
   }
 
@@ -152,12 +167,16 @@ export function aggregate(calls, totals = {}) {
     wholeFile: whole,
     archive,
     dirReads,
+    wholeFiles: [...wholeFiles.values()].sort((a, b) => b.chars - a.chars).map((d) => ({ ...d, roles: [...d.roles] })),
+    archiveFiles: [...archiveFiles.values()].sort((a, b) => b.chars - a.chars).map((d) => ({ ...d, roles: [...d.roles] })),
     dupFiles: [...dupFiles.values()].sort((a, b) => b.calls - a.calls).map((d) => ({ ...d, roles: [...d.roles] })),
+    bashRepeatFiles: [...bashRepeatFiles.values()].sort((a, b) => b.calls - a.calls).map((d) => ({ ...d, roles: [...d.roles] })),
     roles: [...roles.values()].map((e) => ({ ...e, sessions: e.sessions.size })),
     roleFamilies: (() => {
       const fam = new Map();
       for (const r of roles.values()) {
-        const key = String(r.role).split('-')[0];
+        // 家族：去掉任务后缀与序号（rr2/rr3/dev-xxx-r2 都归到 rr/dev）
+        const key = String(r.role).replace(/-.*$/, '').replace(/\d+$/, '');
         const e = fam.get(key) ?? { role: key, sessions: 0, chars: 0 };
         e.sessions += r.sessions.size; e.chars += r.chars;
         fam.set(key, e);
@@ -167,7 +186,8 @@ export function aggregate(calls, totals = {}) {
     rework: (() => {
       const fam = new Map();
       for (const r of roles.values()) {
-        const key = String(r.role).split('-')[0];
+        // 家族：去掉任务后缀与序号（rr2/rr3/dev-xxx-r2 都归到 rr/dev）
+        const key = String(r.role).replace(/-.*$/, '').replace(/\d+$/, '');
         const e = fam.get(key) ?? { role: key, sessions: 0, chars: 0 };
         e.sessions += r.sessions.size; e.chars += r.chars;
         fam.set(key, e);
@@ -340,9 +360,23 @@ function report({ task, ws, tree, agg }) {
     lines.push(`  ${String(r.role).padEnd(12)} ${String(r.sessions).padStart(2)} 会话  ${n(r.chars).padStart(10)} 合计  avg ${n(r.avg).padStart(8)}`);
   }
   lines.push('');
-  lines.push('-- 真重复读明细（read 同路径同位置，最该修的一类）');
-  for (const d of agg.dupFiles.slice(0, 8)) {
+  lines.push('-- 真重复读明细（read 同路径同位置）');
+  for (const d of agg.dupFiles.slice(0, 5)) {
     lines.push(`  ${String(d.calls).padStart(3)} 次 ${n(d.chars).padStart(8)} 字符  ${d.roles.join('/').padEnd(20)} ${d.path.replace(/^\.harness\//, '')}`);
+  }
+  lines.push('-- bash 反复读明细（可能是分段搜索）');
+  for (const d of agg.bashRepeatFiles.slice(0, 5)) {
+    lines.push(`  ${String(d.calls).padStart(3)} 次 ${n(d.chars).padStart(8)} 字符  ${d.roles.join('/').padEnd(20)} ${d.path.replace(/^\.harness\//, '')}`);
+  }
+  lines.push('');
+  lines.push('-- 整份读明细（无 offset/limit，最该加分段纪律）');
+  for (const w of agg.wholeFiles.slice(0, 6)) {
+    lines.push(`  ${String(w.calls).padStart(3)} 次 ${n(w.chars).padStart(8)} 字符  ${w.roles.join('/').padEnd(20)} ${w.path.replace(/^\.harness\//, '')}`);
+  }
+  lines.push('');
+  lines.push('-- 归档目录读取明细（可能合法：上一轮结论）');
+  for (const a of agg.archiveFiles.slice(0, 6)) {
+    lines.push(`  ${String(a.calls).padStart(3)} 次 ${n(a.chars).padStart(8)} 字符  ${a.roles.join('/').padEnd(20)} ${a.path.replace(/^\.harness\//, '')}`);
   }
   lines.push('');
   lines.push('-- 跨会话交接（同一文件被多个会话读取）');
