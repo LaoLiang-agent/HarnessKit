@@ -43,16 +43,17 @@ function firstLine(text) {
 
 /**
  * 检查每个工具的 `--version`。失败不是异常：返回 missing 项与安装指引。
- * @param {{ platform?: NodeJS.Platform, runCommand?: typeof run }} options
+ * @param {{ platform?: NodeJS.Platform, runCommand?: typeof run,
+ *   env?: NodeJS.ProcessEnv, findInstalls?: (env: NodeJS.ProcessEnv) => string[] }} options
  * @returns {Promise<{ allOk: boolean, platform: string, tools: Array<object> }>}
  */
-export async function checkEnvironment({ platform = process.platform, runCommand = run } = {}) {
+export async function checkEnvironment({ platform = process.platform, runCommand = run, env, findInstalls } = {}) {
   const tools = [];
   for (const tool of ENV_TOOLS) {
     const install = tool.install[platform] ?? tool.install.default;
     // Python 在 Windows 上可能只有 python / py -3，不能只探测 python3。
     const probe = tool.id === 'python3'
-      ? await resolvePython({ platform, runCommand })
+      ? await resolvePython({ platform, runCommand, env, findInstalls })
       : await runCommand(tool.command, tool.args, { timeoutMs: 10_000 });
     const found = tool.id === 'python3'
       ? probe.ok

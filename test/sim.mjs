@@ -3656,6 +3656,57 @@ section('env.js：向导环境预检');
   const winMissing = await probe({ git: { code: 0, stdout: 'git version 2.55.0' } }, 'win32');
   const winMissingPy = winMissing.tools.find((t) => t.id === 'python3');
   ok('Windows 全缺失仍给安装指引与尝试记录', winMissingPy.ok === false && winMissingPy.install.command.includes('winget') && winMissingPy.error.includes('未找到 Python 3'));
+  ok('Windows 缺失提示重启 DSH（旧进程 PATH 不刷新）', winMissingPy.error.includes('重启 DeepSeek Harness'));
+
+  // Windows：宿主进程持旧 PATH（python 不可见），注册表刷新后命中——刚装完 Python
+  // 没重启 DSH 的真实场景，点「重新检查」应直接通过。
+  {
+    const regOut = [
+      '',
+      'HKEY_CURRENT_USER\\Environment',
+      '    Path    REG_EXPAND_SZ    %USERPROFILE%\\Programs\\Python\\Python312;C:\\Windows\\system32',
+      '',
+    ].join('\r\n');
+    let pythonCalls = 0;
+    const winRefresh = await checkEnvironment({
+      platform: 'win32',
+      env: { USERPROFILE: 'C:\\Users\\x', Path: 'C:\\Windows\\system32' },
+      runCommand: async (command, args = [], opts = {}) => {
+        if (command === 'git') return { code: 0, stdout: 'git version 2.55.0.windows.3' };
+        if (command === 'reg') {
+          return args.includes('HKCU\\Environment')
+            ? { code: 0, stdout: regOut }
+            : { code: 0, stdout: '' };
+        }
+        if (command === 'python') {
+          pythonCalls += 1;
+          if (String(opts.env?.Path ?? '').includes('Python312')) return { code: 0, stdout: 'Python 3.12.4\r\n' };
+        }
+        return { code: 127, stdout: '', stderr: 'not found' };
+      },
+    });
+    const refreshedPy = winRefresh.tools.find((t) => t.id === 'python3');
+    ok('Windows 注册表刷新 PATH 后命中 python', winRefresh.allOk === true && refreshedPy.command === 'python' && refreshedPy.version === 'Python 3.12.4');
+    ok('注册表刷新是先失败后重试', pythonCalls >= 2);
+  }
+
+  // Windows：注册表也读不到 PATH 时，直查 python.org 默认安装目录。
+  {
+    const winDir = await checkEnvironment({
+      platform: 'win32',
+      env: { Path: 'C:\\Windows\\system32' },
+      findInstalls: () => ['C:\\Python312\\python.exe'],
+      runCommand: async (command) => {
+        if (command === 'git') return { code: 0, stdout: 'git version 2.55.0.windows.3' };
+        if (command === 'reg') return { code: 1, stdout: '', stderr: 'ERROR: The system was unable to find the specified registry key or value.' };
+        if (command === 'C:\\Python312\\python.exe') return { code: 0, stdout: 'Python 3.12.8' };
+        return { code: 127, stdout: '', stderr: 'not found' };
+      },
+    });
+    const dirPy = winDir.tools.find((t) => t.id === 'python3');
+    ok('Windows 直查安装目录命中 python.exe', winDir.allOk === true && dirPy.command === 'C:\\Python312\\python.exe' && dirPy.version === 'Python 3.12.8');
+  }
+
   const py2 = await probe({
     git: { code: 0, stdout: 'git version 2.44.0' },
     python3: { code: 0, stdout: 'Python 2.7.18' },
