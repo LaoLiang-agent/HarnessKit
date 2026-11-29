@@ -42,7 +42,7 @@ RR 是纯评审角色——无对应 Skill。Agent 契约即是完整操作定�
 - codebase-guide/overview.md（按需）                      # 架构概览
 
 ## 产出（Outputs）
-- deliverables/<任务名>/readiness-report.md              # 就绪评审报告
+- deliverables/<任务名>/readiness-report.md              # 就绪评审报告；多轮评审在同一文件内用「轮次」小节区分，不建 `readiness-report-roundN.md`、不写 `.logs/`
 
 - **格式要求**：`readiness-report.md` 开头固定两段——「结论：PASS / BLOCK（N 项）」+「BLOCK 项（缺什么 / 依据 / 归属角色）」，A/B 检查明细后置。
 

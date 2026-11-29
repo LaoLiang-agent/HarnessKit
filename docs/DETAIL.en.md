@@ -91,13 +91,19 @@ provider/model/reasoning effort, turns, token components, active duration, tool 
 coverage. The panel's run record uses the same collector. Only metadata is stored: no prompts,
 message bodies or raw session ids. Historical tasks are not backfilled.
 
+## Context cost and reading discipline
+
+Most of a long task's bill is context: every extra step re-bills the whole history. The plugin carries its own budget layer that **only applies to task sessions and never changes DSH's global compaction settings**: by default 20% of the context window, and idle sessions over budget compact automatically. The settings page exposes the switch, budget and turn-start compaction; the panel's run records show context peak, the share of over-budget steps and compaction history per agent.
+
+Reads are tiered: files in the checklist are read directly; current-round assets may be read, but anything over 300 lines needs a section index first; archived material is off by default and only opened when the PM grants it in the handoff's review block (≤200 lines per read). Deliverables lead with conclusions plus a reading index, and `.harness/scripts/doc_index.py` generates the section table on demand, so agents read sections instead of whole files; the handoff stays within 150 lines / 6K characters.
+
 ## Assets accumulate
 
 `.harness/` is the working copy of the asset repository: `kit.json`, `deliverables/`, `specs/`,
 `memory/`, `tasks/` (board and shared claims), `local/` (machine-local state), and project-level
 `agents/ flows/`. Every round settles specs and lessons; used solo this matters most, because the
 longer you use it, the thicker the assets and the less the next session has to re-explain. Templates
-and rules also live under `.harness/` and can be adapted and committed per team.
+and rules also live under `.harness/` and can be adapted and committed per team. After a plugin upgrade, creating the next task fills in any missing `.harness/scripts` and `templates` (existing files are never overwritten); use `/hk-init` or `/hk-doctor --fix` to refresh runtime scripts explicitly.
 
 `.harness/local/` holds session bindings, the worktree ledger, decisions, the test lease, local
 config approvals and per-machine Worker model overrides (`models.json`); the whole directory is

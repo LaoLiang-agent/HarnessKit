@@ -62,6 +62,7 @@ Bootstrap 阶段                              PM 调度阶段
 
 - **增量追加**：本轮增量内容以 `## R<N>` 段**追加**到 `.harness/deliverables/_archive/<任务>/` 对应文件（不整目录快照）。
 - **rounds.md**：本轮摘要追加到归档目录的 `rounds.md`。
+- **文件名固定**：交付物只用 `proposal.md` / `requirements.md` / `design.md` / `readiness-report.md` / `dev-log.md` / `code-review.md` / `test-report.md`；多轮评审在文件内用「轮次」小节区分，**不建 `xxx-roundN.md`，不写 `.logs/`**（`.logs` 是运行时日志、不入资产仓库，实测有 agent 把 round 报告写进去后整份重读 5 万字符）。
 - **清空活目录**：归档后**清空**活目录 `deliverables/<任务>/`；重开默认 bugfix 轻量文档集，从归档回填活目录，支持 reopen 新轮次。
 - **Spec Merge**：把验收能力并入 `.harness/specs/`；只落**最终生效**行为，被反转的中间契约不进 spec（旧契约用 REMOVED 退役，编号不复用）。
 - **Memory Merge**：把踩坑经验并入 `.harness/memory/`；CR/TE 只在交付物中提供草稿，由 PM 归档时转为正式条目。

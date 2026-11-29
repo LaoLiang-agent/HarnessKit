@@ -58,9 +58,15 @@ Project Manager（当前会话 Lead，编排与看板）、Business Analyst（`r
 
 每次归档会在 `.harness/deliverables/_archive/<任务>/metrics/R<N>.json` 留下本轮统计：实际 provider/model/推理等级、轮次、token 分项、活动耗时、工具失败与覆盖率。面板的「查看运行记录」使用同一采集函数；只收元数据，不记录 prompt、消息正文或原始 session id。历史任务没有自动补录。
 
+## 上下文成本与阅读纪律
+
+长任务的账单主要在上下文：每多一步，之前所有历史都会被重新计算。插件自带一层预算控制，**只作用于 HK 任务会话，不改 DSH 全局压缩设置**：默认取上下文窗口的 20%，超预算的空闲会话自动压缩；设置页「上下文自动压缩」可调开关、预算与轮首压缩，面板「运行记录」按 Agent 给出上下文峰值、超预算步数占比和压缩记录。
+
+读取分三级：清单内直接读；当前轮资产可读，但超过 300 行要先取章节表再局部读；历史归档默认不读，由 PM 在 handoff「回看」段授权（单次 ≤200 行）。交付物统一「结论先行 + 阅读索引」，配合 `.harness/scripts/doc_index.py` 现场生成章节表，避免整份通读；handoff 控制在 150 行 / 6K 字符内。
+
 ## 资产沉淀
 
-`.harness/` 是资产仓库的工作副本：`kit.json`、`deliverables/`、`specs/`、`memory/`、`tasks/`（看板与共享认领）、`local/`（本机状态）、项目级 `agents/ flows/`。每跑完一轮，规格与踩坑记忆都会沉淀下来；一个人用尤其明显：用得越久，资产越厚，下一次从零解释的成本越低。模板和规则也在 `.harness/` 里，可按团队习惯改写并提交。
+`.harness/` 是资产仓库的工作副本：`kit.json`、`deliverables/`、`specs/`、`memory/`、`tasks/`（看板与共享认领）、`local/`（本机状态）、项目级 `agents/ flows/`。每跑完一轮，规格与踩坑记忆都会沉淀下来；一个人用尤其明显：用得越久，资产越厚，下一次从零解释的成本越低。模板和规则也在 `.harness/` 里，可按团队习惯改写并提交。升级插件后，创建任务前会自动补齐缺失的 `.harness/scripts` 与 `templates`（不覆盖已有文件）；需要显式刷新运行时脚本时仍用 `/hk-init` 或 `/hk-doctor --fix`。
 
 `.harness/local/` 存放会话绑定、worktree 台账、决策点、TE 租约、本机配置确认和 Worker 模型本机覆盖（`models.json`）等本机状态，整体被 `.gitignore` 排除；旧 `tasks/*.json` 会在首次读取或 `/hk init` 时自动迁移。团队默认模型映射仍在 `kit.json`，本机覆盖优先且不共享。
 

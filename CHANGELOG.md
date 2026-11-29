@@ -4,7 +4,7 @@ All notable changes to Harness Kit are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.5] - 2026-11-29
 
 ### Added
 
@@ -32,6 +32,12 @@ All notable changes to Harness Kit are documented here. The format follows
   `probe.py` 缺失时改用带尾部截断的临时命令；`doc_index.py` 缺失时退回 `grep -n '^## '`。
 - `/hk-doctor` 新增两项提醒：>300 行交付文档缺「阅读索引」、handoff 模板未物化（`--fix` 补齐）。
   handoff 模板此前已随包分发，但老工作区不会自动获得，PM 因此自拟格式写出了 383 行 / 45K 字符的摘要。
+
+### Fixed
+
+- Windows 上 Python 3 被误报缺失：安装后不重启 DSH 时宿主进程仍是旧的 PATH，现在探测失败后会读注册表最新
+  Machine/User PATH 重试，并直接检查 `%LOCALAPPDATA%\Programs\Python` 与 `%ProgramFiles%` 下的安装目录；
+  仍失败时提示重启 DSH。
 
 ## [0.3.4] - 2026-11-29
 
@@ -520,6 +526,7 @@ First public release.
 - Screenshots of the war-room panel, the new-workspace wizard and the task dialog, rendered from a
   sample workspace; declared in `screenshots.json` for marketplace storefronts.
 
+[0.3.5]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.5
 [0.3.4]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.4
 [0.3.3]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.3
 [0.3.2]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.2
