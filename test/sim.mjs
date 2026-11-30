@@ -2988,6 +2988,48 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
     readCompactionRecord(ws, 't-ctx')?.lastAttempt?.reason === 'busy'
     && readCompactionRecord(ws, 't-ctx')?.lastAttempt?.kind === 'idle');
 
+  // 绑定会话不在线（Agent 被回收/关闭）+ 看板仍在跑 → 记 agent-offline，别装成「没检查」
+  {
+    fake(ws, '.harness/tasks/board.md', '| 任务名 | 状态 | Profile | Apply进度 | 分支 | 上次活动 | 续接提示 |\n|---|---|---|---|---|---|---|\n| t-ctx | IN_PROGRESS | refactor | R1 | - | 2026-11-30 | - |\n');
+    const offlineCtx = {
+      get: (k) => ({
+        agents: { list: () => [], get: () => undefined },
+        compaction: { compactNow: async () => null },
+        tokenMeter: { contextPressure: () => ({ pressureTokens: 300_000, contextWindow: 1_048_576 }) },
+      })[k],
+    };
+    const offline = await compactIdleSessions({ ctx: offlineCtx, registry, now: 9_800_000, attempts: new Map() });
+    ok('绑定会话不在线且任务在跑 → 记 agent-offline',
+      offline.length === 0 && readCompactionRecord(ws, 't-ctx')?.lastAttempt?.reason === 'agent-offline');
+  }
+
+  // 会话一直在轮内（compactNow 永远 busy）→ 退回「上一轮之前」的区间压缩，不能干等空闲
+  {
+    const rich = {
+      session: {
+        id: 's-live',
+        header: {},
+        surface: { nodes: [1, 2, 3, 4, 5, 6] },
+        ownEvents: () => [{ type: 'turn/start', seq: 5 }],
+      },
+    };
+    const ranges = [];
+    const busyCtx = {
+      get: (k) => ({
+        agents: { list: () => [rich], get: () => rich },
+        compaction: {
+          compactNow: async () => { throw new Error('manual compaction requires an idle agent'); },
+          compactRegion: async (s, e) => { ranges.push([s, e]); return { shadowedTokenCount: 70_000 }; },
+        },
+        tokenMeter: { contextPressure: () => ({ pressureTokens: 300_000, contextWindow: 1_048_576 }) },
+      })[k],
+    };
+    const rBusy = await compactIdleSessions({ ctx: busyCtx, registry, now: 9_900_000, attempts: new Map() });
+    ok('忙时退回区间压缩（不干等空闲窗口）',
+      rBusy.length === 1 && rBusy[0].folded === 70_000
+      && ranges.length === 1 && ranges[0][0] === 1 && ranges[0][1] === 4);
+  }
+
   const off = await compactIdleSessions({ ctx: { get: () => undefined }, registry, now: 9_200_000 });
   ok('缺 compaction 服务时安全返回空（非 web 组成）', off.length === 0);
 

@@ -141,6 +141,30 @@ function taskOfSession(ws, sessionId) {
   return null;
 }
 
+/** 看板里仍在跑（PENDING/IN_PROGRESS/AWAITING_ARCHIVE）的任务：legacy + 成员分片。 */
+function runningTasks(ws) {
+  const out = new Set();
+  const dir = path.join(harnessDir(ws), 'tasks');
+  const files = [path.join(dir, 'board.md')];
+  try {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!e.isDirectory()) continue;
+      const shard = path.join(dir, e.name, 'board.md');
+      if (fs.existsSync(shard)) files.push(shard);
+    }
+  } catch { /* 无 tasks 目录 */ }
+  for (const file of files) {
+    if (!fs.existsSync(file)) continue;
+    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+      const m = line.match(/^\|\s*([A-Za-z0-9][A-Za-z0-9_-]*)\s*\|\s*([^|]+?)\s*\|/);
+      if (!m) continue;
+      const status = m[2].trim().toUpperCase();
+      if (status === 'PENDING' || status === 'IN_PROGRESS' || status === 'AWAITING_ARCHIVE') out.add(m[1]);
+    }
+  }
+  return out;
+}
+
 /**
  * 解析可用的 Agent：`agent/pre-step` 的契约只保证 `{ id }`（类型声明就是
  * `interface Agent { readonly id: SessionId }`），会话必须从事先注册的 Agent 取。
@@ -240,6 +264,18 @@ export async function compactIdleSessions({
     }
     if (bound.size === 0) continue;
     const owned = collectOwnedAgents(agents, bound);
+    // 绑定在、会话却不在线（Agent 被回收/GUI 已关闭）：空闲压缩永远轮不到它，
+    // 之前是纯静默。只对看板里仍在跑的任务留痕，避免给 DONE 任务刷记录。
+    if (typeof agents.get === 'function') {
+      const running = runningTasks(ws);
+      for (const [sessionId, hit] of bound) {
+        if (agents.get(sessionId) || !running.has(hit.task)) continue;
+        const key = `${ws}|${hit.task}|agent-offline`;
+        if (now - (attempts.get(key) ?? 0) < RETRY_COOLDOWN_MS) continue;
+        attempts.set(key, now);
+        recordCompactionAttempt(ws, hit.task, { kind: 'idle', reason: 'agent-offline' });
+      }
+    }
     for (const [sessionId, owner] of owned) {
       if (done.length >= maxPerTick) break;
       const key = `${ws}|${owner.task}|${sessionId}`;
@@ -251,34 +287,52 @@ export async function compactIdleSessions({
       const budget = readContextBudget(kit, Number(pressure?.contextWindow), settings);
       if (!budget || before <= budget) continue;
       attempts.set(key, now);
+      let result = null;
       try {
-        const result = await compaction.compactNow(owner.agent, new AbortController().signal);
-        if (!result) {
+        result = await compaction.compactNow(owner.agent, new AbortController().signal);
+        if (result === null) {
           // 没有可安全折叠的区间（历史太短/已压过）：记下来，避免「0 次压缩」无声
           recordCompactionAttempt(ws, owner.task, { kind: 'idle', reason: 'no-range', before, budget });
           continue;
         }
-        const entry = {
-          at: new Date(now).toISOString(),
-          before,
-          folded: Number(result.shadowedTokenCount) || 0,
-          root: owner.root,
-        };
-        writeCompactionRecord(ws, owner.task, entry);
-        recordCompactionAttempt(ws, owner.task, {
-          kind: 'idle', reason: 'compacted', before, budget, folded: entry.folded,
-        });
-        done.push({ ws, task: owner.task, ...entry });
-        logger?.info?.(`harness-kit 上下文压缩：${owner.task}${owner.root ? '' : '（Worker 会话）'} 折叠 ${entry.folded} tokens（压缩前 ${before}，预算 ${budget}）`);
       } catch (cause) {
         const message = String(cause?.message ?? cause);
-        // 轮次进行中（agent 非空闲）是常态：等下一个间隙，不告警
+        // 轮次进行中（agent 非空闲）：compactNow 不允许时，退回「上一轮之前」的区间直接
+        // compactRegion——和轮首压缩同一条路径，不要求空闲。否则长时间在轮内的会话
+        // 永远等不到窗口（2026-11-30 实测：PM 4 小时 0 次压缩）。
         const busy = /already has active work|busy|idle/i.test(message);
-        recordCompactionAttempt(ws, owner.task, { kind: 'idle', reason: busy ? 'busy' : 'error', before, budget });
-        if (!busy) {
-          logger?.warn?.(`harness-kit 上下文压缩失败：${owner.task} → ${message}`);
+        const range = busy && typeof compaction.compactRegion === 'function'
+          ? selectTurnStartRange(owner.agent.session)
+          : null;
+        if (range === null) {
+          recordCompactionAttempt(ws, owner.task, { kind: 'idle', reason: busy ? 'busy' : 'error', before, budget });
+          if (!busy) logger?.warn?.(`harness-kit 上下文压缩失败：${owner.task} → ${message}`);
+          continue;
+        }
+        try {
+          result = await compaction.compactRegion(range.start, range.end, owner.agent, new AbortController().signal);
+        } catch (fallbackCause) {
+          recordCompactionAttempt(ws, owner.task, { kind: 'idle', reason: 'busy', before, budget });
+          logger?.warn?.(`harness-kit 上下文压缩（忙时区间）失败：${owner.task} → ${fallbackCause?.message ?? fallbackCause}`);
+          continue;
+        }
+        if (result === null) {
+          recordCompactionAttempt(ws, owner.task, { kind: 'idle', reason: 'busy', before, budget });
+          continue;
         }
       }
+      const entry = {
+        at: new Date(now).toISOString(),
+        before,
+        folded: Number(result.shadowedTokenCount) || 0,
+        root: owner.root,
+      };
+      writeCompactionRecord(ws, owner.task, entry);
+      recordCompactionAttempt(ws, owner.task, {
+        kind: 'idle', reason: 'compacted', before, budget, folded: entry.folded,
+      });
+      done.push({ ws, task: owner.task, ...entry });
+      logger?.info?.(`harness-kit 上下文压缩：${owner.task}${owner.root ? '' : '（Worker 会话）'} 折叠 ${entry.folded} tokens（压缩前 ${before}，预算 ${budget}）`);
     }
   }
   return done;

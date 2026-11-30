@@ -42,6 +42,13 @@ All notable changes to Harness Kit are documented here. The format follows
 - 看板重复归属不再需要人手工删行：`update_board.py --repair` 支持跨看板合并（保留成员分片行，
   用遗留行补齐 Profile/Apply/分支/续接提示，再删除遗留行），`/hk-doctor --fix` 一键完成；
   提示条带「处理」按钮，同一分钟内的重复行优先展示成员分片（当前唯一写入目标）。
+- 上下文自动压缩此前可能整轮静默：轮首压缩拿的是 `agent/pre-step` 的 payload Agent（契约只保证
+  `{ id }`），空闲压缩又要求会话在线且空闲——任一条件不满足就直接返回、不留记录
+  （`phm-fix-health-wave` 实测：PM 峰值 40.6 万 / 预算 20.9 万，整任务 0 次压缩却没人发现）。
+  现在轮首 hook 先从 `agents` 注册表换回完整 Agent；空闲压缩遇到 `compactNow` 报忙时，退回
+  「上一轮之前」的区间直接 `compactRegion`（和轮首同一条路径，不干等空闲窗口）；两种路径每次
+  检查都写 `local/context-compact.json` 的 `lastAttempt`（`compacted` / `below-budget` / `busy` /
+  `agent-offline` / `no-range` / `error`），`/hk-doctor` 直接给出最近一次检查原因。
 
 ## [0.3.5] - 2026-11-29
 

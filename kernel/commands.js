@@ -1544,6 +1544,7 @@ async function hkDoctor({ agent, rawInput }) {
         case 'compacted': return `✅ 已压（折叠 ${a.folded ?? 0} tokens）`;
         case 'below-budget': return '✅ 未超预算';
         case 'busy': return '⚠️ 会话一直是忙的，没拿到空闲窗口';
+        case 'agent-offline': return '⚠️ 会话不在线（Agent 已回收），空闲压缩轮不到';
         case 'no-range': return '⚠️ 没有可折叠的区间';
         case 'no-pressure': return '⚠️ 取不到上下文压力（模型还没报 usage）';
         case 'pressure-error': return '⚠️ 读上下文压力失败';
