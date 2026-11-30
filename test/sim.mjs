@@ -61,8 +61,11 @@ section('hk-init 骨架/物化/幂等/编排');
   ok('骨架+kit.json 生成', res.kind === 'success' && fs.existsSync(path.join(ws, '.harness/deliverables/_archive')));
   ok('services/* 自动扫描登记', readKitJson(ws).sources.some((s) => s.name === 'backend'));
   ok('scripts 物化', fs.existsSync(path.join(ws, '.harness/scripts/harness_init.py')));
-  ok('templates 物化', fs.existsSync(path.join(ws, '.harness/templates/java/maven-multimodule/build.tmpl')));
-  ok('模板使用 AGENTS 命名', fs.existsSync(path.join(ws, '.harness/templates/java/maven-multimodule/root-AGENTS.tmpl')) && !fs.existsSync(path.join(ws, '.harness/templates/java/maven-multimodule/root-CLAUDE.tmpl')));
+  const tplPy = path.join(ws, '.harness/scripts/template.py');
+  ok('模板取数脚本物化', fs.existsSync(tplPy));
+  ok('模板内置在插件里（template.py 可取内容）', execFileSync('python3', [tplPy, 'java/maven-multimodule/build.tmpl'], { encoding: 'utf8', cwd: ws }).includes('install'));
+  ok('模板不再物化到工作区', !fs.existsSync(path.join(ws, '.harness/templates')));
+  ok('模板使用 AGENTS 命名', execFileSync('python3', [tplPy, '--path', 'java/maven-multimodule/root-AGENTS.tmpl'], { encoding: 'utf8', cwd: ws }).includes('root-AGENTS.tmpl'));
   ok('新工作区只生成 AGENTS，不生成 CLAUDE', fs.existsSync(path.join(ws, 'AGENTS.md')) && !fs.existsSync(path.join(ws, 'CLAUDE.md')));
   ok('根 AGENTS 子工程地图带维护标记', (() => { const t = fs.readFileSync(path.join(ws, 'AGENTS.md'), 'utf8'); return t.includes('<!-- hk:sources:begin -->') && t.includes('<!-- hk:sources:end -->') && t.includes('Windows 本机'); })());
   ok('根 AGENTS 看板资源说明含成员分片', fs.readFileSync(path.join(ws, 'AGENTS.md'), 'utf8').includes('tasks/<成员>/board.md'));
@@ -74,7 +77,7 @@ section('hk-init 骨架/物化/幂等/编排');
   ok('memory/cold.md 与 README 预置', fs.existsSync(path.join(ws, '.harness/memory/cold.md')) && fs.readFileSync(path.join(ws, '.harness/memory/README.md'), 'utf8').includes('hot / cold'));
   ok('memory_index.py 物化', fs.existsSync(path.join(ws, '.harness/scripts/memory_index.py')));
   ok('memory/templates/entry.md 物化（含流程优化排除节）', fs.readFileSync(path.join(ws, '.harness/memory/templates/entry.md'), 'utf8').includes('流程优化排除'));
-  ok('handoff 模板物化（含读取清单）', fs.readFileSync(path.join(ws, '.harness/templates/handoff.md'), 'utf8').includes('读取清单'));
+  ok('handoff 模板内置（template.py 可取，含读取清单）', execFileSync('python3', [tplPy, 'handoff.md'], { encoding: 'utf8', cwd: ws }).includes('读取清单'));
   ok('verify.py 物化（非子模块布局可跳过阶段1/2）', (() => { const p = path.join(ws, '.harness/scripts/verify.py'); return fs.existsSync(p) && fs.readFileSync(p, 'utf8').includes('非子模块布局'); })());
   ok('rules/code-standards.md 物化（跨端编码底线）', (() => { const p = path.join(ws, '.harness/rules/code-standards.md'); return fs.existsSync(p) && fs.readFileSync(p, 'utf8').includes('注入防护'); })());
   ok('spec_lint.py 物化（扁平/目录双布局）', (() => { const p = path.join(ws, '.harness/scripts/spec_lint.py'); return fs.existsSync(p) && fs.readFileSync(p, 'utf8').includes('specs/<domain>.md'); })());
@@ -86,15 +89,24 @@ section('hk-init 骨架/物化/幂等/编排');
   ok('PM 契约归档门禁指向 spec_lint.py', pmContract.includes('spec_lint.py` PASS'));
   ok('harness.py shim 按存在性过滤命令', fs.readFileSync(path.join(packAssets, 'assets/scripts/harness.py'), 'utf8').includes('def available()'));
   ok('steer init 剧本（含探测/确认/CodeGraph）', steered.length === 1 && steered[0].includes('harness_init.py --detect') && steered[0].includes('生成确认') && steered[0].includes('CodeGraph'));
-  // scripts 是 pack 管理运行时：重跑刷新覆盖本地手改；templates 播种资产仍 create-only
+  // scripts 是 pack 管理运行时（能区分插件写入 vs 手改：手改保留并提示）；模板内置、不物化
   fs.writeFileSync(path.join(ws, '.harness/scripts/harness_init.py'), '# user modified\n');
-  const tmplPath = path.join(ws, '.harness/templates');
-  const tmplFile = fs.readdirSync(tmplPath, { recursive: true }).find((f) => String(f).endsWith('.md') || String(f).endsWith('.tmpl'));
-  fs.appendFileSync(path.join(tmplPath, tmplFile), '\n# user tuned\n');
+  // 旧工作区遗留的物化副本：init 备份后清理，不再生成
+  fs.mkdirSync(path.join(ws, '.harness/templates/go/service'), { recursive: true });
+  fs.writeFileSync(path.join(ws, '.harness/templates/go/service/root-CLAUDE.tmpl'), '# 旧命名\n');
+  fs.writeFileSync(path.join(ws, '.harness/templates/handoff.md'), '# 旧物化\n');
   await run('hk-init', '', ws, []);
-  ok('pack 管理：scripts 刷新覆盖本地手改', fs.readFileSync(path.join(ws, '.harness/scripts/harness_init.py'), 'utf8') !== '# user modified\n');
-  ok('播种资产：templates 保留项目裁剪', fs.readFileSync(path.join(tmplPath, tmplFile), 'utf8').includes('# user tuned'));
-  ok('.gitignore 排除 scripts/', fs.readFileSync(path.join(ws, '.harness/.gitignore'), 'utf8').split('\n').some((l) => l.trim() === 'scripts/'));
+  ok('pack 管理：scripts 手改保留不覆盖', fs.readFileSync(path.join(ws, '.harness/scripts/harness_init.py'), 'utf8') === '# user modified\n');
+  ok('旧物化模板备份后清理（不再生成 templates/ 与 overrides/）', (() => {
+    const backupRoot = path.join(ws, '.harness/local/backup');
+    const dir = fs.existsSync(backupRoot) ? fs.readdirSync(backupRoot).find((d) => d.startsWith('templates-')) : null;
+    return !fs.existsSync(path.join(ws, '.harness/templates'))
+      && !fs.existsSync(path.join(ws, '.harness/template-overrides'))
+      && !!dir && fs.existsSync(path.join(backupRoot, dir, 'go/service/root-CLAUDE.tmpl'))
+      && fs.existsSync(path.join(backupRoot, dir, 'handoff.md'));
+  })());
+  const giLines = fs.readFileSync(path.join(ws, '.harness/.gitignore'), 'utf8').split('\n').map((l) => l.trim());
+  ok('.gitignore 排除 scripts/ 与 templates/', giLines.includes('scripts/') && giLines.includes('templates/'));
 }
 
 // ------------------------------------------------- hk-init assets binding
@@ -367,13 +379,16 @@ section('hk-doctor 体检');
   ok('看板契约 7 列 ✅', res.text.includes('看板契约：✅'));
   ok('doctor 含成员配置行', res.text.includes('成员配置：'));
   ok('运行时脚本与 pack 一致 ✅', res.text.includes('运行时脚本：✅'));
-  // 手改 scripts → 漂移被点名；重跑 init 刷新后恢复一致
-  fs.appendFileSync(path.join(ws, '.harness/scripts/verify.py'), '\n# hand tweak\n');
+  // 手改 scripts → 报「本地改动」且不覆盖（能区分插件写入 vs 人工改）；恢复原样后一致
+  const verifyPy = path.join(ws, '.harness/scripts/verify.py');
+  fs.appendFileSync(verifyPy, '\n# hand tweak\n');
   const resDrift = await run('hk-doctor', '', ws);
-  ok('scripts 漂移被点名', resDrift.text.includes('运行时脚本：⚠️') && resDrift.text.includes('verify.py（不一致）'));
-  await run('hk-init', '', ws);
+  ok('scripts 手改被点名（本地改动）', resDrift.text.includes('运行时脚本：') && resDrift.text.includes('verify.py') && resDrift.text.includes('本地改动'));
+  await run('hk-doctor', '--fix', ws);
+  ok('doctor --fix 保留本地改过的脚本', fs.readFileSync(verifyPy, 'utf8').includes('# hand tweak'));
+  fs.copyFileSync(path.join(bundleRoot, 'packs/ai-coding/assets/scripts/verify.py'), verifyPy);
   const resFresh = await run('hk-doctor', '', ws);
-  ok('重跑 init 刷新后恢复一致', resFresh.text.includes('运行时脚本：✅'));
+  ok('恢复原样后运行时脚本一致', resFresh.text.includes('运行时脚本：✅'));
   // 缺件与旧看板格式应被点名
   fs.rmSync(path.join(ws, '.harness/scripts/spec_lint.py'));
   fs.rmSync(path.join(ws, '.harness/rules'), { recursive: true, force: true });
@@ -384,6 +399,17 @@ section('hk-doctor 体检');
   const resFix = await run('hk-doctor', '--fix', ws);
   ok('doctor --fix 补齐脚本/规范', resFix.kind === 'success' && fs.existsSync(path.join(ws, '.harness/scripts/spec_lint.py')) && fs.existsSync(path.join(ws, '.harness/rules/code-standards.md')));
   ok('doctor --fix 修复看板并复检通过', resFix.text.includes('看板已按 7 列契约修复') && fs.readFileSync(path.join(ws, '.harness/tasks/board.md'), 'utf8').includes('| 任务名 | 状态 | Profile |'));
+  // 上下文压缩体检：设置 + 最近一次检查原因（0 次压缩必须可见，不能静默）
+  fake(ws, '.harness/deliverables/t-ctx/proposal.md', '# 提案\n');
+  fake(ws, '.harness/local/context.json', JSON.stringify({ turnStartCompact: true }));
+  fake(ws, '.harness/local/context-compact.json', JSON.stringify({
+    't-ctx': { lastAttempt: { kind: 'idle', reason: 'busy', before: 406_000, budget: 209_715, at: '2026-11-30T21:35:00.000Z' } },
+  }));
+  const resCtx = await run('hk-doctor', '', ws);
+  ok('doctor 上下文压缩行给出设置与最近检查原因',
+    resCtx.text.includes('上下文压缩：自动开') && resCtx.text.includes('轮首压缩开')
+    && resCtx.text.includes('会话一直是忙的') && resCtx.text.includes('40.6 万'));
+  fs.rmSync(path.join(ws, '.harness/local/context-compact.json'));
 }
 
 // ---------------------------------------------------------------- 本机状态目录
@@ -476,6 +502,12 @@ section('hk-new Bootstrap 脚手架');
   const apostrophe = await run('hk-new', "quote-desc John's login page", ws, []);
   const apostropheDoc = path.join(ws, '.harness/deliverables/quote-desc/proposal.md');
   ok('描述中的撇号不被当成引号吞参数', apostrophe.kind === 'success' && fs.readFileSync(apostropheDoc, 'utf8').includes("John's login page"));
+  // handoff 模板同样走「内置 + template-overrides 覆写」
+  fake(ws, '.harness/template-overrides/handoff.md', '# Handoff — {{task}}\n\n## 当前阶段\n项目定制头部\n');
+  const custom = await run('hk-new', 'handoff-override 验证覆写', ws, []);
+  ok('新任务 handoff 采用 template-overrides 覆写',
+    custom.kind === 'success'
+    && fs.readFileSync(path.join(ws, '.harness/deliverables/handoff-override/handoff.md'), 'utf8').includes('项目定制头部'));
 }
 
 // ---------------------------------------------------------------- memory hot/cold
@@ -714,6 +746,16 @@ section('看板防漂移（破列容错）');
   fake(ws, '.harness/tasks/other/board.md', fs.readFileSync(memberBoard, 'utf8'));
   const stDup = workspaceState(ws);
   ok('重复归属进 panel 状态并出注意力', stDup.boardDuplicates.some((d) => d.task === 'member-task') && stDup.attention.some((i) => i.kind === 'board-duplicate' && i.task === 'member-task'));
+  // 同一分钟内的重复行：展示成员分片（当前唯一写入目标），不显示遗留看板的旧状态
+  const legacyRow = parseBoard(fs.readFileSync(path.join(ws, '.harness/tasks/board.md'), 'utf8')).rows.find((r) => r.task === 'brand-new-task');
+  const testerBoardText = fs.readFileSync(memberBoard, 'utf8');
+  fake(ws, '.harness/tasks/tester/board.md', `${testerBoardText}| brand-new-task | PENDING | — | — | — | ${legacyRow.updated} | — |\n`);
+  const stTie = workspaceState(ws);
+  ok('重复行同一分钟时展示成员分片状态', (() => {
+    const row = stTie.tasks.find((t) => t.task === 'brand-new-task');
+    return row?.status === 'PENDING' && row?.ownerSlug === 'tester';
+  })());
+  fake(ws, '.harness/tasks/tester/board.md', testerBoardText); // 还原，避免影响后续看板体检断言
   fs.rmSync(path.join(ws, '.harness/tasks/other'), { recursive: true, force: true });
   // update_board.py 存在且语法可解析（列格式契约强校验的唯一写入门禁）
   ok('update_board.py 随包分发且可编译', (() => {
@@ -749,6 +791,23 @@ section('看板防漂移（破列容错）');
     const shard = fs.readFileSync(memberBoard, 'utf8');
     execSync(`${ub} --repair --write`, { cwd: ws, stdio: 'pipe' });
     return shard.includes('| feat-y | IN_PROGRESS |');
+  })());
+  // 跨看板重复（遗留 board.md + 成员分片）：--check 检出；--repair 保留分片、补列、删遗留行
+  fs.appendFileSync(boardFile, '| xdup | PENDING | refactor | R1：影响面… propose… 审批1… Dev… CR… TE… 审批2… 验证… | feat/x (frontend) | 2026-11-30 17:50 | 影响面待开始 |\n');
+  fs.appendFileSync(memberBoard, '| xdup | IN_PROGRESS | — | — | — | 2026-11-30 17:50 | — |\n');
+  ok('跨看板重复 --check 检出', (() => {
+    try { execSync(`${ub} --check`, { cwd: ws, stdio: 'pipe' }); return false; }
+    catch (e) { return e.status === 1 && String(e.stdout).includes('任务名重复'); }
+  })());
+  ok('跨看板重复 --repair 合并到分片并删遗留行', (() => {
+    execSync(`${ub} --repair --write`, { cwd: ws, stdio: 'pipe' });
+    const shard = parseBoard(fs.readFileSync(memberBoard, 'utf8')).rows.filter((r) => r.task === 'xdup');
+    const legacy = parseBoard(fs.readFileSync(boardFile, 'utf8')).rows.filter((r) => r.task === 'xdup');
+    return legacy.length === 0 && shard.length === 1 && shard[0].status === 'IN_PROGRESS'
+      && shard[0].profile === 'refactor' && shard[0].hint.includes('影响面');
+  })());
+  ok('跨看板重复修复后 --check PASS', (() => {
+    try { execSync(`${ub} --check`, { cwd: ws, stdio: 'pipe' }); return true; } catch { return false; }
   })());
   // v4：链必须完整等于 profile 固定流程模板（省略即违规；— 仅 fix 直通轻量 CR/TE）
   ok('省略阶段的链写入被拒（standard 缺 propose/审批1）', (() => {
@@ -2925,6 +2984,9 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
     attempts: new Map(),
   });
   ok('会话正忙（轮次进行中）静默跳过', busy.length === 0);
+  ok('跳过时也记 lastAttempt=busy（0 次压缩要可观测）',
+    readCompactionRecord(ws, 't-ctx')?.lastAttempt?.reason === 'busy'
+    && readCompactionRecord(ws, 't-ctx')?.lastAttempt?.kind === 'idle');
 
   const off = await compactIdleSessions({ ctx: { get: () => undefined }, registry, now: 9_200_000 });
   ok('缺 compaction 服务时安全返回空（非 web 组成）', off.length === 0);
@@ -2959,8 +3021,9 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
 
   // 轮首压缩：空闲看门狗覆盖不到「父会话立刻又派活」，在子会话第一步之前补一次
   {
-    const { selectTurnStartRange, compactAtTurnStart, writeContextSettings } = await import(path.join(bundleRoot, 'kernel/compact.js'));
-    const session = (nodes, turnStartSeq) => ({
+    const { selectTurnStartRange, compactAtTurnStart, writeContextSettings, readCompactionRecord } = await import(path.join(bundleRoot, 'kernel/compact.js'));
+    const session = (nodes, turnStartSeq, id = 's-live') => ({
+      id,
       header: { cwd: ws },
       surface: { nodes },
       ownEvents: () => [{ type: 'turn/start', seq: turnStartSeq }],
@@ -2985,6 +3048,40 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
     ok('开启后按区间压缩一次',
       on?.shadowedTokenCount === 90_000 && regionCalls.length === 1
       && regionCalls[0][0] === 1 && regionCalls[0][1] === 4);
+    ok('压缩成功记 lastAttempt（原因 compacted + 折叠数）',
+      readCompactionRecord(ws, 't-ctx')?.lastAttempt?.reason === 'compacted'
+      && readCompactionRecord(ws, 't-ctx')?.lastAttempt?.folded === 90_000);
+
+    // agent/pre-step 的契约只有 { id }：必须从 agents 注册表换回完整 Agent 再压，
+    // 否则读不到 session（2026-11-30 实测：轮首压缩整条静默失效）。
+    {
+      const full = { session: session([1, 2, 3, 4, 5, 6], 5) };
+      const seen = [];
+      const ctxId = {
+        get: (k) => ({
+          agents: { get: (id) => (id === 's-live' ? full : undefined) },
+          compaction: { compactRegion: async (s, e, a) => { seen.push(a === full); return { shadowedTokenCount: 88_000 }; } },
+          tokenMeter: { contextPressure: () => ({ pressureTokens: 260_000, contextWindow: 1_048_576 }) },
+        })[k],
+      };
+      const viaId = await compactAtTurnStart({ ctx: ctxId, agent: { id: 's-live' }, ws });
+      ok('payload 只带 id 时先解析完整 Agent 再压', viaId?.shadowedTokenCount === 88_000 && seen[0] === true);
+      const ghost = await compactAtTurnStart({ ctx: ctxId, agent: { id: 's-gone' }, ws });
+      ok('注册表里找不到该会话时安全跳过', ghost === null && seen.length === 1);
+    }
+
+    // 未超预算 / 出错也要留痕，不能只有成功时才有记录
+    const lowCtx = {
+      get: (k) => ({
+        compaction: { compactRegion: async () => ({ shadowedTokenCount: 1 }) },
+        tokenMeter: { contextPressure: () => ({ pressureTokens: 150_000, contextWindow: 1_048_576 }) },
+      })[k],
+    };
+    await compactAtTurnStart({ ctx: lowCtx, agent, ws });
+    ok('未超预算记 lastAttempt=below-budget',
+      readCompactionRecord(ws, 't-ctx')?.lastAttempt?.reason === 'below-budget'
+      && readCompactionRecord(ws, 't-ctx')?.lastAttempt?.budget === 209715);
+
     const bad = {
       get: (k) => ({
         compaction: { compactRegion: async () => { throw new Error('unbalanced range'); } },
@@ -2992,6 +3089,7 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
       })[k],
     };
     ok('压缩器拒绝时不抛错（不阻塞本轮）', (await compactAtTurnStart({ ctx: bad, agent, ws })) === null);
+    ok('出错记 lastAttempt=error', readCompactionRecord(ws, 't-ctx')?.lastAttempt?.reason === 'error');
     writeContextSettings(ws, { turnStartCompact: false });
   }
   ok('单轮压缩上限默认 2', MAX_PER_TICK === 2);
@@ -3079,6 +3177,29 @@ section('M4b 面板：lane/claims/注意力/团队动态/配置更新');
     ok('归档未同步入注意力', finSync.some((i) => i.kind === 'archive-finalize' && i.line === '/hk-sync'));
     ok('归档收尾待确认入注意力', finSpec.some((i) => i.kind === 'archive-finalize' && i.line === '/hk-archive t --finalize'));
     ok('已归档但台账未释放入注意力（warn + 归档命令）', arch.some((i) => i.kind === 'worktree-archived' && i.level === 'warn' && i.task === 'old' && i.line === '/hk-archive old' && i.text.includes('backend')));
+    // 成员归属过滤（2026-11-30）：任务级提醒只推给归属人，其他成员看到也处理不了
+    const liang = { slug: 'liangjingjie', display: '梁景杰' };
+    const other = { slug: 'wangwu', display: '王五' };
+    const owned = [
+      { task: 'his', status: 'IN_PROGRESS', ownerSlug: 'liangjingjie', progress: { pendingApproval: '审批 2', stages: [{ name: 'CR', blocked: true }], outOfOrder: true } },
+      { task: 'his-arch', status: 'AWAITING_ARCHIVE', ownerSlug: 'liangjingjie', progress: {} },
+      { task: 'free', status: 'IN_PROGRESS', progress: { pendingApproval: '审批 1' } },
+    ];
+    const ownerView = attentionItems(owned, null, [], [], null, {}, [], {}, liang);
+    ok('归属人看到本人任务的审批/阻塞/越序/待归档', ['approval', 'stage-blocked', 'chain-out-of-order', 'archive'].every((k) => ownerView.some((i) => i.kind === k && i.task.startsWith('his'))));
+    const otherView = attentionItems(owned, null, [], [], null, {}, [], {}, other);
+    ok('其他成员看不到他人任务的审批/阻塞/越序/待归档', !otherView.some((i) => i.task && i.task.startsWith('his')));
+    ok('未分配任务对所有成员可见', otherView.some((i) => i.kind === 'approval' && i.task === 'free'));
+    const noMember = attentionItems(owned, null);
+    ok('未设成员名（单机）不过滤', noMember.some((i) => i.kind === 'approval' && i.task === 'his'));
+    ok('工作区级提醒不受归属过滤', attentionItems(owned, { state: 'blocked' }, [], [], null, {}, [], {}, other).some((i) => i.kind === 'sync-blocked'));
+    // 遗留看板（无分片）任务的认领兜底：claims.json 的 by 是 git user.name，与成员 slug 可能不同名
+    const legacyClaimed = [{ task: 'legacy', status: 'IN_PROGRESS', claimBy: 'liangjingjie', progress: { pendingApproval: '审批 2' } }];
+    const liangByIdentity = { slug: 'ljj', display: '梁景杰', identities: ['ljj', '梁景杰', 'liangjingjie'] };
+    ok('认领人（身份匹配）看得到遗留任务的提醒', attentionItems(legacyClaimed, null, [], [], null, {}, [], {}, liangByIdentity).some((i) => i.kind === 'approval' && i.task === 'legacy'));
+    ok('其他成员看不到遗留看板上他人认领的任务', !attentionItems(legacyClaimed, null, [], [], null, {}, [], {}, other).some((i) => i.task === 'legacy'));
+    const unclaimed = [{ task: 'nobody', status: 'IN_PROGRESS', progress: { pendingApproval: '审批 1' } }];
+    ok('无分片无认领的任务全员可见', attentionItems(unclaimed, null, [], [], null, {}, [], {}, other).some((i) => i.kind === 'approval' && i.task === 'nobody'));
   }
   // 面板 HTTP 路由的 DSH Connection 访问检查：任意网页不能调用 owner-private 路由
   {
@@ -3105,6 +3226,9 @@ section('M4b 面板：lane/claims/注意力/团队动态/配置更新');
     ok('Host 注入 connection 后才挂面板路由', indexSrc.includes("'webServer', 'workspaceRegistry', 'connection'"));
     const panelSrc = fs.readFileSync(path.join(bundleRoot, 'kernel/panel.js'), 'utf8');
     ok('所有面板路由统一经 guardPanelHandler', panelSrc.includes('handler: guardPanelHandler(route.handler, connection)'));
+    ok('宿主在 agent/pre-step 做运行时脚本自愈', indexSrc.includes("'agent/pre-step'") && indexSrc.includes('ensurePackFiles(cwd)'));
+    ok('轮首压缩 hook 把 id-only Agent 换回完整 Agent', indexSrc.includes("compactCtx.get('agents')?.get?.(payload.agent.id)"));
+    ok('面板轮询也触发运行时脚本自愈', panelSrc.includes('healRuntimeScripts(w.path)'));
     ok('历史任务统计优先归档快照', panelSrc.includes('readLatestTaskMetrics') && panelSrc.includes("!fs.existsSync(path.join(harnessDir(ws.path), 'deliverables', task))"));
     ok('本机配置 POST 从 body 解析工作区', panelSrc.includes("const { workspace, repo, action, paths } = JSON.parse") && panelSrc.includes('const targetWs = findWs(registry, workspace)'));
   }
@@ -3472,15 +3596,15 @@ section('阅读纪律：分级读取、handoff 模板、文档索引与 doctor �
     return t.includes('≤150 行') && t.includes('≤6K 字符') && t.includes('禁止写「全文」');
   })());
   const pm = fs.readFileSync(path.join(agentsDir, 'project-manager.md'), 'utf8');
-  ok('PM 契约引用 handoff 模板与预算', pm.includes('.harness/templates/handoff.md') && pm.includes('≤150 行'));
+  ok('PM 契约引用内置 handoff 模板与预算', pm.includes('template.py handoff.md') && pm.includes('模板内置在插件里') && pm.includes('≤150 行'));
   ok('PM 契约禁止清单写全文并要求回看段', pm.includes('禁止写「全文」') && pm.includes('回看段'));
   ok('PM 契约含返工收敛（连续 2 次打回升级）', pm.includes('返工收敛') && pm.includes('连续 2 次打回'));
   const core = fs.readFileSync(path.join(bundleRoot, 'packs/ai-coding/rules/core.md'), 'utf8');
   ok('core 含三级读取分级', core.includes('L1 清单内') && core.includes('L2 当前轮资产') && core.includes('L3 历史归档'));
   ok('core 要求先取章节表再局部读', core.includes('doc_index.py') && core.includes("grep -n '^## '") && core.includes('单次 ≤300 行'));
   const needFormat = { 'business-analyst': 'requirements.md', 'solution-architect': 'design.md', 'code-reviewer': 'code-review.md', 'test-engineer': 'test-report.md', 'readiness-reviewer': 'readiness-report.md', developer: 'dev-log.md' };
-  ok('PM 契约含模板缺失时的内置 5 段兜底',
-    pm.includes('模板缺失时') && pm.includes('## 当前阶段') && pm.includes('## 回看'));
+  ok('PM 契约含 handoff 5 段兜底',
+    pm.includes('任务目录没有 handoff.md') && pm.includes('## 当前阶段') && pm.includes('## 回看'));
   const devSrc = fs.readFileSync(path.join(agentsDir, 'developer.md'), 'utf8');
   ok('Developer 契约含 probe.py 缺件兜底', devSrc.includes('probe.py` 不存在') && devSrc.includes('/hk-doctor --fix'));
   ok('core 规则含 doc_index 缺件兜底', core.includes('缺失时退回') && core.includes('/hk-doctor --fix'));
@@ -3517,39 +3641,178 @@ section('阅读纪律：分级读取、handoff 模板、文档索引与 doctor �
   const missing = docsMissingIndex(ws);
   ok('doctor 只报大且无索引的交付文档', missing.length === 1 && missing[0] === 't1/design.md');
 
-  // 升级兼容：ensurePackFiles 只补缺件、不覆盖；任务创建前自动补齐
+  // 升级兼容：任务创建前补齐缺件 + 刷新旧版运行时脚本（旧脚本会按旧约定写文件），模板只补不覆盖
   {
     const { ensurePackFiles } = await import(path.join(bundleRoot, 'kernel/setup.js'));
     const wsE = mkws();
     cleanups.push(wsE);
     await run('hk-init', '', wsE);
-    fs.rmSync(path.join(wsE, '.harness/templates/handoff.md'));
-    fs.rmSync(path.join(wsE, '.harness/scripts/doc_index.py'));
+    const scriptP = path.join(wsE, '.harness/scripts/doc_index.py');
+    const idxP = path.join(wsE, '.harness/local/packfiles.json');
+    const rootsP = path.join(wsE, '.harness/local/template-roots.json');
+    fs.rmSync(scriptP);
     const r = ensurePackFiles(wsE);
-    ok('ensurePackFiles 补回缺失的模板与脚本',
-      r.added.length === 2 && fs.existsSync(path.join(wsE, '.harness/templates/handoff.md'))
-      && fs.existsSync(path.join(wsE, '.harness/scripts/doc_index.py')));
-    const vs = path.join(wsE, '.harness/scripts/verify.py');
-    fs.writeFileSync(vs, `${fs.readFileSync(vs, 'utf8')}\n# 人工改动\n`);
-    ensurePackFiles(wsE);
-    ok('ensurePackFiles 不覆盖已存在文件', fs.readFileSync(vs, 'utf8').includes('# 人工改动'));
+    ok('ensurePackFiles 补回缺失脚本并写模板根记录',
+      r.added.includes('scripts/doc_index.py') && fs.existsSync(scriptP) && fs.existsSync(idxP)
+      && fs.existsSync(rootsP) && !!JSON.parse(fs.readFileSync(rootsP, 'utf8')).templates);
+    ok('ensurePackFiles 不物化模板', !fs.existsSync(path.join(wsE, '.harness/templates')));
 
-    // 任务创建前触发：没设成员名也会先补缺件（然后在成员门禁处报错）
-    fs.rmSync(path.join(wsE, '.harness/templates/handoff.md'));
+    // 老工作区没有哈希记录：旧版脚本按插件版本刷新，原文件先备份
+    fs.rmSync(idxP);
+    fs.writeFileSync(scriptP, '# 旧版看板脚本\n');
+    const r2 = ensurePackFiles(wsE);
+    ok('老工作区刷新落后脚本并备份原文件',
+      r2.updated.includes('scripts/doc_index.py')
+      && !fs.readFileSync(scriptP, 'utf8').includes('旧版看板脚本')
+      && fs.readFileSync(path.join(wsE, r2.backupDir, 'doc_index.py'), 'utf8').includes('旧版看板脚本'));
+
+    // 有哈希记录后：本地改过的脚本保留，模板只补缺不覆盖
+    fs.writeFileSync(scriptP, `${fs.readFileSync(scriptP, 'utf8')}\n# 人工改动\n`);
+    const r3 = ensurePackFiles(wsE, { force: true });
+    ok('ensurePackFiles 不覆盖本地改过的脚本',
+      r3.kept.includes('scripts/doc_index.py') && fs.readFileSync(scriptP, 'utf8').includes('# 人工改动'));
+    // 模板覆写：默认不存在；存在时 template.py 覆写优先
+    const ovP = path.join(wsE, '.harness/template-overrides/handoff.md');
+    fs.mkdirSync(path.dirname(ovP), { recursive: true });
+    fs.writeFileSync(ovP, '# 项目定制 handoff\n');
+    const tplPyE = path.join(wsE, '.harness/scripts/template.py');
+    ok('template.py 覆写优先',
+      execFileSync('python3', [tplPyE, 'handoff.md'], { encoding: 'utf8', cwd: wsE }) === '# 项目定制 handoff\n'
+      && execFileSync('python3', [tplPyE, '--path', 'handoff.md'], { encoding: 'utf8', cwd: wsE }).includes('template-overrides'));
+    fs.rmSync(ovP);
+    ok('移除覆写后回落到内置模板',
+      execFileSync('python3', [tplPyE, 'handoff.md'], { encoding: 'utf8', cwd: wsE }).includes('读取清单'));
+
+    // 版本门：同一插件版本只补缺失、不做全量比对；版本变化才对齐一次
+    const wsV = mkws();
+    cleanups.push(wsV);
+    await run('hk-init', '', wsV);
+    ensurePackFiles(wsV);
+    const idxV = path.join(wsV, '.harness/local/packfiles.json');
+    const ubV = path.join(wsV, '.harness/scripts/update_board.py');
+    const metaV = JSON.parse(fs.readFileSync(idxV, 'utf8'));
+    const pkgV = JSON.parse(fs.readFileSync(path.join(bundleRoot, 'package.json'), 'utf8')).version;
+    ok('对齐记录插件版本与内容哈希', metaV.version === pkgV && metaV.files && Object.keys(metaV.files).length > 0);
+    fs.writeFileSync(ubV, '# 旧版\n');
+    const rSame = ensurePackFiles(wsV);
+    ok('同版本不重复全量对齐', rSame.updated.length === 0 && fs.readFileSync(ubV, 'utf8') === '# 旧版\n');
+    fs.rmSync(ubV);
+    const rMiss = ensurePackFiles(wsV);
+    ok('同版本仍补回被删的脚本', rMiss.added.includes('scripts/update_board.py') && fs.existsSync(ubV));
+    const { createHash } = await import('node:crypto');
+    const oldText = '# 旧版（升级前写入）\n';
+    fs.writeFileSync(ubV, oldText);
+    const metaNow = JSON.parse(fs.readFileSync(idxV, 'utf8'));
+    fs.writeFileSync(idxV, JSON.stringify({
+      version: '0.0.0',
+      files: { ...metaNow.files, 'scripts/update_board.py': createHash('sha256').update(oldText).digest('hex') },
+    }));
+    const rBump = ensurePackFiles(wsV);
+    ok('版本变化触发一次全量对齐（旧文件备份、内容更新）',
+      rBump.updated.includes('scripts/update_board.py') && fs.readFileSync(ubV, 'utf8').includes('member.json')
+      && !!rBump.backupDir);
+    // 老 .gitignore 里没有 templates/（生成视图会误入仓库）→ 任务创建前补齐
+    const giV = path.join(wsV, '.harness/.gitignore');
+    fs.writeFileSync(giV, 'local/\n');
+    ensurePackFiles(wsV);
+    ok('ensurePackFiles 补齐 templates/ 排除', fs.readFileSync(giV, 'utf8').split('\n').map((l) => l.trim()).includes('templates/'));
+
+    // 任务创建前触发：没设成员名也会先补齐脚本（然后在成员门禁处报错）
+    fs.rmSync(scriptP);
     const resNew = await run('hk-new', 'demo 一句话需求', wsE);
-    ok('创建任务前自动补齐缺件', resNew.kind === 'error' && fs.existsSync(path.join(wsE, '.harness/templates/handoff.md')));
+    ok('创建任务前自动补齐缺件', resNew.kind === 'error' && fs.existsSync(scriptP));
   }
 
-  // init 物化 handoff 模板；缺失时 doctor 点名，--fix 修复
+  // 面板注意力：脚本落后 / 本地改动（自动刷新失败或不想覆盖时兜底，不需要人主动跑 doctor）
+  {
+    const { ensurePackFiles: epf } = await import(path.join(bundleRoot, 'kernel/setup.js'));
+    const { workspaceState: wsState } = await import(path.join(bundleRoot, 'kernel/panel.js'));
+    const wsStale = mkws();
+    cleanups.push(wsStale);
+    await run('hk-init', '', wsStale);
+    const ubS = path.join(wsStale, '.harness/scripts/update_board.py');
+    fs.rmSync(path.join(wsStale, '.harness/local/packfiles.json'), { force: true });
+    fs.writeFileSync(ubS, '# 旧版\n');
+    const stStale = wsState(wsStale);
+    ok('落后脚本进注意力', stStale.attention.some((i) => i.kind === 'scripts-stale' && i.line === '/hk-doctor --fix'));
+    // 有哈希记录 + 本地改动 → 不自动覆盖，注意力点名
+    const wsLocal = mkws();
+    cleanups.push(wsLocal);
+    await run('hk-init', '', wsLocal);
+    epf(wsLocal); // 建立哈希记录（此轮无差异）
+    const ubL = path.join(wsLocal, '.harness/scripts/update_board.py');
+    fs.writeFileSync(ubL, `${fs.readFileSync(ubL, 'utf8')}\n# 本地改动\n`);
+    const stLocal = wsState(wsLocal);
+    ok('本地改过的脚本进注意力（不覆盖）', stLocal.attention.some((i) => i.kind === 'scripts-local' && i.line === '/hk-doctor --fix'));
+  }
+
+  // init 不再物化模板；旧物化副本 doctor 点名、--fix 备份后清理
   const ws2 = mkws();
   cleanups.push(ws2);
   await run('hk-init', '', ws2);
-  ok('/hk-init 物化 handoff 模板', fs.existsSync(path.join(ws2, '.harness/templates/handoff.md')));
-  fs.rmSync(path.join(ws2, '.harness/templates/handoff.md'));
+  ok('/hk-init 不再物化模板', !fs.existsSync(path.join(ws2, '.harness/templates')));
+  fake(ws2, '.harness/templates/old.tmpl', '# 旧副本\n');
   const resNoTpl = await run('hk-doctor', '', ws2);
-  ok('doctor 点名 handoff 模板缺失', resNoTpl.text.includes('handoff 模板缺失'));
+  ok('doctor 点名旧模板副本', resNoTpl.text.includes('旧模板副本'));
   await run('hk-doctor', '--fix', ws2);
-  ok('doctor --fix 补 handoff 模板', fs.existsSync(path.join(ws2, '.harness/templates/handoff.md')));
+  ok('doctor --fix 清理旧模板副本并备份', (() => {
+    const backupRoot = path.join(ws2, '.harness/local/backup');
+    const dir = fs.existsSync(backupRoot) ? fs.readdirSync(backupRoot).find((d) => d.startsWith('templates-')) : null;
+    return !fs.existsSync(path.join(ws2, '.harness/templates')) && !!dir
+      && fs.existsSync(path.join(backupRoot, dir, 'old.tmpl'));
+  })());
+
+  // 旧版脚本（无哈希记录）→ doctor 点名漂移，--fix 刷新并留备份
+  fs.rmSync(path.join(ws2, '.harness/local/packfiles.json'), { force: true });
+  const verifyP = path.join(ws2, '.harness/scripts/verify.py');
+  const originalVerify = fs.readFileSync(verifyP, 'utf8');
+  fs.writeFileSync(verifyP, '# 旧版脚本\n');
+  const resStale = await run('hk-doctor', '', ws2);
+  ok('doctor 点名旧版脚本漂移', resStale.text.includes('运行时脚本：⚠️') && resStale.text.includes('verify.py（不一致）'));
+  await run('hk-doctor', '--fix', ws2);
+  ok('doctor --fix 刷新旧版脚本并留备份',
+    fs.readFileSync(verifyP, 'utf8') === originalVerify
+    && fs.readdirSync(path.join(ws2, '.harness/local/backup')).some((d) => d.startsWith('scripts-')));
+
+  // 项目覆写：doctor 如实列出（默认不存在）
+  fake(ws2, '.harness/template-overrides/generic/build.tmpl', '{\n  "install": ""\n}\n');
+  const resTpl = await run('hk-doctor', '', ws2);
+  ok('doctor 列出模板覆写', resTpl.text.includes('模板覆写：1 个生效') && resTpl.text.includes('generic/build.tmpl'));
+  ok('template.py 覆写优先于内置', (() => {
+    const p = path.join(ws2, '.harness/scripts/template.py');
+    const out = execFileSync('python3', [p, 'generic/build.tmpl'], { encoding: 'utf8', cwd: ws2 });
+    return out.includes('"install"') && !out.includes('"compile"');
+  })());
+
+  // 模板根记录缺失：doctor 点名（检测会回落 generic），--fix 重建
+  fs.rmSync(path.join(ws2, '.harness/local/template-roots.json'), { force: true });
+  const resRoot = await run('hk-doctor', '', ws2);
+  ok('doctor 点名模板根缺失', resRoot.text.includes('模板根：❌'));
+  await run('hk-doctor', '--fix', ws2);
+  ok('doctor --fix 重建模板根记录', fs.existsSync(path.join(ws2, '.harness/local/template-roots.json')));
+  // kit 覆盖指向不存在的模板目录 → 点名（否则检测会悄悄回落 generic）
+  const kitJ = JSON.parse(fs.readFileSync(path.join(ws2, '.harness/kit.json'), 'utf8'));
+  kitJ.sources = [...(kitJ.sources ?? []), { name: 'backend', path: 'services/backend', role: 'backend', branch: 'dev', template: 'custom-missing' }];
+  fs.writeFileSync(path.join(ws2, '.harness/kit.json'), JSON.stringify(kitJ));
+  const resOv2 = await run('hk-doctor', '', ws2);
+  ok('doctor 点名失效的模板覆盖', resOv2.text.includes('模板覆盖：⚠️') && resOv2.text.includes('custom-missing'));
+
+  // 检测：模板根可用时命中专用模板；缺失时类型仍正确、模板回落 generic 并明确告警
+  const wsD = mkws();
+  cleanups.push(wsD);
+  fake(wsD, 'services/backend/.git/HEAD', 'x');
+  fake(wsD, 'services/backend/pom.xml', '<project><modules><module>core</module></modules></project>');
+  await run('hk-init', '', wsD);
+  const planPath = path.join(wsD, '.harness/.logs/workflow/harness-init-plan.json');
+  const detectScript = path.join(wsD, '.harness/scripts/harness_init.py');
+  execFileSync('python3', [detectScript, '--detect'], { cwd: wsD, encoding: 'utf8' });
+  const planOk = JSON.parse(fs.readFileSync(planPath, 'utf8'));
+  ok('内置模板下检测命中专用模板', planOk.subprojects[0].template_dir === 'java/maven-multimodule' && planOk.subprojects[0].template_kind === 'dedicated');
+  fs.rmSync(path.join(wsD, '.harness/local/template-roots.json'), { force: true });
+  const detectOut = execFileSync('python3', [detectScript, '--detect'], { cwd: wsD, encoding: 'utf8' });
+  const planDegraded = JSON.parse(fs.readFileSync(planPath, 'utf8'));
+  ok('模板根缺失时类型判定不受影响', planDegraded.subprojects[0].service_type === 'maven-multimodule');
+  ok('模板根缺失时回落 generic 并告警', planDegraded.subprojects[0].template_kind === 'generic' && detectOut.includes('模板根不可用'));
 
   // doctor：大交付文档缺阅读索引
   const ws3 = mkws();

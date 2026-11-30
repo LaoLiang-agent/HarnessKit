@@ -187,7 +187,7 @@
 
 `lib.resolve_template(override, service_type)`：
 
-1. `kit.sources[].template` 显式覆盖（只接受 `.harness/templates` 下存在的相对目录）；
+1. `kit.sources[].template` 显式覆盖（只接受模板根下存在的相对目录：插件内置或 `.harness/template-overrides`）；
 2. `PREFERRED_TEMPLATE` 中登记且目录存在；
 3. `generic`。
 

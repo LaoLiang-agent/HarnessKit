@@ -108,11 +108,11 @@ LOG_FILE=<仓库根绝对路径>/.harness/.logs/<TASK_NAME>/worker-<role>.log
 
 ## 阶段交接 handoff（控制 Token 的核心）
 
-每个任务在 `deliverables/<TASK_NAME>/handoff.md` 维护阶段交接摘要，不是需求全文。模板见
-`.harness/templates/handoff.md`（`/hk-init` 物化到工作区），固定 5 段：当前阶段 / 本轮目标与决策 /
-读取清单 / 改动范围与验证 / 回看。
+每个任务在 `deliverables/<TASK_NAME>/handoff.md` 维护阶段交接摘要，不是需求全文。模板内置在插件里
+（`/hk-new` 已按模板生成任务下的 `handoff.md`；要看模板原文用 `python3 .harness/scripts/template.py handoff.md`），
+固定 5 段：当前阶段 / 本轮目标与决策 / 读取清单 / 改动范围与验证 / 回看。
 
-- **模板缺失时**（老工作区未物化 `.harness/templates/handoff.md`）：按下列 5 段自建，不要自由发挥——
+- **任务目录没有 handoff.md 时**（异常）：按下列 5 段自建，不要自由发挥——
   `## 当前阶段` / `## 本轮目标与决策` / `## 读取清单`（表格：文档 | 章节或行范围 | 谁需要 | 用于回答）/
   `## 改动范围与验证` / `## 回看`（打回/返工时填原始问题原文 ≤3 条）。随后提示人跑 `/hk-doctor --fix` 补齐模板。
 - **硬预算：≤150 行、≤6K 字符**。超了说明该把细节写回 deliverables，而不是搬进 handoff——它是每个

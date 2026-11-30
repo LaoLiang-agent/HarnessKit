@@ -417,7 +417,51 @@ def list_frontend_projects(path: Path):
 # 为什么放在 lib：harness_init.py 生成计划、codebase_guide_init.py 校验文档，
 # 过去各写一套分类，导致「计划里被跳过、校验时又报缺」的自相矛盾。
 INSTRUCTION_NAMES = ("AGENTS.md", "CLAUDE.md")
-TEMPLATES_DIR = ROOT / ".harness" / "templates"
+TEMPLATES_DIR = ROOT / ".harness" / "templates"  # 兼容：旧工作区物化目录（现在模板内置在插件里）
+
+
+def _load_template_roots():
+    """模板根（覆写优先、内置其次），来自 .harness/local/template-roots.json（插件内核写入）。"""
+    try:
+        data = json.loads((ROOT / ".harness" / "local" / "template-roots.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    roots = [data.get("overrides"), data.get("templates")]
+    return [Path(str(r)) for r in roots if r]
+
+
+TEMPLATE_ROOTS = _load_template_roots()
+
+
+def set_template_roots(roots):
+    """显式覆盖模板查找顺序（测试/特殊入口用）：覆写在前、内置在后。"""
+    global TEMPLATE_ROOTS
+    TEMPLATE_ROOTS = [Path(str(r)) for r in roots if r]
+
+
+def template_roots():
+    return TEMPLATE_ROOTS or [TEMPLATES_DIR]
+
+
+def template_file(rel: str) -> Path:
+    """按查找顺序返回第一个存在的模板文件；都不存在时返回首选根的路径（便于报错/展示）。"""
+    rel = str(rel or "").replace("\\", "/").lstrip("/")
+    roots = template_roots()
+    for base in roots:
+        candidate = base / rel
+        if candidate.is_file():
+            return candidate
+    return roots[0] / rel
+
+
+def template_exists(rel: str) -> bool:
+    rel = str(rel or "").replace("\\", "/").lstrip("/")
+    return any((base / rel).is_file() for base in template_roots())
+
+
+def template_dir_ready(tdir: str) -> bool:
+    """目录下至少有 AGENTS/CLAUDE 根模板之一才算可用模板。"""
+    return any(template_exists(f"{tdir}/{f}") for f in ("root-AGENTS.tmpl", "root-CLAUDE.tmpl"))
 TIERS = ("minimal", "standard", "full")
 GENERIC_SECTIONS = ("Build", "项目概述", "目录结构", "关键约定", "参考文档")
 BACKEND_SECTIONS = ("Build", "项目概述", "关键框架模式", "关键约定", "模块发现", "参考文档")
@@ -457,7 +501,7 @@ def instruction_file(path):
 
 def _template_instruction(tdir: str, stem: str) -> str:
     for name in (f"{stem}-AGENTS.tmpl", f"{stem}-CLAUDE.tmpl"):
-        if (TEMPLATES_DIR / tdir / name).is_file():
+        if template_exists(f"{tdir}/{name}"):
             return f"{tdir}/{name}"
     return f"{tdir}/{stem}-AGENTS.tmpl"
 
@@ -465,23 +509,18 @@ def _template_instruction(tdir: str, stem: str) -> str:
 def resolve_template(template_override: str, service_type: str) -> tuple:
     """返回 (template_dir, kind, warnings)。kind ∈ dedicated|generic|override。
 
-    override 只接受 .harness/templates 下的相对目录；目录不存在或越界都回落 generic，
+    override 只接受模板根下的相对目录（内置或 .harness/template-overrides）；不存在或越界都回落 generic，
     绝不让计划指向一个不存在的模板。
     """
     warnings = []
     override = (template_override or "").strip().replace("\\", "/")
     if override:
-        candidate = (TEMPLATES_DIR / override).resolve()
-        try:
-            inside = candidate.is_relative_to(TEMPLATES_DIR.resolve())
-        except AttributeError:  # Python < 3.9
-            inside = str(candidate).startswith(str(TEMPLATES_DIR.resolve()) + os.sep)
-        if inside and candidate.is_dir() and any((candidate / f).is_file() for f in ("root-AGENTS.tmpl", "root-CLAUDE.tmpl")):
+        safe = not any(part in ("..", "") for part in override.split("/"))
+        if safe and template_dir_ready(override):
             return override, "override", warnings
         warnings.append(f"模板覆盖 {override!r} 不存在或非法，已回落 generic")
     preferred = PREFERRED_TEMPLATE.get(service_type, "")
-    preferred_dir = TEMPLATES_DIR / preferred if preferred else None
-    if preferred_dir and preferred_dir.is_dir() and any((preferred_dir / f).is_file() for f in ("root-AGENTS.tmpl", "root-CLAUDE.tmpl")):
+    if preferred and template_dir_ready(preferred):
         return preferred, "dedicated", warnings
     return GENERIC_TEMPLATE, "generic", warnings
 

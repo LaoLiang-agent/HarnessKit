@@ -35,18 +35,15 @@ TIER_ORDER = {"minimal": 0, "standard": 1, "full": 2}
 BUILD_KEYS = ("install", "compile", "test", "lint")
 
 
-def _templates_root(root: Path) -> Path:
-    return root / ".harness" / "templates"
-
-
 def _template_file(root: Path, tdir: str, name: str) -> Path:
-    return _templates_root(root) / tdir / name
+    """模板内置在插件里：按 .harness/local/template-roots.json 的查找顺序解析（覆写→内置）。"""
+    return lib.template_file(f"{tdir}/{name}")
 
 
 def build_json_missing_keys(root: Path, project: dict, template: str) -> list:
     """已存在的 build.json 相对模板缺哪些键（只比键，不比 value）。"""
     try:
-        tmpl = json.loads((root / ".harness" / "templates" / template).read_text(encoding="utf-8"))
+        tmpl = json.loads(lib.template_file(template).read_text(encoding="utf-8"))
         cur = json.loads((Path(project["path_abs"]) / ".harness" / "build.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return []
@@ -394,7 +391,7 @@ def write_build(root: Path, target: str, keys: list, dry_run: bool,
         rows.append((key, cur_s or "—", value or "—", source or "—", action))
 
     print(f"子工程: {project['name']} ({project['path']})")
-    print(f"模板:   .harness/templates/{tmpl_rel}")
+    print(f"模板:   {tmpl_rel}（内置在插件里；项目覆写放 .harness/template-overrides/）")
     print(f"{'键':<8}{'当前':<24}{'建议':<44}{'来源':<24}动作")
     for key, cur, sug, src, action in rows:
         print(f"{key:<8}{cur[:23]:<24}{sug[:43]:<44}{src[:23]:<24}{action}")
@@ -415,6 +412,9 @@ def write_build(root: Path, target: str, keys: list, dry_run: bool,
 def main():
     opts = _parse_args(sys.argv[1:])
     root = lib.ROOT
+    if opts["mode"] == "--detect" and not any(r.is_dir() for r in lib.template_roots()):
+        print("⚠ 模板根不可用（.harness/local/template-roots.json 缺失或插件目录已移动）"
+              "→ 本次按 generic 处理；运行 /hk-init 或 /hk-doctor --fix 重建")
     if opts["mode"] == "--write-overview":
         return write_overview(root, opts["tier"], opts["dry_run"])
     if opts["mode"] == "--write-build":

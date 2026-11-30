@@ -432,6 +432,59 @@ def cmd_check(root: Path) -> int:
     return 0
 
 
+def merge_cross_board(root: Path, files, write: bool) -> int:
+    """跨看板重复（一任务一行）：保留成员分片行，遗留 board.md 只作历史。
+
+    成员分片是当前唯一写入目标；遗留看板上的同名行多为「旧版脚本不认成员分片」时写进去的。
+    保留行优先成员分片（多个分片取上次活动最新），保留行为占位的列（状态/Profile/Apply/分支/
+    上次活动/续接提示）用其它行补上，再删除多余行——信息不丢、不需要人手工删。
+    """
+    parsed = {b: read_rows(b.read_text(encoding="utf-8")) for b in files}
+    groups = {}
+    for b in files:
+        for i, cells in parsed[b][1]:
+            groups.setdefault(cells[0], []).append((b, i, cells))
+    changed = 0
+    drop = {}
+    patch = {}
+    for task, locs in groups.items():
+        if len(locs) < 2:
+            continue
+        shards = [l for l in locs if l[0].parent.name != "tasks"]
+        pool = shards or locs
+        keep_board, keep_i, keep_cells = max(pool, key=lambda l: (l[2][5] or "", l[1]))
+        merged = list(keep_cells)
+        filled = []
+        for b, i, cells in locs:
+            if b == keep_board and i == keep_i:
+                continue
+            for idx in (1, 2, 3, 4, 5, 6):
+                if merged[idx] in ("—", "") and cells[idx] not in ("—", ""):
+                    merged[idx] = cells[idx]
+                    filled.append(idx)
+            drop.setdefault(b, set()).add(i)
+            changed += 1
+        if merged != list(keep_cells):
+            patch.setdefault(keep_board, {})[keep_i] = merged
+        victims = "、".join(f"{b.relative_to(root)}:{i + 1}" for b, i, _ in locs
+                           if not (b == keep_board and i == keep_i))
+        fill_note = f"，补列 {'、'.join(f'列{c}' for c in sorted(set(filled)))}" if filled else ""
+        print(f"── [{task}] 跨看板重复：保留 {keep_board.relative_to(root)}:{keep_i + 1}{fill_note}，"
+              f"{'已删除' if write else '将删除'} {victims}")
+    if write:
+        for b in files:
+            if b not in patch and b not in drop:
+                continue
+            lines = parsed[b][0]
+            for i, cells in (patch.get(b) or {}).items():
+                lines[i] = render_row(cells)
+            gone = drop.get(b) or set()
+            if gone:
+                lines = [line for i, line in enumerate(lines) if i not in gone]
+            b.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return changed
+
+
 def cmd_repair(root: Path, write: bool) -> int:
     """规范化存量行：破列合并、状态提纯、Profile 映射、超长截断、DONE→已归档。
     覆盖遗留 board.md 与全部成员分片。"""
@@ -443,6 +496,8 @@ def cmd_repair(root: Path, write: bool) -> int:
     for board in files:
         changed = repair_one(root, board, write)
         total_changed += changed
+    # 跨看板重复：旧版脚本（不认成员分片）会把行写进遗留 board.md，与内核写的分片同行
+    total_changed += merge_cross_board(root, files, write)
     print(f"{'已修复' if write else 'dry-run：将修复'} {total_changed} 行（{len(files)} 个看板）" + ("" if write else "（加 --write 落盘）"))
     return 0
 

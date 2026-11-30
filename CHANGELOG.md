@@ -4,6 +4,45 @@ All notable changes to Harness Kit are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- 运行时脚本对齐改为**按插件版本执行一次**，不再要求人记得跑 `/hk-doctor --fix`：工作区在
+  `.harness/local/packfiles.json` 记下最近对齐的插件版本与内容哈希，三个入口（会话第一步前、
+  面板轮询 30s 节流、创建任务前）只读标记——版本没变就只补被删的脚本（几次 `existsSync`），
+  不做全量比对；版本变化 / 首次 / `/hk-doctor --fix` 才全量对齐一次（差异文件先备份到
+  `.harness/local/backup/`，本地改过的保留）。
+- 自动刷新失败（只读盘等）或脚本被本地改动时进面板「需要你」，点「处理」即 `/hk-doctor --fix`；
+  `/hk-doctor` 的漂移检查同步区分「插件写入但落后」与「本地改过」，修复提示由「重跑 `/hk-init`」
+  改为 `/hk-doctor --fix`（先刷新脚本、再物化，原文件先备份）。
+
+- 模板**内置在插件里、不再物化进工作区**：新增 `.harness/scripts/template.py` 作为唯一取数入口
+  （内置模板 + `.harness/template-overrides/` 覆写，覆写优先），init 流程与 PM 契约改用它；
+  `harness_init.py` / `lib.py` 从 `.harness/local/template-roots.json` 解析内置根，`--detect`
+  不再依赖工作区副本。`.harness/templates/` 不再生成；老工作区遗留副本只在 `/hk-init`、
+  `/hk-doctor --fix` 时备份到 `.harness/local/backup/templates-*` 后清理，并从资产仓库摘除追踪
+  （`templates/` 加入 `.gitignore`）。`template-overrides/` 默认不建，确认要改模板后才落文件。
+- 实测这份工作区：52 个模板文件里 36 个与内置一致、6 个 `build.tmpl` 是旧版（缺 `install`/`lint`）、
+  10 个 `*-CLAUDE.tmpl` 已被淘汰，其中 22 个还提交在资产仓库里——现在仓库不再保存模板副本。
+- `/hk-init` 物化 scripts 改用同一套哈希记录：本地手改保留并提示，不再无条件覆盖。
+
+### Fixed
+
+- 升级后旧运行时脚本不刷新，看板行被写进遗留 `tasks/board.md`，与内核写的成员分片撞成
+  「看板重复归属」（`phm-fix-health-wave` 实测：工作区 `scripts/` 停留在 2026-11-17，
+  `update_board.py` 还是成员分片之前的版本，PM 写看板全部落到遗留看板）。
+- `/hk-doctor` 模板检查改为：遗留 `.harness/templates/` 副本提示清理、生效中的
+  `template-overrides/` 如实列出；不再要求工作区里有模板文件。
+- 初始化检测不依赖工作区模板副本：语言/框架仍按工程文件判定（`pom.xml` / `package.json` /
+  `Cargo.toml` / `go.mod`…），模板只决定用哪套脚手架。模板根改读本机记录
+  `.harness/local/template-roots.json`：记录缺失或插件目录已移动时，检测仍能判对类型、
+  但模板会回落 generic 并明确告警；`/hk-doctor` 新增「模板根」与「模板覆盖」检查
+  （`kit.sources[].template` 指向不存在的目录会点名），`--fix` 重建根记录。
+- 看板重复归属不再需要人手工删行：`update_board.py --repair` 支持跨看板合并（保留成员分片行，
+  用遗留行补齐 Profile/Apply/分支/续接提示，再删除遗留行），`/hk-doctor --fix` 一键完成；
+  提示条带「处理」按钮，同一分钟内的重复行优先展示成员分片（当前唯一写入目标）。
+
 ## [0.3.5] - 2026-11-29
 
 ### Added
@@ -526,6 +565,7 @@ First public release.
 - Screenshots of the war-room panel, the new-workspace wizard and the task dialog, rendered from a
   sample workspace; declared in `screenshots.json` for marketplace storefronts.
 
+[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.5...HEAD
 [0.3.5]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.5
 [0.3.4]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.4
 [0.3.3]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.3

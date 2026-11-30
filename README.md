@@ -218,7 +218,7 @@ synced). Every binding can set a reasoning effort and is not tied to one provide
 
 Every round settles specs and memory entries into the asset repository: this round's lessons, last
 month's specification. **The longer you use it, the thicker your assets, and the less each new task
-starts from zero.** Templates and rules live under `.harness/` too, ready to adapt and commit.
+starts from zero.** Rules live under `.harness/rules/` and can be adapted and committed. Templates are built into the plugin and are never copied into the workspace; when you really need to change one, place a same-named file under `.harness/template-overrides/` (committable and shared).
 
 ### Data and security
 

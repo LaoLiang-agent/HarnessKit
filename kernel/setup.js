@@ -2,8 +2,10 @@
 // 供 commands.js（CLI）与 panel.js（面板 HTTP 端点）共用；steer 编排留在 commands.js。
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { runGit } from './exec.js';
 import { readKit, writeKit, defaultKit, harnessDir, packDir, kitPath, migrateLegacyLocalState } from './paths.js';
+import { currentPluginVersion } from './update.js';
 
 export function guessRole(name) {
   if (/front|web|ui|next|react|vue|angular|svelte/i.test(name)) return 'frontend';
@@ -34,20 +36,274 @@ export function boardTemplate() {
   ].join('\n');
 }
 
-/** 升级兼容：只补包内缺失的运行时文件（scripts/templates），不覆盖、不跑迁移、不碰 git。
- *  任务创建前调用——老工作区升级插件后不会自动获得新脚本/模板，等到跑 /hk-init 往往已经晚了。 */
-export function ensurePackFiles(ws) {
-  const kit = readKit(ws);
-  if (!kit) return { added: [] };
-  const hd = harnessDir(ws);
-  const added = [];
-  for (const [sub, label] of [['scripts', 'scripts'], ['templates', 'templates']]) {
-    const src = path.join(packDir(kit), 'assets', sub);
-    if (!fs.existsSync(src)) continue;
-    const { added: n } = copyNew(src, path.join(hd, sub), false);
-    if (n > 0) added.push(`.harness/${label}（补 ${n} 个）`);
+// ------------------------------------------------- 运行时脚本对齐（按插件版本，升级后一次）
+// `.harness/scripts` 是「插件管理」的运行时（契约：勿手改、勿提交，`/hk-init` 每次刷新覆盖）。
+// 不刷新时旧脚本会按旧约定写文件：`update_board.py` 还是成员分片之前的版本时，PM 写看板会落进
+// 遗留 `tasks/board.md`，与内核写的成员分片撞成「看板重复归属」。
+// 但每次入口都做全量比对没必要——脚本只因「插件版本变化」或「文件缺失/被手改」漂移。所以：
+//   `.harness/local/packfiles.json` 记下最近一次对齐的插件版本与写入内容的哈希：
+//   版本一致  → 只补缺失文件（几次 existsSync），不做内容比对；
+//   版本变化 / 无记录 / --force → 全量对齐一次：有差异先把旧文件备份到 `local/backup/` 再覆盖，
+//   哈希对不上（本地改过）的保留、交给人决定。
+const PACK_INDEX = 'packfiles.json';
+
+let cachedPackVersion;
+/** 当前插件版本（读一次 package.json 并缓存）；null = 读不到，退回每次都对齐。 */
+function packVersion() {
+  if (cachedPackVersion === undefined) {
+    try { cachedPackVersion = currentPluginVersion(); } catch { cachedPackVersion = null; }
   }
-  return { added };
+  return cachedPackVersion;
+}
+
+function packIndexPath(hd) {
+  return path.join(hd, 'local', PACK_INDEX);
+}
+
+function sha256(text) {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+/** 上次对齐记录 `{ version, files }`；无记录返回 null（视为老工作区/首次）。 */
+function readPackIndex(hd) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(packIndexPath(hd), 'utf8'));
+    if (raw && typeof raw === 'object' && raw.files && typeof raw.files === 'object') return raw;
+  } catch { /* 缺失或损坏都按首次处理 */ }
+  return null;
+}
+
+function writePackIndex(hd, files, version, templatesSig = null) {
+  const file = packIndexPath(hd);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const payload = { version: version ?? null, templates: { sig: templatesSig ?? null }, files };
+  fs.writeFileSync(file, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+}
+
+/** 递归列出目录下文件（相对路径，排序稳定）。 */
+const GITIGNORE_LINES = {
+  'scripts/': '# pack 管理运行时（/hk-init 每次刷新，勿手改、勿提交）',
+  'templates/': '# 旧模板副本（模板已内置在插件里，勿提交；定制放 template-overrides/）',
+};
+
+/** 资产仓库 .gitignore 补齐生成物排除（scripts/ 运行时、templates/ 视图）；返回新增的条目。 */
+export function ensureHarnessGitignore(hd) {
+  const giPath = path.join(hd, '.gitignore');
+  if (!fs.existsSync(giPath)) return [];
+  const lines = fs.readFileSync(giPath, 'utf8').split('\n').map((l) => l.trim());
+  const added = [];
+  for (const [entry, comment] of Object.entries(GITIGNORE_LINES)) {
+    if (lines.includes(entry)) continue;
+    try {
+      fs.appendFileSync(giPath, `${comment}\n${entry}\n`, 'utf8');
+      added.push(entry);
+    } catch { /* 只读盘等：不阻断，doctor 会提示 */ }
+  }
+  return added;
+}
+
+function listFiles(dir, base = dir) {
+  const out = [];
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const abs = path.join(dir, e.name);
+    if (e.isDirectory()) out.push(...listFiles(abs, base));
+    else out.push(path.relative(base, abs));
+  }
+  return out.sort();
+}
+
+function backupStamp() {
+  const d = new Date();
+  const p2 = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+}
+
+/** 全量对齐 pack 管理的运行时脚本；返回 {added, updated, kept, backupDir}（路径相对工作区）。 */
+export function syncPackScripts(ws, kit = readKit(ws), { version = packVersion() } = {}) {
+  const out = { added: [], updated: [], kept: [], backupDir: null };
+  if (!kit) return out;
+  const hd = harnessDir(ws);
+  const src = path.join(packDir(kit), 'assets', 'scripts');
+  if (!fs.existsSync(src)) return out;
+  const index = readPackIndex(hd);
+  const next = { ...(index?.files ?? {}) };
+  let backup = null;
+  for (const rel of listFiles(src)) {
+    const key = `scripts/${rel}`;
+    const packText = fs.readFileSync(path.join(src, rel), 'utf8');
+    const packHash = sha256(packText);
+    const dst = path.join(hd, 'scripts', rel);
+    if (!fs.existsSync(dst)) {
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.writeFileSync(dst, packText, 'utf8');
+      out.added.push(key);
+      next[key] = packHash;
+      continue;
+    }
+    const text = fs.readFileSync(dst, 'utf8');
+    if (text === packText) { next[key] = packHash; continue; }
+    // 有差异：只覆盖「确定是我们写的」文件；本地改过的保留并上报，交给人决定
+    const ours = index === null || index.files[key] === sha256(text);
+    if (!ours) { out.kept.push(key); continue; }
+    if (!backup) {
+      backup = path.join(hd, 'local', 'backup', `scripts-${backupStamp()}`);
+      out.backupDir = path.relative(ws, backup);
+    }
+    const copy = path.join(backup, rel);
+    fs.mkdirSync(path.dirname(copy), { recursive: true });
+    fs.writeFileSync(copy, text, 'utf8');
+    fs.writeFileSync(dst, packText, 'utf8');
+    out.updated.push(key);
+    next[key] = packHash;
+  }
+  // 记录版本：下次同版本入口只补缺失，不再全量比对
+  writePackIndex(hd, next, version, index?.templates?.sig ?? null);
+  return out;
+}
+
+/** 同版本快路径：只补缺失的脚本文件（不比对内容、不写备份）。 */
+function fillMissingScripts(ws, kit, index) {
+  const out = { added: [], updated: [], kept: [], backupDir: null };
+  const hd = harnessDir(ws);
+  const src = path.join(packDir(kit), 'assets', 'scripts');
+  if (!fs.existsSync(src)) return out;
+  const next = { ...(index?.files ?? {}) };
+  let dirty = false;
+  for (const rel of listFiles(src)) {
+    const key = `scripts/${rel}`;
+    const dst = path.join(hd, 'scripts', rel);
+    if (fs.existsSync(dst)) continue;
+    const text = fs.readFileSync(path.join(src, rel), 'utf8');
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.writeFileSync(dst, text, 'utf8');
+    out.added.push(key);
+    next[key] = sha256(text);
+    dirty = true;
+  }
+  if (dirty) writePackIndex(hd, next, index?.version ?? packVersion(), index?.templates?.sig ?? null);
+  return out;
+}
+
+/** 只读体检：脚本是否落后于插件（doctor/面板用）。缺件与「插件所有但内容旧」都算落后。 */
+export function packScriptDrift(ws) {
+  const out = { total: 0, stale: [], local: [] };
+  const kit = readKit(ws);
+  if (!kit) return out;
+  const hd = harnessDir(ws);
+  const src = path.join(packDir(kit), 'assets', 'scripts');
+  if (!fs.existsSync(src)) return out;
+  const index = readPackIndex(hd);
+  for (const rel of listFiles(src)) {
+    out.total += 1;
+    const key = `scripts/${rel}`;
+    const packText = fs.readFileSync(path.join(src, rel), 'utf8');
+    const dst = path.join(hd, 'scripts', rel);
+    if (!fs.existsSync(dst)) { out.stale.push(rel); continue; }
+    const text = fs.readFileSync(dst, 'utf8');
+    if (text === packText) continue;
+    if (index === null || index.files[key] === sha256(text)) out.stale.push(rel);
+    else out.local.push(rel);
+  }
+  return out;
+}
+
+// --------------------------------------------------------- 模板：内置为准 + 可选覆写
+// 模板是插件的发布物，**不进工作区**（不再物化 `.harness/templates/`）。
+//   - 默认根：`<pack>/assets/templates`（随插件升级自动更新）
+//   - 覆写根：`.harness/template-overrides/`（默认不存在；用户明确要改模板、方案确认后才创建，同名文件优先）
+// 取数统一走 `.harness/scripts/template.py <rel>`（读同一份根记录）；agent 不拼路径、不拷贝模板。
+// 旧工作区遗留的物化副本只在 `/hk-init`、`/hk-doctor --fix` 时备份到 local/backup/ 后清理。
+export const TEMPLATE_OVERRIDES = 'template-overrides';
+
+export function overridesDir(ws) {
+  return path.join(harnessDir(ws), TEMPLATE_OVERRIDES);
+}
+
+/** 模板根：内置（插件）+ 覆写（工作区，可能不存在）。 */
+export function templateRoots(ws, kit = readKit(ws)) {
+  if (!kit) return { templates: null, overrides: overridesDir(ws) };
+  return { templates: path.join(packDir(kit), 'assets', 'templates'), overrides: overridesDir(ws) };
+}
+
+/** 写根记录 `.harness/local/template-roots.json`（`template.py` / `harness_init.py` 读它找模板）。 */
+export function syncTemplateRoots(ws, kit = readKit(ws)) {
+  if (!kit) return null;
+  const roots = templateRoots(ws, kit);
+  const file = path.join(harnessDir(ws), 'local', 'template-roots.json');
+  const payload = `${JSON.stringify(roots, null, 2)}\n`;
+  try {
+    if (!fs.existsSync(file) || fs.readFileSync(file, 'utf8') !== payload) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, payload, 'utf8');
+    }
+  } catch { /* 只读盘等：不阻断，doctor 会提示 */ }
+  return roots;
+}
+
+/** 遗留的物化模板（`.harness/templates/` 下的文件，相对路径）。 */
+export function materializedTemplates(ws) {
+  const dir = path.join(harnessDir(ws), 'templates');
+  if (!fs.existsSync(dir)) return [];
+  try { return listFiles(dir); } catch { return []; }
+}
+
+/** 清理遗留物化副本：备份到 `local/backup/templates-<ts>/` 后删除（/hk-init、/hk-doctor --fix 调用）。 */
+export function cleanupMaterializedTemplates(ws) {
+  const dir = path.join(harnessDir(ws), 'templates');
+  const files = materializedTemplates(ws);
+  if (files.length === 0) {
+    if (fs.existsSync(dir)) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } }
+    return { removed: 0, backupDir: null };
+  }
+  const backup = path.join(harnessDir(ws), 'local', 'backup', `templates-${backupStamp()}`);
+  for (const rel of files) {
+    const dst = path.join(backup, rel);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(path.join(dir, rel), dst);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+  return { removed: files.length, backupDir: path.relative(ws, backup) };
+}
+
+/** 模板目录是否有根模板（内置或覆写）——kit.sources[].template 覆盖是否有效。 */
+export function templateDirReady(ws, kit, dir) {
+  if (!kit) return false;
+  const roots = [overridesDir(ws), path.join(packDir(kit), 'assets', 'templates')];
+  const names = ['root-AGENTS.tmpl', 'root-CLAUDE.tmpl'];
+  return roots.some((root) => names.some((name) => fs.existsSync(path.join(root, dir, name))));
+}
+
+/** 模板根记录是否可用（缺失/指向失效 = 检测会回落 generic）。 */
+export function templateRootsOk(ws, kit = readKit(ws)) {
+  if (!kit) return false;
+  let recorded = null;
+  try {
+    recorded = JSON.parse(fs.readFileSync(path.join(harnessDir(ws), 'local', 'template-roots.json'), 'utf8'));
+  } catch { return false; }
+  const roots = templateRoots(ws, kit);
+  return !!recorded?.templates && recorded.templates === roots.templates && fs.existsSync(roots.templates);
+}
+
+/** 生效中的项目覆写（`template-overrides/` 下的文件）。 */
+export function templateOverrides(ws) {
+  const dir = overridesDir(ws);
+  if (!fs.existsSync(dir)) return [];
+  return listFiles(dir).filter((rel) => rel !== 'README.md');
+}
+
+/** 升级兼容（唯一入口）：按插件版本对齐 `.harness/scripts`（模板不物化，只写根记录）。
+ *  同版本 → 只补缺失文件（快路径）；版本变化 / 无记录 / force → 全量对齐一次。 */
+export function ensurePackFiles(ws, { force = false } = {}) {
+  const kit = readKit(ws);
+  if (!kit) return { added: [], updated: [], kept: [], backupDir: null, aligned: false };
+  const hd = harnessDir(ws);
+  const version = packVersion();
+  const index = readPackIndex(hd);
+  const aligned = force || !version || !index || index.version !== version;
+  const synced = aligned ? syncPackScripts(ws, kit, { version }) : fillMissingScripts(ws, kit, index);
+  syncTemplateRoots(ws, kit); // template.py / harness_init.py 靠它找内置模板
+  ensureHarnessGitignore(hd);
+  return { ...synced, aligned };
 }
 
 /** Recursively copy pack files. Default never overwrites; managed=true refreshes differing files (pack 管理运行时). */
@@ -581,7 +837,7 @@ export async function runInit(ws, { assets, branch, sources = [], onProgress } =
   }
 
   // 1. .harness skeleton (idempotent)
-  for (const dir of ['deliverables/_archive', 'specs', 'memory/entries', 'tasks', 'codebase-guide', 'agents', 'flows', 'templates', 'rules']) {
+  for (const dir of ['deliverables/_archive', 'specs', 'memory/entries', 'tasks', 'codebase-guide', 'agents', 'flows', 'rules']) {
     const abs = path.join(hd, dir);
     if (!fs.existsSync(abs)) {
       fs.mkdirSync(abs, { recursive: true });
@@ -714,7 +970,7 @@ export async function runInit(ws, { assets, branch, sources = [], onProgress } =
       '',
     ].join('\n')],
     // transient logs + pack 管理运行时 stay out of the assets repo (independent-repo layout)
-    ['.gitignore', '.logs/**/*\n!.logs/**/\n!.logs/**/.gitkeep\n# pack 管理运行时（/hk-init 每次刷新，勿手改、勿提交）\nscripts/\n# 本机状态（机器本地，不共享、勿提交）\nlocal/\n'],
+    ['.gitignore', '.logs/**/*\n!.logs/**/\n!.logs/**/.gitkeep\n# pack 管理运行时（/hk-init 每次刷新，勿手改、勿提交）\nscripts/\n# 旧模板副本（模板已内置在插件里，勿提交；定制放 template-overrides/）\ntemplates/\n# 本机状态（机器本地，不共享、勿提交）\nlocal/\n'],
   ]) {
     const abs = path.join(hd, file);
     if (!fs.existsSync(abs)) {
@@ -723,10 +979,9 @@ export async function runInit(ws, { assets, branch, sources = [], onProgress } =
     } else kept.push(`.harness/${file}`);
   }
   // 存量 .gitignore 补 scripts/ 排除（scripts 是 pack 管理运行时，不入资产仓库，§7 资产分层）
-  const giPath = path.join(hd, '.gitignore');
-  if (fs.existsSync(giPath) && !fs.readFileSync(giPath, 'utf8').split('\n').some((l) => l.trim() === 'scripts/')) {
-    fs.appendFileSync(giPath, '# pack 管理运行时（/hk-init 每次刷新，勿手改、勿提交）\nscripts/\n', 'utf8');
-    created.push('.harness/.gitignore（追加 scripts/ 排除）');
+  {
+    const added = ensureHarnessGitignore(hd);
+    if (added.length > 0) created.push(`.harness/.gitignore（追加 ${added.join('、')} 排除）`);
   }
   // 存量迁移：旧 .harness/config.json（apply-mode / mainline-branch）并入 kit.json 并删除
   // （2026-11-18：流程配置统一收进 kit.json，由面板设置页管理；旧文件只做一次性迁移）
@@ -751,6 +1006,7 @@ export async function runInit(ws, { assets, branch, sources = [], onProgress } =
   // 存量迁移：本机状态统一到 .harness/local/（旧 tasks/*.json 自动搬移），整目录不进资产库
   migrateLegacyLocalState(ws);
   const LOCAL_STATE = ['local/'];
+  const giPath = path.join(hd, '.gitignore');
   if (fs.existsSync(giPath)) {
     const cur = fs.readFileSync(giPath, 'utf8');
     const missing = LOCAL_STATE.filter((e) => !cur.split('\n').some((l) => l.trim() === e));
@@ -881,13 +1137,15 @@ export async function runInit(ws, { assets, branch, sources = [], onProgress } =
   }
   if (sources.length > 0) kit = readKit(ws) ?? kit;
 
-  // 迁移：scripts/ 曾入库的仓库摘除追踪（本地文件保留；摘除结果随下次 /hk-sync 推送生效）
+  // 迁移：pack 生成物（scripts / templates）曾入库的仓库摘除追踪（本地文件保留；随下次 /hk-sync 生效）
   if (fs.existsSync(gitDir)) {
-    const tracked = await runGit(['ls-files', 'scripts'], { cwd: hd });
-    if (tracked.code === 0 && tracked.stdout.trim()) {
-      const rm = await runGit(['rm', '-r', '--cached', '-q', 'scripts'], { cwd: hd });
-      if (rm.code === 0) created.push('scripts/ 已从资产仓库摘除追踪（本地文件保留，随 /hk-sync 生效）');
-      else warnings.push(`scripts/ 摘除追踪失败（exit ${rm.code}）：${(rm.stderr || rm.stdout).trim()} —— 可手工 cd .harness && git rm -r --cached scripts`);
+    for (const dir of ['scripts', 'templates']) {
+      const tracked = await runGit(['ls-files', dir], { cwd: hd });
+      if (tracked.code === 0 && tracked.stdout.trim()) {
+        const rm = await runGit(['rm', '-r', '--cached', '-q', dir], { cwd: hd });
+        if (rm.code === 0) created.push(`${dir}/ 已从资产仓库摘除追踪（本地文件保留，随 /hk-sync 生效）`);
+        else warnings.push(`${dir}/ 摘除追踪失败（exit ${rm.code}）：${(rm.stderr || rm.stdout).trim()} —— 可手工 cd .harness && git rm -r --cached ${dir}`);
+      }
     }
   }
 
@@ -910,18 +1168,23 @@ export async function runInit(ws, { assets, branch, sources = [], onProgress } =
   }
 
   // 4. materialize init assets from the pack — scripts 是 pack 管理运行时（不入库，每次刷新覆盖）；
-  //    templates 是播种资产（项目可裁剪，create-only 不覆盖）
-  for (const [srcDir, dstDir, label, managed] of [
-    [path.join(packDir(kit), 'assets', 'scripts'), path.join(hd, 'scripts'), 'scripts', true],
-    [path.join(packDir(kit), 'assets', 'templates'), path.join(hd, 'templates'), 'templates', false],
-  ]) {
-    if (!fs.existsSync(srcDir)) continue;
-    const { added, existed, updated } = copyNew(srcDir, dstDir, managed);
-    if (managed) {
-      if (added > 0 || updated > 0) created.push(`.harness/${label}/（pack 刷新：新增 ${added}、更新 ${updated}${existed ? `、未变 ${existed}` : ''}）`);
-      else kept.push(`.harness/${label}/（${existed} 个文件与 pack 一致）`);
-    } else if (added > 0) created.push(`.harness/${label}/（物化 ${added} 个文件${existed ? `，保留已有 ${existed} 个` : ''}）`);
-    else if (existed > 0) kept.push(`.harness/${label}/（${existed} 个文件已存在，未改动）`);
+  //    templates 是生成视图（内置模板 + template-overrides 覆写，不入库、整体重生成）
+  {
+    const synced = syncPackScripts(ws, kit);
+    if (synced.added.length + synced.updated.length > 0) {
+      created.push(`.harness/scripts/（pack 刷新：新增 ${synced.added.length}、更新 ${synced.updated.length}${synced.backupDir ? `；旧文件备份 ${synced.backupDir}` : ''}）`);
+    } else if (synced.kept.length > 0) {
+      kept.push(`.harness/scripts/（${synced.kept.length} 个有本地改动，保留未覆盖）`);
+    } else {
+      kept.push('.harness/scripts/（与 pack 一致）');
+    }
+  }
+  syncTemplateRoots(ws, kit);
+  {
+    // 模板内置在插件里，不再物化；老工作区的遗留副本备份后清理
+    const cleaned = cleanupMaterializedTemplates(ws);
+    if (cleaned.removed > 0) created.push(`.harness/templates/（旧物化副本 ${cleaned.removed} 个已备份到 ${cleaned.backupDir} 并删除；模板改用插件内置）`);
+    else kept.push('.harness/templates/（未物化：模板由插件内置提供）');
   }
 
   // 4b. 空远端接管收尾：骨架 + 物化完成后整体首次提交并 push -u

@@ -100,6 +100,61 @@ export function readCompactionRecord(ws, task) {
   } catch { return null; }
 }
 
+/**
+ * 记下「最近一次压缩检查」的原因与数字（本机、不入库、不含消息正文/会话 id）。
+ * 压缩失败此前是静默的（2026-11-30 实测：任务跑完 0 次压缩，没人发现），
+ * 这里让「检查过但没压」可观测：/hk-doctor 与面板读取 lastAttempt。
+ */
+export function recordCompactionAttempt(ws, task, attempt) {
+  if (!ws || !task) return;
+  try {
+    const file = localStatePath(ws, RECORD_FILE);
+    let data = {};
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (parsed && typeof parsed === 'object') data = parsed;
+    } catch { /* 坏文件按空处理 */ }
+    const prev = data[task] && typeof data[task] === 'object' ? data[task] : {};
+    data[task] = {
+      ...prev,
+      lastAttempt: {
+        kind: attempt.kind,
+        reason: attempt.reason,
+        ...(Number.isFinite(attempt.before) ? { before: attempt.before } : {}),
+        ...(Number.isFinite(attempt.budget) ? { budget: attempt.budget } : {}),
+        ...(Number.isFinite(attempt.folded) ? { folded: attempt.folded } : {}),
+        at: new Date().toISOString(),
+      },
+    };
+    fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  } catch { /* 记录失败不影响压缩本身 */ }
+}
+
+/** 由会话 id 反查任务名（只认本工作区 sessions.json 的绑定；查不到不记）。 */
+function taskOfSession(ws, sessionId) {
+  if (typeof sessionId !== 'string' || sessionId === '') return null;
+  try {
+    for (const [task, v] of Object.entries(readTaskSessions(ws) ?? {})) {
+      if (v?.sessionId === sessionId) return task;
+    }
+  } catch { /* 读不到绑定就不记 */ }
+  return null;
+}
+
+/**
+ * 解析可用的 Agent：`agent/pre-step` 的契约只保证 `{ id }`（类型声明就是
+ * `interface Agent { readonly id: SessionId }`），会话必须从事先注册的 Agent 取。
+ * 直接拿 payload.agent 调压缩会读不到 `.session`，整条轮首压缩就是死代码
+ * （2026-11-30 实测：PM 上下文 406K / 预算 209K，仍未压缩一次）。
+ */
+export function resolveLiveAgent(ctx, agent) {
+  if (agent?.session) return agent;
+  const id = agent?.id;
+  if (typeof id !== 'string' || id === '') return null;
+  const live = ctx?.get?.('agents')?.get?.(id);
+  return live?.session ? live : null;
+}
+
 function writeCompactionRecord(ws, task, entry) {
   try {
     const file = localStatePath(ws, RECORD_FILE);
@@ -113,8 +168,15 @@ function writeCompactionRecord(ws, task, entry) {
     history.push(entry);
     const count = (Number(prev.count) || 0) + 1;
     const totalFolded = (Number(prev.totalFolded) || 0) + (Number(entry.folded) || 0);
-    // 顶层字段保持「最近一次」，便于旧版本读取；history/count/totalFolded 是新增口径
-    data[task] = { ...entry, count, totalFolded, history };
+    // 顶层字段保持「最近一次」，便于旧版本读取；history/count/totalFolded 是新增口径。
+    // lastAttempt 是独立的检查记录（可能晚于最近一次成功压缩），不能被覆盖掉。
+    data[task] = {
+      ...(prev.lastAttempt === undefined ? {} : { lastAttempt: prev.lastAttempt }),
+      ...entry,
+      count,
+      totalFolded,
+      history,
+    };
     fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
   } catch { /* 记录失败不影响压缩本身 */ }
 }
@@ -191,7 +253,11 @@ export async function compactIdleSessions({
       attempts.set(key, now);
       try {
         const result = await compaction.compactNow(owner.agent, new AbortController().signal);
-        if (!result) continue; // 没有可安全折叠的区间（历史太短/已压过）
+        if (!result) {
+          // 没有可安全折叠的区间（历史太短/已压过）：记下来，避免「0 次压缩」无声
+          recordCompactionAttempt(ws, owner.task, { kind: 'idle', reason: 'no-range', before, budget });
+          continue;
+        }
         const entry = {
           at: new Date(now).toISOString(),
           before,
@@ -199,12 +265,17 @@ export async function compactIdleSessions({
           root: owner.root,
         };
         writeCompactionRecord(ws, owner.task, entry);
+        recordCompactionAttempt(ws, owner.task, {
+          kind: 'idle', reason: 'compacted', before, budget, folded: entry.folded,
+        });
         done.push({ ws, task: owner.task, ...entry });
         logger?.info?.(`harness-kit 上下文压缩：${owner.task}${owner.root ? '' : '（Worker 会话）'} 折叠 ${entry.folded} tokens（压缩前 ${before}，预算 ${budget}）`);
       } catch (cause) {
         const message = String(cause?.message ?? cause);
         // 轮次进行中（agent 非空闲）是常态：等下一个间隙，不告警
-        if (!/already has active work|busy|idle/i.test(message)) {
+        const busy = /already has active work|busy|idle/i.test(message);
+        recordCompactionAttempt(ws, owner.task, { kind: 'idle', reason: busy ? 'busy' : 'error', before, budget });
+        if (!busy) {
           logger?.warn?.(`harness-kit 上下文压缩失败：${owner.task} → ${message}`);
         }
       }
@@ -242,31 +313,43 @@ export function selectTurnStartRange(session) {
  * 这是空闲看门狗的唯一补充——`compactNow` 要求 agent 空闲，这里 agent 正在起轮，
  * 只能用 `compactRegion` 自己选区间。任何失败都吞掉，绝不阻塞本轮。
  * 默认关闭：工作区设置 `{ "turnStartCompact": true }` 才启用。
+ * `agent` 允许只带 id（`agent/pre-step` 的契约就是如此），内部会从 agents 注册表解析。
  */
 export async function compactAtTurnStart({ ctx, agent, logger, ws } = {}) {
+  let dir = typeof ws === 'string' && ws !== '' ? ws : null;
+  let task = null;
+  const note = (reason, extra = {}) => recordCompactionAttempt(dir, task, { kind: 'turn-start', reason, ...extra });
   try {
-    const session = agent?.session;
+    // 关键：payload.agent 的契约只有 { id }，必须换成注册表里的完整 Agent，
+    // 否则读不到 session（曾经因此整条路径静默失效）。
+    const live = resolveLiveAgent(ctx, agent);
+    const session = live?.session;
     if (!session) return null;
-    const dir = ws ?? (typeof session.header?.cwd === 'string' ? session.header.cwd : null);
+    dir = dir ?? (typeof session.header?.cwd === 'string' ? session.header.cwd : null);
     if (!dir || !fs.existsSync(path.join(harnessDir(dir), 'kit.json'))) return null;
+    task = taskOfSession(dir, session.id);
     const settings = readContextSettings(dir);
     if (settings.turnStartCompact !== true) return null;
     const kit = readKit(dir);
-    if (!autoCompactEnabled(kit, settings)) return null;
+    if (!autoCompactEnabled(kit, settings)) { note('auto-off'); return null; }
     const compaction = ctx?.get?.('compaction');
     const meter = ctx?.get?.('tokenMeter');
-    if (!compaction || !meter) return null;
+    if (!compaction || !meter) { note('service-missing'); return null; }
     let pressure = null;
-    try { pressure = meter.contextPressure(session); } catch { return null; }
+    try { pressure = meter.contextPressure(session); } catch { note('pressure-error'); return null; }
     const before = Number(pressure?.pressureTokens);
+    if (!Number.isFinite(before)) { note('no-pressure'); return null; }
     const budget = readContextBudget(kit, Number(pressure?.contextWindow), settings);
-    if (!budget || !Number.isFinite(before) || before <= budget) return null;
+    if (!budget || before <= budget) { note('below-budget', { before, budget }); return null; }
     const range = selectTurnStartRange(session);
-    if (!range) return null;
-    const result = await compaction.compactRegion(range.start, range.end, agent, new AbortController().signal);
-    logger?.info?.(`harness-kit 轮首压缩：折叠 ${result?.shadowedTokenCount ?? 0} tokens（压缩前 ${before}，预算 ${budget}）`);
+    if (!range) { note('no-range', { before, budget }); return null; }
+    const result = await compaction.compactRegion(range.start, range.end, live, new AbortController().signal);
+    const folded = Number(result?.shadowedTokenCount) || 0;
+    note('compacted', { before, budget, folded });
+    logger?.info?.(`harness-kit 轮首压缩：折叠 ${folded} tokens（压缩前 ${before}，预算 ${budget}）`);
     return result ?? null;
   } catch (cause) {
+    note('error');
     logger?.warn?.(`harness-kit 轮首压缩跳过：${cause?.message ?? cause}`);
     return null;
   }

@@ -15,13 +15,14 @@
 // 纯函数（parseBoard / taskProgress / nextAction / laneOf / parseClaims /
 // attentionItems / parseGitLog / updateKit）与 HTTP 接线分离，供 sim 测试。
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { harnessDir, readKit, writeKit, defaultKit } from './paths.js';
 import { loadFlow } from './flows.js';
 import { runGit } from './exec.js';
 import { checkEnvironment } from './env.js';
 import { assetsLayout, syncAssets, previewSync, pullAssets } from './sync.js';
-import { runInit, formatInitReport, inspectDir } from './setup.js';
+import { runInit, formatInitReport, inspectDir, ensurePackFiles, packScriptDrift } from './setup.js';
 import { readTaskSessions, recordTaskSession } from './bindings.js';
 import { scanAutoAdvance, markAdvanceFired } from './advance.js';
 import { listRoles } from './roles.js';
@@ -253,11 +254,31 @@ export function initGaps(ws, kit) {
 /**
  * 「需要你」注意力项（M4b）：审批/待归档/同步阻塞·落后/初始化缺口。
  * 返回 [{level: block|warn, kind, task?, text, line?, jump?}]，block 在前。
+ *
+ * viewer（本机成员）参与任务级过滤：审批/阶段阻塞/待归档/链越序都只能在
+ * 归属人的会话与本机上处理（审批在归属人的运行会话里回答；归档要读本机
+ * 会话绑定与 worktree 台账），其他成员看到也处理不了，只会形成噪声
+ * （2026-11-30 反馈：A 成员的任务提醒全队可见）。归属判定两级：
+ * 任务在成员分片（ownerSlug）→ 只有该成员可见；任务在遗留看板但有
+ * claims.json 认领记录（claimBy，git user.name 体系）→ 只对身份匹配者
+ * （viewer.identities：成员 slug/display + 本机用户名，大小写不敏感）可见；
+ * 既无分片又无认领 → 全员可见；未设成员名的单机模式不过滤。
+ * 同步/初始化/TE/决策点等工作区级或本机台账级项不受过滤影响。
  */
-export function attentionItems(tasks, sync, gaps = [], staleSlots = [], teEnv = null, decisions = {}, archivedLedger = [], finalize = {}) {
+export function attentionItems(tasks, sync, gaps = [], staleSlots = [], teEnv = null, decisions = {}, archivedLedger = [], finalize = {}, viewer = null) {
   const items = [];
+  const identities = viewer
+    ? new Set((viewer.identities ?? [viewer.slug, viewer.display]).filter(Boolean).map((s) => String(s).toLowerCase()))
+    : null;
+  const visible = (t) => {
+    if (!identities) return true;
+    if (t.ownerSlug) return t.ownerSlug === viewer.slug;
+    if (t.claimBy) return identities.has(String(t.claimBy).toLowerCase());
+    return true;
+  };
   for (const t of tasks) {
     if (t.status === 'DONE') continue;
+    if (!visible(t)) continue;
     if (t.progress?.pendingApproval) {
       items.push({ level: 'block', kind: 'approval', task: t.task, text: `${t.task} · ${t.progress.pendingApproval} 等待人工审批`, jump: true });
     }
@@ -276,7 +297,7 @@ export function attentionItems(tasks, sync, gaps = [], staleSlots = [], teEnv = 
     .filter(([, d]) => d?.code === 'archive-conflict')
     .map(([task]) => task));
   for (const t of tasks) {
-    if (t.status === 'AWAITING_ARCHIVE' && !archiveConflictTasks.has(t.task)) {
+    if (t.status === 'AWAITING_ARCHIVE' && visible(t) && !archiveConflictTasks.has(t.task)) {
       items.push({ level: 'warn', kind: 'archive', task: t.task, text: `${t.task} · 已完成待归档`, line: `/hk-archive ${t.task}` });
     }
   }
@@ -289,7 +310,7 @@ export function attentionItems(tasks, sync, gaps = [], staleSlots = [], teEnv = 
     });
   }
   for (const t of tasks) {
-    if (t.status !== 'DONE' && t.progress?.outOfOrder) {
+    if (t.status !== 'DONE' && visible(t) && t.progress?.outOfOrder) {
       items.push({ level: 'warn', kind: 'chain-out-of-order', task: t.task, text: `${t.task} · 看板链越序：当前阶段之前还有未完成阶段（应补 ✅ 或 —）`, jump: true });
     }
   }
@@ -443,6 +464,33 @@ export function updateKit(ws, patch) {
   return { ok: true, kit };
 }
 
+// 运行时脚本自愈与体检缓存：自愈按插件版本执行（同版本只做 existsSync 级别的补齐，
+// 见 kernel/setup.js ensurePackFiles），面板 30s 最多碰一次；
+// 漂移体检要读全部脚本内容，按 5 分钟缓存，全量对齐后立即失效。
+const packDriftCache = new Map();
+const packHealAt = new Map();
+
+function scriptDrift(ws) {
+  const hit = packDriftCache.get(ws);
+  if (hit && Date.now() - hit.at < 300_000) return hit;
+  const v = { at: Date.now(), ...packScriptDrift(ws) };
+  packDriftCache.set(ws, v);
+  return v;
+}
+
+/** 面板轮询触发的自愈：按插件版本执行一次（同版本只补缺失文件，O(1) 检查），
+ *  不要求人去跑 /hk-doctor --fix；自动刷新失败（只读盘等）留给注意力项点名。 */
+function healRuntimeScripts(ws) {
+  const now = Date.now();
+  if (now - (packHealAt.get(ws) ?? 0) < 30_000) return null;
+  packHealAt.set(ws, now);
+  try {
+    const r = ensurePackFiles(ws);
+    if (r.aligned) packDriftCache.delete(ws); // 刚全量对齐：下次体检重算
+    return r;
+  } catch { return null; }
+}
+
 /** 汇总一个工作区的面板状态；无 .harness 返回 null。 */
 export function workspaceState(ws, { sync = null } = {}) {
   if (!fs.existsSync(harnessDir(ws))) return null;
@@ -458,6 +506,9 @@ export function workspaceState(ws, { sync = null } = {}) {
       if (a.status === 'DONE' && b.status !== 'DONE') return a;
       if (b.status === 'DONE' && a.status !== 'DONE') return b;
     }
+    // 同一分钟：成员分片是当前唯一写入目标，遗留 board.md 只作历史
+    if (a.ownerSlug && !b.ownerSlug) return a;
+    if (!a.ownerSlug && b.ownerSlug) return b;
     return a;
   };
   const merged = { headers: [], rows: [] };
@@ -469,8 +520,13 @@ export function workspaceState(ws, { sync = null } = {}) {
       const existing = merged.rows.find((x) => x.task === row.task);
       if (!existing) merged.rows.push({ ...row, ownerSlug: src.slug, sourceFile: src.file });
       else {
-        duplicates.push({ task: row.task, kept: existing.sourceFile, dropped: src.file });
         const keep = chooseRow(existing, { ...row, ownerSlug: src.slug, sourceFile: src.file });
+        const keptFile = keep.sourceFile ?? existing.sourceFile;
+        duplicates.push({
+          task: row.task,
+          kept: path.relative(ws, keptFile),
+          dropped: path.relative(ws, keptFile === existing.sourceFile ? src.file : existing.sourceFile),
+        });
         if (keep !== existing) Object.assign(existing, keep);
         else if (!existing.ownerSlug && src.slug) existing.ownerSlug = src.slug;
       }
@@ -521,6 +577,8 @@ export function workspaceState(ws, { sync = null } = {}) {
       action: nextAction(row, progress),
       lane: laneOf(row, progress),
       claimer: displayFor(row) ?? claimFor(row.task)?.by ?? null,
+      // 认领人原始标识（git user.name 体系，可能与成员 slug 不同）：供注意力归属过滤兜底
+      claimBy: claimFor(row.task)?.by ?? null,
       member: member && row.ownerSlug === member.slug ? member.display : null,
       ownerDisplay: displayFor(row),
       sessionId: taskSessions[row.task]?.sessionId ?? null,
@@ -571,9 +629,30 @@ export function workspaceState(ws, { sync = null } = {}) {
     claimCandidates,
     boardDuplicates: duplicates,
     attention: (() => {
-      const items = attentionItems(tasks, sync, gapItems.map((g) => g.label), staleSlots, ledgerTe, readDecisions(ws), archivedLedger, finalize.tasks ?? {});
+      // 认领记录写的是 git user.name（如 leo/liangjingjie），与成员 slug 可能不同名；
+      // 并入本机用户名做宽松匹配，保证「认领人本机一定看得到、他人看不到」。
+      const viewer = member
+        ? { ...member, identities: [member.slug, member.display, os.userInfo()?.username].filter(Boolean) }
+        : null;
+      const items = attentionItems(tasks, sync, gapItems.map((g) => g.label), staleSlots, ledgerTe, readDecisions(ws), archivedLedger, finalize.tasks ?? {}, viewer);
       for (const d of duplicates.slice(0, 5)) {
-        items.push({ level: 'warn', kind: 'board-duplicate', task: d.task, text: `${d.task} · 看板重复归属：同时出现在 ${d.kept} 与 ${d.dropped}，已按较新/DONE 优先展示一条；请人工删除多余行` });
+        items.push({ level: 'warn', kind: 'board-duplicate', task: d.task, line: '/hk-doctor --fix', text: `${d.task} · 看板重复归属：同时出现在 ${d.kept} 与 ${d.dropped}，已按较新/DONE 优先展示一条；点「处理」自动合并到成员分片并删除多余行（旧版看板脚本会把行写进遗留 board.md）` });
+      }
+      // 运行时脚本：落后（自动刷新没成功才残留）与本地改动（不覆盖，需人裁决）
+      if (kit && fs.existsSync(path.join(harnessDir(ws), 'scripts'))) {
+        const drift = scriptDrift(ws);
+        if (drift.stale.length > 0) {
+          items.push({
+            level: 'warn', kind: 'scripts-stale', line: '/hk-doctor --fix',
+            text: `运行时脚本落后插件 ${drift.stale.length} 个（${drift.stale.slice(0, 3).join('、')}${drift.stale.length > 3 ? ' 等' : ''}）：旧脚本会按旧约定写文件（看板分片/探针/校验）→ 点「处理」刷新，面板每 30s 自动重试`,
+          });
+        }
+        if (drift.local.length > 0) {
+          items.push({
+            level: 'warn', kind: 'scripts-local', line: '/hk-doctor --fix',
+            text: `运行时脚本有本地改动、不随插件更新：${drift.local.slice(0, 3).join('、')}${drift.local.length > 3 ? ' 等' : ''} → 确认后点「处理」覆盖（先备份到 .harness/local/backup/），或恢复原文件`,
+          });
+        }
       }
       // 初始化失败 → block 级常驻提示（页面重开仍可见；成功后自动消失）
       const initJob = initProgress.get(ws);
@@ -1002,6 +1081,8 @@ export function registerPanelApi(ctx) {
           if (!fs.existsSync(harnessDir(w.path))) continue;
           // 只有真正初始化过 Harness 的工作区才进面板；仅因 IM 配置等产生的 .harness/ 不算
           if (!fs.existsSync(path.join(harnessDir(w.path), 'kit.json'))) continue;
+          // 运行时脚本自愈：面板轮询即触发（30s 节流；有差异才写、旧文件先备份、本地改过的保留）
+          healRuntimeScripts(w.path);
           // 同步健康走缓存：命中立即返回，未命中后台刷新本轮先给旧值/空
           const sync = syncHealth(w.path);
           const state = workspaceState(w.path, { sync });

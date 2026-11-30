@@ -66,7 +66,7 @@ Project Manager（当前会话 Lead，编排与看板）、Business Analyst（`r
 
 ## 资产沉淀
 
-`.harness/` 是资产仓库的工作副本：`kit.json`、`deliverables/`、`specs/`、`memory/`、`tasks/`（看板与共享认领）、`local/`（本机状态）、项目级 `agents/ flows/`。每跑完一轮，规格与踩坑记忆都会沉淀下来；一个人用尤其明显：用得越久，资产越厚，下一次从零解释的成本越低。模板和规则也在 `.harness/` 里，可按团队习惯改写并提交。升级插件后，创建任务前会自动补齐缺失的 `.harness/scripts` 与 `templates`（不覆盖已有文件）；需要显式刷新运行时脚本时仍用 `/hk-init` 或 `/hk-doctor --fix`。
+`.harness/` 是资产仓库的工作副本：`kit.json`、`deliverables/`、`specs/`、`memory/`、`tasks/`（看板与共享认领）、`local/`（本机状态）、项目级 `agents/ flows/`。每跑完一轮，规格与踩坑记忆都会沉淀下来；一个人用尤其明显：用得越久，资产越厚，下一次从零解释的成本越低。规则在 `.harness/rules/`，可按团队习惯改写并提交。模板**内置在插件里**，不复制进工作区：init 与各角色用 `python3 .harness/scripts/template.py <相对路径>` 取内容；只有确认要改某个模板时，才在 `.harness/template-overrides/` 放同名文件覆盖（默认不建该目录，可提交共享）。升级插件后，`.harness/scripts` 会按插件版本对齐一次，不需要人跑命令：会话第一步前、面板轮询、创建任务前三个入口只检查工作区记录的插件版本（`.harness/local/packfiles.json`），版本没变就只补被删的脚本；版本变化才全量对齐，只覆盖插件写入且未被本地改过的文件，覆盖前备份到 `.harness/local/backup/`。老工作区遗留的 `.harness/templates/` 物化副本会在 `/hk-init`、`/hk-doctor --fix` 时备份到 `.harness/local/backup/` 后清理。初始化检测的前后端判定只看工程文件（构建文件、依赖清单），与模板是否在工作区无关；模板只决定生成文档用哪套脚手架。旧脚本会按旧约定写文件（例如成员分片之前的 `update_board.py` 会把看板行写进遗留 `board.md`，面板因此报「看板重复归属」）；本地改过的脚本不覆盖，只在面板「需要你」里点名（点「处理」即 `/hk-doctor --fix`）。
 
 `.harness/local/` 存放会话绑定、worktree 台账、决策点、TE 租约、本机配置确认和 Worker 模型本机覆盖（`models.json`）等本机状态，整体被 `.gitignore` 排除；旧 `tasks/*.json` 会在首次读取或 `/hk init` 时自动迁移。团队默认模型映射仍在 `kit.json`，本机覆盖优先且不共享。
 

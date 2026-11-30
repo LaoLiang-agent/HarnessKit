@@ -29,7 +29,7 @@ stages:
     actor: PM
     do:
       - build.json 是纯模板拷贝，不需要 AI 分析代码，PM 直接用 bash 完成
-      - status MISSING → 将 .harness/templates/<模板目录>/build.tmpl 内容整体写入 <子工程>/.harness/build.json
+      - status MISSING → 运行 `python3 .harness/scripts/template.py <模板目录>/build.tmpl`，把输出内容整体写入 <子工程>/.harness/build.json（模板内置在插件里，不要拷贝进工作区）
       - status EXISTS 且 missing_keys 非空 → 只补缺失键，绝不覆盖已有值（已有值是工程事实）；用 python3 -c 读两侧 JSON 取差集追加
       - build.json 非法 JSON → 停下报给人，不要当空配置继续
       - 本阶段不写推断命令；install / compile / test / lint 的统一确认在下一阶段完成
@@ -62,14 +62,14 @@ stages:
     actor: PM
     do:
       - 仅对 plan.root_files 中存在 docs/CODE_STANDARDS.md 的子工程（standard/full）执行；minimal 档跳过并在汇报中注明
-      - 对每个目标子工程派发一个 subagent：自包含 prompt = 模板 .harness/templates/<模板目录>/CODE_STANDARDS.tmpl 全文 + 目标代码目录路径 + 输出路径 <子工程>/docs/CODE_STANDARDS.md
+      - 对每个目标子工程派发一个 subagent：自包含 prompt = `python3 .harness/scripts/template.py <模板目录>/CODE_STANDARDS.tmpl` 的输出全文 + 目标代码目录路径 + 输出路径 <子工程>/docs/CODE_STANDARDS.md
       - subagent 读代码后按模板章节据实生成，写盘后返回；等待返回再发下一个（串行，1-2 个很快）
       - 模板要求「只归纳可证实事实 + 与全局红线冲突标待整改」；不得把现有反模式写成推荐规范
       - 必须在 build.json 之后、root AGENTS.md 之前完成
   - name: L1 根 AGENTS.md
     actor: PM
     do:
-      - 对每个确认生成的子工程派发一个 subagent：模板 root-AGENTS.tmpl（存量工作区若只有 root-CLAUDE.tmpl 则兼容）全文 + 目标代码目录 + 输出 <子工程>/AGENTS.md；仅当 AGENTS.md 和 CLAUDE.md 都不存在时生成
+      - 对每个确认生成的子工程派发一个 subagent：模板 = `python3 .harness/scripts/template.py <模板目录>/root-AGENTS.tmpl` 的输出（不存在时用 root-CLAUDE.tmpl）全文 + 目标代码目录 + 输出 <子工程>/AGENTS.md；仅当 AGENTS.md 和 CLAUDE.md 都不存在时生成
       - 已有入口文件时：读取 plan.root_files.AGENTS.md.missing_sections；为空则跳过；非空时先向人展示缺口，用 ask_user_question 询问「跳过 / 只追加缺失章节 / 重新生成」，question 以「HK:AGENTS 缺口」开头，默认跳过
       - 选择「只追加」：派 subagent 读现有 AGENTS.md/CLAUDE.md + 缺口章节清单 + 模板对应章节要求 + 代码目录；输出到**已存在的那个入口文件**（AGENTS.md 优先；只有 CLAUDE.md 时追加到 CLAUDE.md，不新建 AGENTS.md）；只允许在文件末尾追加缺失章节，绝不修改/删除已有段落；写完复核缺失章节已补齐
       - 选择「重新生成」必须由人再次明确确认；先说明会覆盖现有内容，未再次确认不得动手
@@ -86,7 +86,7 @@ stages:
     actor: PM
     do:
       - 仅当 tier=full 时执行；standard/minimal 跳过，并在汇报中说明「模块文档未生成（非 full 档）」
-      - 按 plan 中缺失的模块清单派发 subagent（后端 module-AGENTS.tmpl（旧 module-CLAUDE.tmpl 兼容） / 前端 app-AGENTS.tmpl（旧 app-CLAUDE.tmpl 兼容）），输出 <模块>/AGENTS.md；模块已有 AGENTS.md 或 CLAUDE.md 任一则跳过，每批最多 5 个并行，避免上下文爆炸
+      - 按 plan 中缺失的模块清单派发 subagent（模板用 `python3 .harness/scripts/template.py <模板目录>/module-AGENTS.tmpl`，不存在时 module-CLAUDE.tmpl / app-AGENTS.tmpl / app-CLAUDE.tmpl），输出 <模块>/AGENTS.md；模块已有 AGENTS.md 或 CLAUDE.md 任一则跳过，每批最多 5 个并行，避免上下文爆炸
       - 每个 prompt 自包含：模板全文 + 模块路径 + 输出路径
   - name: CodeGraph 索引
     actor: PM

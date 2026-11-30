@@ -9,6 +9,7 @@ import { registerCommands } from './kernel/commands.js';
 import { installGuards } from './kernel/guards.js';
 import { registerPanelApi } from './kernel/panel.js';
 import { readKit, wsRoot } from './kernel/paths.js';
+import { ensurePackFiles } from './kernel/setup.js';
 import { collectModelRoutes } from './kernel/models.js';
 import { readLocalModels } from './kernel/local-models.js';
 import { installImBridge } from './kernel/im-bridge.js';
@@ -60,18 +61,58 @@ export function apply(ctx) {
   // 空闲看门狗覆盖不到「父会话立刻又派活」的场景；这里在 agent/pre-step 的
   // 第一步之前介入（此时 agent 不是空闲态，只能用 compactRegion）。默认关闭，
   // 由工作区设置 .harness/local/context.json 的 turnStartCompact 打开。
+  //
+  // payload.agent 只保证 { id }（契约里 Agent 就是 `{ readonly id }`）：必须从
+  // agents 注册表换回完整 Agent，否则 compactAtTurnStart 读不到 session，
+  // 压缩永远静默跳过（2026-11-30 实测：PM 406K / 预算 209K，0 次压缩）。
   ctx.inject(['compaction', 'tokenMeter'], (compactCtx) => {
     const logger = compactCtx.get('logger');
     const dispose = compactCtx.on('agent/pre-step', async (payload, next) => {
       try {
         if (payload?.step === 1 && payload?.agent) {
-          await compactAtTurnStart({ ctx: compactCtx, agent: payload.agent, logger });
+          const live = payload.agent.session
+            ? payload.agent
+            : compactCtx.get('agents')?.get?.(payload.agent.id);
+          if (live?.session) {
+            await compactAtTurnStart({ ctx: compactCtx, agent: live, logger, ws: live.session.header?.cwd });
+          }
         }
       } catch { /* 压缩失败绝不阻塞本轮 */ }
       return next();
     }, { global: true });
     return () => dispose();
   });
+
+  // 运行时脚本自愈：任何会话在当前工作区开跑前检查脚本是否与当前插件版本对齐
+  // （版本记在 .harness/local/packfiles.json：同版本只补被删的脚本，版本变化/首次才全量对齐，
+  // 差异文件先备份、本地改过的保留）。因此这里每进程每工作区跑一次就够，
+  // 不再依赖人记得跑 `/hk-doctor --fix`（2026-11-30 事故：脚本停在半月前，看板行被写进遗留 board.md）。
+  const healedWorkspaces = new Set();
+  const cwdOf = (payload) => {
+    const direct = payload?.agent?.session?.header?.cwd;
+    if (typeof direct === 'string' && direct !== '') return direct;
+    // agent/pre-step 的 payload.agent 只保证 id；兜底从 agents 注册表取完整会话
+    const live = ctx.get('agents')?.get?.(payload?.agent?.id);
+    const cwd = live?.session?.header?.cwd;
+    return typeof cwd === 'string' && cwd !== '' ? cwd : null;
+  };
+  const healOnPreStep = (payload, next) => {
+    try {
+      const cwd = cwdOf(payload);
+      if (cwd && !healedWorkspaces.has(cwd) && fs.existsSync(path.join(cwd, '.harness', 'kit.json'))) {
+        healedWorkspaces.add(cwd);
+        const r = ensurePackFiles(cwd);
+        if (r.updated.length > 0 || r.added.length > 0 || (r.addedTemplates ?? 0) > 0) {
+          ctx.get('logger')?.info?.(`harness-kit: 运行时脚本已对齐插件版本（刷新 ${r.updated.length}、补齐 ${r.added.length + (r.addedTemplates ?? 0)}${r.backupDir ? `，旧文件备份 ${r.backupDir}` : ''}）`);
+        }
+      }
+    } catch { /* 自愈失败不阻断本轮 */ }
+    return next();
+  };
+  try {
+    try { ctx.on('agent/pre-step', healOnPreStep, { global: true }); }
+    catch { ctx.on('agent/pre-step', healOnPreStep); }
+  } catch { /* 事件不可用（非常规宿主）则跳过 */ }
 
   ctx.get('logger')?.info?.('harness-kit: loaded (commands + guards)');
 }

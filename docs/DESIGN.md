@@ -375,7 +375,7 @@ M1 为旗标驱动的确定性实现（命令 handler 无法中途交互；交�
 | `.claude/rules/*.md`、CLAUDE.md | 内核 Lead 提示词段落 + 内容包 `rules/` | 领域无关部分（审批纪律、澄清义务）进内核；项目知识部分进 AGENTS.md 规范源（§7.4）；存量 CLAUDE.md 保留为 legacy，不自动迁移；需要统一时由人移到 AGENTS.md |
 | `.harness/codebase-guide/` | 内核按需加载机制（§7.4）+ init 生成逻辑 | 从"项目资产"升格为内核机制；DSH 宿主上模块文档另注册为 skill |
 | `.harness/scripts/*.py` | 内核脚本目录（随包分发）+ MCP tools | 路径参数化（不再硬编码 `.harness/` 相对假设之外的逻辑） |
-| `.harness/templates/`（dotnet/java/js） | 内容包 `templates/` | 原样 |
+| `.harness/templates/`（dotnet/java/js） | 内容包 `templates/` | 不再物化：模板随插件内置，项目定制放 `.harness/template-overrides/`（2026-11-30 改） |
 | `.harness/specs|memory|deliverables|tasks` | **不抽取**，留在项目 | 它们就是项目资产层的实例 |
 | `services/` submodule 约定 + `.gitmodules` | 内容包 ai-coding 的 setup 钩子 + kit.json `sources:` 段 | 默认改为普通 clone；submodule 作为 setup 可选项 |
 
