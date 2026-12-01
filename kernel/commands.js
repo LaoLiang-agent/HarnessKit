@@ -1096,8 +1096,8 @@ async function hkArchive({ agent, rawInput, ctx }) {
       '- 流程优先决策门：若经验属于 tooling/infra/shared 级，应改 harness 资产本身（模板/角色/流程定义），而不是只写记忆',
       '',
       '完成后向人汇报两个合并的结果清单（含 hot/cold 数量）。',
-      '- **最后必须把本轮资产落成本地提交**（仅 `.harness` 是独立资产仓库时，即存在 `.harness/.git`）：`git -C .harness add -A`，`git -C .harness commit -m "harness: archive <任务> spec/memory"`；不要 push，随后运行 `/hk-sync` 或提示人同步。embedded 布局不要执行，交给根仓库提交。',
-      '- 提交后把看板续接提示改为实际结果：`python3 .harness/scripts/update_board.py <任务> --hint "已归档 <R0>；Spec/Memory Merge 完成，资产待同步"`（轮次按实际 R 号）。',
+      '- **先把看板续接提示改为实际结果**（必须写在提交之前，否则提交后又留下未提交变更）：`python3 .harness/scripts/update_board.py <任务> --hint "已归档 <R0>；Spec/Memory Merge 完成，资产待同步"`（轮次按实际 R 号）。',
+      '- **最后把本轮资产落成本地提交**（仅 `.harness` 是独立资产仓库时，即存在 `.harness/.git`）：`git -C .harness add -A`，`git -C .harness commit -m "harness: archive <任务> spec/memory"`。提交后**不要再写看板/索引/文档**——人的收尾确认（`/hk-archive <任务> --finalize`）要求资产干净且与远端一致，多写一次就得先 `/hk-sync`。不要 push：运行 `/hk-sync` 或提示人同步。embedded 布局不要执行，交给根仓库提交。',
     ].join('\n');
     steer(agent, mergePrompt);
     mergeNote = 'Spec/Memory Merge 收尾剧本已提交 PM（基于归档段执行）；';
@@ -1157,6 +1157,21 @@ function hkTe({ agent, rawInput }) {
   return err('用法：/hk-te [acquire|release <任务名> | status]');
 }
 
+/**
+ * git status --porcelain 脱壳：XY 两列 + 一个空格 + 路径（重命名取新路径）。
+ * 不能先把整段输出 trim 再逐行 slice(3)：工作区已改未暂存的首行以空格开头，
+ * trim 会吃掉这个状态位空格，slice(3) 就再咬掉路径首字母（实测把 tasks/… 显示成 asks/…）。
+ */
+function porcelainPaths(stdout) {
+  return String(stdout ?? '')
+    .split('\n')
+    .filter((line) => line.trim())
+    .map((line) => {
+      const p = line.slice(3);
+      return p.includes(' -> ') ? p.split(' -> ').pop() : p;
+    });
+}
+
 /** 确认归档收尾：资产干净/同步到位 + spec/memory 门禁；语义合并由人确认。 */
 async function finalizeArchivedTask(ws, task) {
   const rec = readTaskArchiveFinalize(ws, task);
@@ -1170,7 +1185,8 @@ async function finalizeArchivedTask(ws, task) {
     const status = await runGit(['status', '--porcelain'], { cwd: hd, timeoutMs: 30_000 });
     if (status.code !== 0) return err(`读取资产状态失败：${(status.stderr || status.stdout).trim().split('\n')[0]}`);
     if (status.stdout.trim()) {
-      return err(`资产仓库仍有未提交变更，先运行 \`/hk-sync\`：\n${status.stdout.trim().split('\n').slice(0, 8).map((l) => `- \`${l.slice(3)}\``).join('\n')}`);
+      const dirty = porcelainPaths(status.stdout);
+      return err(`资产仓库仍有未提交变更，先运行 \`/hk-sync\`（收尾确认要求资产干净且已推送）：\n${dirty.slice(0, 8).map((p) => `- \`${p}\``).join('\n')}${dirty.length > 8 ? `\n- …共 ${dirty.length} 个文件未提交` : ''}`);
     }
     checks.push('资产工作区干净');
     const upstream = await runGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], { cwd: hd, timeoutMs: 15_000 });
@@ -1216,10 +1232,13 @@ async function commitArchiveAssets(ws, task, tag) {
   if (!fs.existsSync(path.join(hd, '.git'))) return null;
   const activePath = `deliverables/${task}`;
   const tracked = (await runGit(['ls-files', '--', activePath], { cwd: hd, timeoutMs: 15_000 })).stdout.trim();
+  // 看板目标随成员分片变化（tasks/<成员>/board.md），不能只认遗留 tasks/board.md：
+  // 漏掉分片时归档自己写的 DONE 行会一直挂在未提交状态，转由 /hk-sync 顺带提交。
+  const boardRel = path.relative(hd, writeBoardTarget(ws)).split(path.sep).join('/');
   const paths = [
     ...(fs.existsSync(path.join(hd, activePath)) || tracked ? [activePath] : []),
     `deliverables/_archive/${task}`,
-    'tasks/board.md',
+    boardRel,
   ];
   const st = await runGit(['status', '--porcelain', '--', ...paths], { cwd: hd, timeoutMs: 30_000 });
   if (st.code !== 0 || !st.stdout.trim()) return null;

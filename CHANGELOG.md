@@ -70,6 +70,14 @@ All notable changes to Harness Kit are documented here. The format follows
   「上一轮之前」的区间直接 `compactRegion`（和轮首同一条路径，不干等空闲窗口）；两种路径每次
   检查都写 `local/context-compact.json` 的 `lastAttempt`（`compacted` / `below-budget` / `busy` /
   `agent-offline` / `no-range` / `error`），`/hk-doctor` 直接给出最近一次检查原因。
+- 归档收尾（`/hk-archive <任务> --finalize`）与面板提示对不上：面板用的是归档那一刻的
+  `assetSync` 快照，之后 PM 合并 spec/memory、改看板续接提示再提交，资产已重新变脏/领先远端，
+  提示条却仍挂着「Spec/Memory 收尾待确认」，点「处理」才被「资产仓库仍有未提交变更」挡住。
+  现在提示条按实时同步健康判定：脏/领先/落后一律改指 `/hk-sync`（embedded 布局不受影响）；
+  归档提交补上成员看板分片（此前只认遗留 `tasks/board.md`，分片里的 DONE 行会一直挂在未提交）；
+  归档收尾剧本改为「先写看板续接提示、再提交」（原来写在提交之后，等于自己制造一次脏状态）。
+  未提交文件清单也不再丢首字母（先 `trim` 整段输出会吃掉 porcelain 首行的状态位空格，
+  实测把 `tasks/…` 显示成 `asks/…`）。
 
 ## [0.3.5] - 2026-11-29
 

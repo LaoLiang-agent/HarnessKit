@@ -337,18 +337,27 @@ export function attentionItems(tasks, sync, gaps = [], staleSlots = [], teEnv = 
   const assetSyncFailedTasks = new Set(Object.entries(decisions ?? {})
     .filter(([, d]) => d?.code === 'asset-sync-failed')
     .map(([task]) => task));
+  // 记录里的 assetSync 只是「当时那一刻」的快照：之后 PM 合并 spec/memory、改看板续接提示、
+  // 再提交，都会让资产重新变脏或领先远端。这里用实时同步健康兜底，否则面板一直挂着
+  // 「待确认」，点「处理」才发现收尾被未提交变更挡住（2026-12-01 实测）。
+  // embedded 布局没有独立资产仓，收尾门禁不查 git（资产随根仓库），实时状态不参与判断。
+  const assetsUnsynced = !!sync && sync.layout !== 'embedded'
+    && (sync.dirty === true || (sync.ahead ?? 0) > 0 || (sync.behind ?? 0) > 0);
   for (const [task, f] of Object.entries(finalize ?? {})) {
     if (assetSyncFailedTasks.has(task)) continue;
-    if (f?.assetSync !== 'synced') {
+    const tag = f?.tag ? ` ${f.tag}` : '';
+    if (f?.assetSync !== 'synced' || assetsUnsynced) {
       items.push({
         level: 'warn', kind: 'archive-finalize', task,
-        text: `${task} · 已归档${f?.tag ? ` ${f.tag}` : ''}，资产未同步或文档未提交`,
+        text: f?.assetSync !== 'synced'
+          ? `${task} · 已归档${tag}，资产未同步或文档未提交`
+          : `${task} · 已归档${tag}，资产有未提交变更或未推送（含本轮 Spec/Memory 与看板），先同步再确认收尾`,
         line: '/hk-sync',
       });
     } else if (f?.specMemory !== 'confirmed') {
       items.push({
         level: 'warn', kind: 'archive-finalize', task,
-        text: `${task} · 已归档${f?.tag ? ` ${f.tag}` : ''}，Spec/Memory 收尾待确认`,
+        text: `${task} · 已归档${tag}，Spec/Memory 收尾待确认（Merge 完成后点处理）`,
         line: `/hk-archive ${task} --finalize`,
       });
     }

@@ -85,6 +85,9 @@ resolution and resumes archiving, `--abort` cleans it up. A dirty or diverged ta
 before archiving. `--no-merge` archives documents only; `--dry-run` previews. After archiving, a local
 finalization record prompts `/hk-sync`, then `/hk-archive <task> --finalize` to confirm
 Spec/Memory closeout; finalize checks the asset tree is clean, synced, and spec/memory gates pass.
+The prompt follows live git state, not the archive-time snapshot: new local commits or edits after
+the spec/memory merge send it back to `/hk-sync`, and the archive commit itself includes the
+member board shard.
 
 Each archive writes `.harness/deliverables/_archive/<task>/metrics/R<N>.json` with the actual
 provider/model/reasoning effort, turns, token components, active duration, tool failures and

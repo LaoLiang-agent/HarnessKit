@@ -2433,6 +2433,38 @@ const { pullAssets, syncAssets } = await import(path.join(bundleRoot, 'kernel/sy
   ok('归档提交信息带任务名与轮次', git('log --format=%s -8', path.join(ws, '.harness')).includes('archive(t2): R0'));
 }
 
+{
+  // 收尾确认（--finalize）：未提交清单要报完整路径；资产落后远端也要拦
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(seed, { recursive: true });
+  fs.writeFileSync(path.join(seed, 'a-tracked.md'), 'x\n');
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  fake(ws, '.harness/kit.json', JSON.stringify({ version: 1, pack: 'ai-coding', sources: [], assets: { mode: 'clone', url: bare, branch: 'main' } }));
+  await setMember(ws);
+  fake(ws, '.harness/tasks/tester/board.md', '# 任务看板\n\n| 任务名 | 状态 | Profile | Apply进度 | 分支 | 上次活动 | 续接提示 |\n|---|---|---|---|---|---|---|\n| t3 | IN_PROGRESS | — | — | — | 2026-11-10 | — |\n');
+  fake(ws, '.harness/deliverables/t3/bugfix.md', '# 修\n\n裁决：轻量\n');
+  const r7 = await run('hk-archive', 't3', ws);
+  ok('归档提交包含成员看板分片（不只遗留 tasks/board.md）',
+    r7.kind === 'success' && git('log -1 --name-only --format=', path.join(ws, '.harness')).includes('tasks/tester/board.md'));
+  fs.appendFileSync(path.join(ws, '.harness/a-tracked.md'), 'y\n');
+  const f1 = await run('hk-archive', 't3 --finalize', ws);
+  ok('收尾确认的未提交清单不丢路径首字母', f1.kind === 'error' && f1.text.includes('- `a-tracked.md`') && !f1.text.includes('`-tracked.md`'));
+  git('add -A && git commit -qm wip', path.join(ws, '.harness'));
+  const f2 = await run('hk-archive', 't3 --finalize', ws);
+  ok('收尾确认要求资产已推送远端', f2.kind === 'error' && f2.text.includes('尚未同步'));
+  git('push -q origin main', path.join(ws, '.harness'));
+  const f3 = await run('hk-archive', 't3 --finalize', ws);
+  ok('资产干净且已推送后收尾确认通过', f3.kind === 'success' && f3.text.includes('归档收尾已确认'));
+}
+
 // ---------------------------------------------------------------- M4 面板数据
 section('M4 面板：看板解析/流程进度/动作推导');
 {
@@ -3270,6 +3302,14 @@ section('M4b 面板：lane/claims/注意力/团队动态/配置更新');
     const finSpec = attentionItems([], null, [], [], null, {}, [], { t: { tag: 'R0', assetSync: 'synced' } });
     ok('归档未同步入注意力', finSync.some((i) => i.kind === 'archive-finalize' && i.line === '/hk-sync'));
     ok('归档收尾待确认入注意力', finSpec.some((i) => i.kind === 'archive-finalize' && i.line === '/hk-archive t --finalize'));
+    // 记录里的 assetSync 会过期：PM 合并 spec/memory 后的本地提交/看板写入要让提示改指 /hk-sync
+    const finDirty = attentionItems([], { state: 'ahead', ahead: 1, dirty: true }, [], [], null, {}, [], { t: { tag: 'R0', assetSync: 'synced' } });
+    ok('资产实时变脏时收尾项改指 /hk-sync', finDirty.some((i) => i.kind === 'archive-finalize' && i.line === '/hk-sync' && i.text.includes('未推送')));
+    ok('资产未同步时不再显示收尾确认按钮', !finDirty.some((i) => i.line === '/hk-archive t --finalize'));
+    const finClean = attentionItems([], { state: 'clean', ahead: 0, behind: 0, dirty: false }, [], [], null, {}, [], { t: { tag: 'R0', assetSync: 'synced' } });
+    ok('资产干净且已推送时恢复收尾确认', finClean.some((i) => i.kind === 'archive-finalize' && i.line === '/hk-archive t --finalize'));
+    const finEmbedded = attentionItems([], { state: 'behind', behind: 2, dirty: true, layout: 'embedded' }, [], [], null, {}, [], { t: { tag: 'R0', assetSync: 'synced' } });
+    ok('embedded 布局不受实时脏状态影响（收尾门禁不查资产仓）', finEmbedded.some((i) => i.line === '/hk-archive t --finalize'));
     ok('已归档但台账未释放入注意力（warn + 归档命令）', arch.some((i) => i.kind === 'worktree-archived' && i.level === 'warn' && i.task === 'old' && i.line === '/hk-archive old' && i.text.includes('backend')));
     // 成员归属过滤（2026-11-30）：任务级提醒只推给归属人，其他成员看到也处理不了
     const liang = { slug: 'liangjingjie', display: '梁景杰' };
