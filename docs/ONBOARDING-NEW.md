@@ -148,10 +148,10 @@ mkdir -p ~/work/<project>-harness
 | 资产仓库 | 团队共用同一个独立 git 仓库；个人可以先本地模式 | 决定 specs/memory/看板是否共享 |
 | 资产分支 | 用团队实际分支，例如 `main` / `dev` / `master` | 所有人必须绑同一分支 |
 | 源码基线 | 每个子工程的实际开发分支，例如 `dev` | 任务分支从它创建，归档也合回它 |
-| 收尾策略 | 本地合并，还是必须走 MR/PR | 决定 `autoClose` 和是否保留任务分支 |
+| 收尾策略 | 推任务分支后人工开 MR（默认），还是本地合入 | 决定 `worktree.integration`，以及本地基线是否被推进 |
 | 测试环境 | 是否有唯一测试环境，需要 `/hk-te` 串行 | 多人同时测试时避免互相踩 |
 
-**走 MR/PR 的团队尤其注意**：默认归档会在本地把任务分支合入目标分支，不会 push。如果你们要求“分支必须保留、由 MR 合入”，不要每个人各自改共享配置；由维护人统一决定 `worktree.autoClose=false` 或使用 `--no-merge` 的流程，再写进团队约定。
+**默认就是 MR 流程**：归档只把任务分支推送到 origin，目标基线不在本地合入，合入由人在 forge 上开 MR/PR 完成。如果团队要“不走 MR、直接本地合入基线”，由维护人把 `kit.json` 的 `worktree.integration` 改成 `local`（或每次归档加 `--merge`），写进团队约定，不要各人各改。
 
 ### 2.5 安装插件
 
@@ -396,25 +396,25 @@ mkdir -p ~/work/<project>-harness
 1. 审批 2 通过后，默认自动续接归档；如果卡片停在 **“待归档”**，点卡片上的 **“归档”**，或“需要你”里的归档提醒。
 2. 归档成功后，任务从三列消失，进入底部 **“历史任务板”**。
 
-默认归档会：
+默认归档会（`worktree.integration=push`）：
 
-- 先按 `targetSync`（默认 `safe`，只做本地同步）把本地目标分支对齐 `origin`；
-- 把干净的任务分支**本地**合入目标分支；
-- 释放 worktree 槽位；
-- 删除已合入的任务分支；
+- 把干净的任务分支**推送到 origin**（只推任务分支，不推基线）；
+- 打印 forge 给的开 MR/PR 链接（拿不到就给出分支与目标基线）；
+- 释放 worktree 槽位、切回基线，并删除本地任务分支（远端分支保留）；
 - 把产物归档到 `.harness/deliverables/_archive/<任务>/`，写入运行统计。
 
-**归档不会 push 代码。** 代码是否 push、走不走 MR/PR，仍按团队 Git 规范。
+**合入基线是人的动作**：打开 MR/PR、评审、合并都在 forge 上完成；本地不产生合并提交，所以不需要（也不该）在主目录里再 merge 一次。
 
-如果走 MR/PR：
+如果团队要本地合入（不走 MR）：
 
-- 不要直接依赖默认归档去合分支；
-- 先和团队确认分支保留方式，可能需要 `worktree.autoClose=false` 或 `--no-merge`；
-- 不要个人改共享 `kit.json` 的收尾配置，影响所有人。
+- 维护人把 `kit.json` 的 `worktree.integration` 设为 `local`，或每次归档加 `--merge`；
+- `local` 模式会先按 `targetSync`（默认 `safe`）对齐 `origin`，再本地合入并删除已合入分支，不推送；
+- 冲突现场会保留在本机 detached 工作树（见 4.6）。
 
 其他选项：
 
-- `--no-merge`：只归档文档，不合并代码分支；
+- `--merge`：只对本次强制本地合入（不推送）；
+- `--no-merge`：只归档文档，不动代码分支；
 - `--dry-run`：只预演，不动手；
 - `--finalize`：归档后的资产/Spec/Memory 收尾确认（见 4.7）。
 
@@ -505,9 +505,10 @@ mkdir -p ~/work/<project>-harness
 
 | 团队要求 | 建议配置/做法 |
 |---|---|
-| 允许本地合并，代码由各人自己 push | 默认 `autoClose=true`、`targetSync=safe` |
-| 必须走 MR/PR，不允许本地合目标分支 | 维护人统一设 `autoClose=false`，或约定 `--no-merge`；分支保留到 MR 合入 |
-| 目标分支必须严格快进 | `targetSync=ff-only`；冲突/分叉时停下处理 |
+| 走 MR/PR 合入（推荐，默认） | `worktree.integration=push`；归档只推任务分支，合入由人开 MR |
+| 不用 MR，直接本地合入基线 | `worktree.integration=local`、`targetSync=safe` |
+| 只归档文档，代码完全人工处理 | `worktree.integration=off`，或约定 `--no-merge` |
+| 本地合入时目标分支必须严格快进 | `targetSync=ff-only`；冲突/分叉时停下处理 |
 | 归档后自动同步资产 | 首次手动 `/hk-sync` 成功后，再开 `assets.autoSync` |
 | 多人共用一个测试环境 | 约定 `/hk-te acquire/release`，不要跳过租约 |
 
@@ -549,7 +550,7 @@ mkdir -p ~/work/<project>-harness
 - [ ] “需要你”没有阻断项
 - [ ] 初始化编排已跑过（或明确决定跳过）
 - [ ] 用一个小任务走通“立项 → 审批 1 → 实施 → 审批 2 → 归档”
-- [ ] 知道“归档不 push 代码”，以及 MR 场景要保留分支
+- [ ] 知道“归档默认推任务分支、合入基线由人开 MR”，本地合入要显式配置
 
 ---
 
@@ -576,8 +577,8 @@ mkdir -p ~/work/<project>-harness
 **Q：归档冲突了怎么办？**
 看 4.6。优先“按建议保留”或“手动处理”；多个文件不要盲目“全部保留一边”。解决后 `--continue`，不想解决 `--abort`。不要强推。
 
-**Q：归档后代码没 push？**
-设计如此。归档只做本地合并，不 push 代码。需要共享就按团队 Git 流程 push 或走 MR。
+**Q：归档后目标基线没变化？**
+默认 `push` 模式只推任务分支、不合入基线；打开归档输出里的 MR 链接，评审合并后基线才会前进。团队要本地合入，就把 `worktree.integration` 设为 `local` 或加 `--merge`。
 
 **Q：两个人同时改同一个服务怎么办？**
 各自的任务分支在各自 worktree 里，互不影响；合入目标分支时按基线同步。冲突会在收尾时暴露，按 4.6 处理。不要两个人共用一个 worktree。
@@ -644,4 +645,4 @@ mkdir -p ~/work/<project>-harness
   → 日常使用
 ```
 
-**最后再强调一次：** 归档只改本地，不会自动 push 代码；资产同步是 `.harness/` 的事，代码同步是团队 Git/MR 的事。把这两件事分开，接入过程会少很多误会。
+**最后再强调一次：** 归档默认只推任务分支，基线合入由你在 forge 上开 MR/PR 完成；资产同步（`/hk-sync`）是 `.harness/` 的事，代码同步是团队 Git/MR 的事。把这三件事分开，接入过程会少很多误会。

@@ -104,7 +104,7 @@ export function localStatePath(ws, name, legacyRel = null) {
 }
 
 export function defaultKit() {
-  return { version: 1, pack: DEFAULT_PACK, hosts: ['dsh'], sources: [], models: {}, worktree: { autoClose: true, targetSync: 'safe' } };
+  return { version: 1, pack: DEFAULT_PACK, hosts: ['dsh'], sources: [], models: {}, worktree: { integration: 'push', targetSync: 'safe' } };
 }
 
 /** kit.json sources plus the always-protected e2e/ zone. */

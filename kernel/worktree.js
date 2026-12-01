@@ -32,6 +32,23 @@ import { inspectConflict, updateTargetAfterDetached } from './archive-conflict.j
 const ledgerPath = (ws) => localStatePath(ws, 'worktrees.json', 'tasks/worktrees.json');
 const worktreeRoot = (ws, repo) => path.join(ws, '.worktrees', repo);
 
+// --------------------------------------------------------------- 集成模式
+
+/**
+ * 归档时如何集成代码（kit.json worktree.integration）：
+ *   push  —— 推送任务分支到 origin，合入由人在 forge 上开 MR/PR 完成（默认）
+ *   local —— 本地合入基线、不推送（0.2 ~ 0.3 的默认）
+ *   off   —— 只归档文档，不动代码（等价 --no-merge）
+ * 迁移：显式关过自动收尾（autoClose:false）的老工作区按 off 处理——不替人推送；
+ * autoClose:true 不再有约束力，新版本默认 push。
+ */
+export function resolveIntegration(kit) {
+  const raw = kit?.worktree?.integration;
+  if (raw === 'push' || raw === 'local' || raw === 'off') return raw;
+  if (kit?.worktree?.autoClose === false) return 'off';
+  return 'push';
+}
+
 // --------------------------------------------------------------- 台账读写
 
 /** 读台账（v2；坏文件/v1 一律容错为空）。 */
@@ -442,7 +459,7 @@ async function syncTargetBranch(ws, repoDir, name, target, out, mode = 'safe') {
  * 冲突详情返回给调用方（归档命令据此生成“需要你”决策）。目标分支即使正被主
  * 工作树 checkout，也先回滚再在 detached 工作树复现，解决后快进目标分支。
  */
-export async function mergeTaskBranches(ws, kit, task, overrides = {}, { syncTarget = 'safe', dryRun = false, onConflict = 'abort' } = {}) {
+export async function mergeTaskBranches(ws, kit, task, overrides = {}, { syncTarget = 'safe', dryRun = false, onConflict = 'abort', only = null } = {}) {
   const out = { merged: [], conflicts: [], refused: [], alreadyMerged: [], unchanged: [], synced: [], planned: [], dryRun: dryRun === true };
   const ledger = readWorkspaces(ws);
   const entry = ledger.tasks?.[task];
@@ -451,6 +468,7 @@ export async function mergeTaskBranches(ws, kit, task, overrides = {}, { syncTar
 
   for (const [name, info] of Object.entries(entry.repos ?? {})) {
     if (!info || !info.branch) continue; // 无分支记录（非 git 仓）跳过；main/slot 两种放置都可合入
+    if (only && !only.has(name)) continue; // 只处理指定仓（push 模式里"无远端仓"的本地回退）
     const source = (kit?.sources ?? []).find((s) => s.name === name);
     const repoDir = source ? path.join(ws, source.path) : null;
     if (!repoDir || !fs.existsSync(repoDir) || !(await isGitRepo(repoDir))) {
@@ -591,6 +609,104 @@ export async function mergeTaskBranches(ws, kit, task, overrides = {}, { syncTar
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
     out.merged.push({ repo: name, target, commit });
+  }
+  return out;
+}
+
+// --------------------------------------------------------------- 推送模式（默认）
+
+/** 从 git push 输出里取 forge 打印的建 MR/PR 链接（GitLab / Gitea / GitHub 都会打）。 */
+function mrUrlFromPush(text) {
+  const urls = String(text ?? '').match(/https?:\/\/[^\s<>"']+/g) ?? [];
+  return urls.find((u) => /merge_request|merge_requests|compare|pull\/new|pulls?\b/.test(u)) ?? null;
+}
+
+/** 兜底拼 compare 链接；远端不是 http(s) 可表达的形态就返回 null（宁可让人手工开，也不编错链接）。 */
+export function guessMrUrl(remoteUrl, base, branch) {
+  const raw = String(remoteUrl ?? '').trim();
+  if (!raw || raw.startsWith('file://') || raw.startsWith('/') || raw.startsWith('.')) return null;
+  let host = null;
+  let repoPath = null;
+  if (!raw.includes('://')) {
+    // scp 形态：git@host:owner/repo(.git)
+    const m = raw.match(/^(?:[\w.-]+@)?([\w.-]+):(.+?)(?:\.git)?$/);
+    if (m) { host = m[1]; repoPath = m[2]; }
+  } else {
+    const m = raw.match(/^[a-z+]+:\/\/(?:[^@/]+@)?([^/:]+)(?::\d+)?\/(.+?)(?:\.git)?\/?$/i);
+    if (m) { host = m[1]; repoPath = m[2]; }
+  }
+  if (!host || !repoPath || !host.includes('.')) return null;
+  const web = `https://${host}/${repoPath}`;
+  const pair = `${base}...${branch}`;
+  return host === 'github.com' ? `${web}/compare/${pair}?expand=1` : `${web}/compare/${pair}`;
+}
+
+/**
+ * 推送任务分支（push 模式）。只推 refs/heads/<branch>，不推基线、不 force。
+ * 返回 { pushed, skipped, failed, localOnly, noWorkspace }：
+ *   pushed    —— 已推送（带 MR 链接）
+ *   skipped   —— 无改动 / 已合入 / 分支不存在（正常收尾，不阻断）
+ *   failed    —— 推送失败（调用方必须中止归档：宁可不归档，也不留"已归档但代码没出去"）
+ *   localOnly —— 该仓没有 origin，退回本地合入
+ */
+export async function pushTaskBranches(ws, kit, task, overrides = {}, { dryRun = false } = {}) {
+  const out = { pushed: [], skipped: [], failed: [], localOnly: [], noWorkspace: false };
+  const ledger = readWorkspaces(ws);
+  const entry = ledger.tasks?.[task];
+  if (!entry) { out.noWorkspace = true; return out; }
+  for (const [name, info] of Object.entries(entry.repos ?? {})) {
+    if (!info || !info.branch) continue;
+    const source = (kit?.sources ?? []).find((s) => s.name === name);
+    const repoDir = source ? path.join(ws, source.path) : null;
+    if (!repoDir || !fs.existsSync(repoDir) || !(await isGitRepo(repoDir))) {
+      out.skipped.push({ repo: name, reason: '仓不可用' });
+      continue;
+    }
+    const branch = info.branch;
+    if (!(await localBranchExists(repoDir, branch))) {
+      out.skipped.push({ repo: name, reason: `任务分支 ${branch} 不存在（按未改动跳过）` });
+      continue;
+    }
+    let target = String(overrides?.[name] ?? info.base ?? source?.branch ?? 'HEAD').trim();
+    if (target === 'HEAD') {
+      const cur = await currentBranch(repoDir);
+      if (!cur || cur === branch) {
+        out.failed.push({ repo: name, reason: `目标基线未解析（HEAD）；先配置 ${name} 的基线分支或重跑 --merge` });
+        continue;
+      }
+      target = cur;
+    }
+    const remoteBase = target.startsWith('origin/') ? target : `origin/${target}`;
+    const baseRef = (await refExists(repoDir, remoteBase)) ? remoteBase : target;
+    if (await mergedLocally(repoDir, branch, baseRef)) {
+      out.skipped.push({ repo: name, reason: `任务分支已合入 ${target}` });
+      continue;
+    }
+    const ahead = await branchAheadCount(repoDir, branch, baseRef);
+    if (ahead === 0) { out.skipped.push({ repo: name, reason: `任务分支相对 ${target} 无改动` }); continue; }
+    if (ahead === null) {
+      out.failed.push({ repo: name, reason: `无法计算 ${branch} 相对 ${target} 的提交数（基线不可用）` });
+      continue;
+    }
+    if ((await runGit(['remote', 'get-url', 'origin'], { cwd: repoDir })).code !== 0) {
+      out.localOnly.push(name); // 单机仓库：退回本地合入
+      continue;
+    }
+    if (dryRun) {
+      out.pushed.push({ repo: name, branch, target, planned: true });
+      continue;
+    }
+    const push = await runGit(['push', 'origin', `refs/heads/${branch}:refs/heads/${branch}`], { cwd: repoDir, timeoutMs: 120_000 });
+    if (push.code !== 0) {
+      const line = `${push.stderr ?? ''}\n${push.stdout ?? ''}`.trim().split('\n').filter(Boolean).slice(-2).join(' ');
+      out.failed.push({ repo: name, reason: line || `git push 退出码 ${push.code}` });
+      continue;
+    }
+    const remoteUrl = (await runGit(['remote', 'get-url', 'origin'], { cwd: repoDir })).stdout.trim();
+    const url = mrUrlFromPush(`${push.stdout ?? ''}\n${push.stderr ?? ''}`)
+      ?? guessMrUrl(remoteUrl, target.replace(/^origin\//, ''), branch);
+    const commit = (await runGit(['rev-parse', '--short', branch], { cwd: repoDir })).stdout.trim();
+    out.pushed.push({ repo: name, branch, target, url, commit });
   }
   return out;
 }
@@ -938,13 +1054,15 @@ export async function ensureTaskWorkspaces(ws, kit, task, { branchPrefix = 'feat
  * 释放一个任务台账条目（不写盘，由调用方统一写）。
  * 关键：主工作树不在任务分支时，也要检查任务分支是否已合入候选基线——
  * 人合并后切到 dev/test 是常态，不能因此把台账永久留在“占用”状态。
+ * trusted：已确认推送到远端的仓，跳过"是否已合入"判定直接释放（push 模式）。
  */
-async function releaseEntry(ws, kit, task, entry, ledger) {
+async function releaseEntry(ws, kit, task, entry, ledger, { trusted = null } = {}) {
   const out = { released: [], stale: [] };
   const remaining = {};
   for (const [name, info] of Object.entries(entry.repos ?? {})) {
     const source = (kit?.sources ?? []).find((s) => s.name === name);
     const repoDir = source ? path.join(ws, source.path) : null;
+    const pushed = trusted?.has(name) === true;
     if (info.placement === 'main') {
       if (!info.branch) {
         out.released.push({ source: name, placement: 'main', note: '无 git 分支记录，释放台账' });
@@ -957,6 +1075,32 @@ async function releaseEntry(ws, kit, task, entry, ledger) {
       const cur = await currentBranch(repoDir);
       if (!(await localBranchExists(repoDir, info.branch))) {
         out.released.push({ source: name, placement: 'main', note: `任务分支 ${info.branch} 已不存在，释放台账` });
+        continue;
+      }
+      if (pushed) {
+        // 内容已在远端：本地分支不会被 -d 认作"已合入"，按已集成释放并强删本地分支。
+        const base = info.base && info.base !== 'HEAD' ? info.base : (source?.branch ?? cur ?? 'dev');
+        if (cur === info.branch) {
+          if (await isDirty(repoDir)) {
+            out.stale.push({ source: name, reason: `任务分支 ${info.branch} 已推送，但主工作树有未提交改动，未切回 ${base}（处理后再跑 /hk-archive）` });
+            remaining[name] = info;
+            continue;
+          }
+          const co = await checkoutBaseBranch(repoDir, base);
+          if (co.code !== 0) {
+            out.stale.push({ source: name, reason: `主工作树切回基线失败：${(co.stderr || '').trim().split('\n')[0]}` });
+            remaining[name] = info;
+            continue;
+          }
+        }
+        const del = await runGit(['branch', '-D', info.branch], { cwd: repoDir });
+        out.released.push({
+          source: name,
+          placement: 'main',
+          note: del.code === 0
+            ? `已推送；本地任务分支已删除，主工作树在 ${cur === info.branch ? base : cur || '(detached)'}`
+            : `已推送；本地任务分支删除失败，可手工 \`git branch -D ${info.branch}\``,
+        });
         continue;
       }
       const bases = candidateBases(info, source, cur).filter((b) => b !== info.branch);
@@ -1011,6 +1155,28 @@ async function releaseEntry(ws, kit, task, entry, ledger) {
     // （base=HEAD 时合入目标可能回退到当前分支；人可能中途改基线，见 2026-11-17 phm 事故）
     const kitBase = source?.branch ?? null;
     const cur = await currentBranch(repoDir);
+    if (pushed) {
+      // 已推送：不要求"已合入基线"，slot 切回基线提交、强删本地任务分支（远端保留）。
+      if (!fs.existsSync(dir)) { delete ledger.slots[name][info.placement]; out.released.push({ source: name, placement: info.placement, note: 'slot 目录已不存在，释放台账' }); continue; }
+      if (await isDirty(dir)) {
+        ledger.slots[name][info.placement] = { task, branch: info.branch, since: entry.assignedAt, state: 'stale-unmerged', slot: info.placement };
+        out.stale.push({ source: name, reason: `slot ${info.placement} 已推送但有未提交改动，先人工处理（提交/丢弃）后重跑 /hk-archive 释放` });
+        remaining[name] = info;
+        continue;
+      }
+      const parked = info.base && info.base !== 'HEAD' ? info.base : (kitBase ?? 'HEAD');
+      const co = await runGit(['checkout', '--detach', parked], { cwd: dir });
+      if (co.code !== 0) {
+        ledger.slots[name][info.placement] = { task, branch: info.branch, since: entry.assignedAt, state: 'stale-unmerged', slot: info.placement };
+        out.stale.push({ source: name, reason: `slot ${info.placement} 切回基线失败：${(co.stderr || '').trim().split('\n')[0]}` });
+        remaining[name] = info;
+        continue;
+      }
+      await runGit(['branch', '-D', info.branch], { cwd: repoDir });
+      delete ledger.slots[name][info.placement];
+      out.released.push({ source: name, placement: info.placement, note: '已推送；slot 切回基线并释放（本地任务分支已删除，远端保留）' });
+      continue;
+    }
     const candidates = candidateBases(info, source, cur).filter((b) => b !== info.branch);
     const r = await releaseSlot(repoDir, dir, { slot: info.placement, task, branch: info.branch }, info.base, ledger.slots, name, candidates.length ? candidates : [info.base, kitBase].filter(Boolean));
     if (r.released) {
@@ -1027,12 +1193,13 @@ async function releaseEntry(ws, kit, task, entry, ledger) {
 /**
  * 归档释放：main 不在任务分支时也检查合入；slot 已合入 → 切回基线释放；
  * 未合入 → stale 标记保留。返回 { released, stale: [{source, reason}], missing }。
+ * opts.trusted：已经推送到远端的仓名集合（push 模式），跳过合入判定直接释放。
  */
-export async function releaseTaskWorkspaces(ws, kit, task) {
+export async function releaseTaskWorkspaces(ws, kit, task, opts = {}) {
   const ledger = readWorkspaces(ws);
   const entry = ledger.tasks[task];
   if (!entry) return { released: [], stale: [], missing: true };
-  const { released, stale, remaining } = await releaseEntry(ws, kit, task, entry, ledger);
+  const { released, stale, remaining } = await releaseEntry(ws, kit, task, entry, ledger, opts);
   if (Object.keys(remaining).length === 0) delete ledger.tasks[task];
   else ledger.tasks[task] = { ...entry, repos: remaining };
   writeWorkspaces(ws, ledger);

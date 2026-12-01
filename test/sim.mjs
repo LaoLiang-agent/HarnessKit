@@ -1906,7 +1906,7 @@ section('归档冲突：add/add 建议与手动恢复');
   await run('hk-init', '', ws);
   const kitPath = path.join(ws, '.harness/kit.json');
   const kit = JSON.parse(fs.readFileSync(kitPath, 'utf8'));
-  kit.worktree = { autoClose: true, targetSync: 'off' };
+  kit.worktree = { integration: 'local', targetSync: 'off' };
   fs.writeFileSync(kitPath, JSON.stringify(kit, null, 2) + '\n');
   // 任务分支先从“还没有该文件”的 feat_phm 切出
   git('branch feat_phm', repo);
@@ -1951,7 +1951,7 @@ section('归档冲突：add/add 建议与手动恢复');
   await run('hk-init', '', ws);
   const kitPath = path.join(ws, '.harness/kit.json');
   const kit = JSON.parse(fs.readFileSync(kitPath, 'utf8'));
-  kit.worktree = { autoClose: true, targetSync: 'off' };
+  kit.worktree = { integration: 'local', targetSync: 'off' };
   fs.writeFileSync(kitPath, JSON.stringify(kit, null, 2) + '\n');
   await ensureTaskWorkspaces(ws, kit, 'task-o1');
   await ensureTaskWorkspaces(ws, kit, 'task-o2');
@@ -1994,7 +1994,7 @@ section('归档冲突：add/add 建议与手动恢复');
   await run('hk-init', '', ws);
   const kitPath = path.join(ws, '.harness/kit.json');
   const kit = JSON.parse(fs.readFileSync(kitPath, 'utf8'));
-  kit.worktree = { autoClose: true, targetSync: 'off' };
+  kit.worktree = { integration: 'local', targetSync: 'off' };
   fs.writeFileSync(kitPath, JSON.stringify(kit, null, 2) + '\n');
   await ensureTaskWorkspaces(ws, kit, 'task-m1');
   await ensureTaskWorkspaces(ws, kit, 'task-m2');
@@ -2044,7 +2044,7 @@ section('零人工收尾：目标快进、重复收尾、失败前置、dry-run/
   const repo = path.join(ws, 'services/backend');
   const kitPath = path.join(ws, '.harness/kit.json');
   const kit = JSON.parse(fs.readFileSync(kitPath, 'utf8'));
-  kit.worktree = { autoClose: true, targetSync: 'safe' };
+  kit.worktree = { integration: 'local', targetSync: 'safe' };
   fs.writeFileSync(kitPath, JSON.stringify(kit, null, 2) + '\n');
 
   await ensureTaskWorkspaces(ws, kit, 'task-a');
@@ -2102,7 +2102,7 @@ section('零人工收尾：目标快进、重复收尾、失败前置、dry-run/
   await run('hk-init', '', ws);
   const kitPath = path.join(ws, '.harness/kit.json');
   const kit = JSON.parse(fs.readFileSync(kitPath, 'utf8'));
-  kit.worktree = { autoClose: true, targetSync: 'safe' };
+  kit.worktree = { integration: 'local', targetSync: 'safe' };
   fs.writeFileSync(kitPath, JSON.stringify(kit, null, 2) + '\n');
   await ensureTaskWorkspaces(ws, kit, 'task-a');
   await ensureTaskWorkspaces(ws, kit, 'task-b');
@@ -2122,6 +2122,111 @@ section('零人工收尾：目标快进、重复收尾、失败前置、dry-run/
   const nm = await run('hk-archive', 'task-b --no-merge', ws);
   ok('--no-merge 只归档文档并保留 stale 槽位', nm.kind === 'success' && nm.text.includes('已归档') && !fs.existsSync(path.join(ws, '.harness/deliverables/task-b')) && !!readWorkspaces(ws).tasks['task-b']);
 }
+// ---------------------------------------------------------------- push 模式（0.4 默认）
+section('归档：push 模式推任务分支（默认）');
+{
+  const { ensureTaskWorkspaces, readWorkspaces, resolveIntegration, guessMrUrl } = await import(path.join(bundleRoot, 'kernel/worktree.js'));
+  // 模式解析与迁移：autoClose 不再有约束力，显式关过的人按 off 处理
+  ok('集成模式默认 push', resolveIntegration({}) === 'push' && resolveIntegration({ worktree: { autoClose: true } }) === 'push');
+  ok('老配置 autoClose:false 迁移为 off（不替人推送）', resolveIntegration({ worktree: { autoClose: false } }) === 'off');
+  ok('显式 integration 优先', resolveIntegration({ worktree: { integration: 'local', autoClose: true } }) === 'local');
+  // MR 链接兜底
+  ok('github 远端拼 compare 链接', guessMrUrl('git@github.com:o/r.git', 'dev', 'feat/x') === 'https://github.com/o/r/compare/dev...feat/x?expand=1');
+  ok('自建 git 服务（scp 形态）拼 compare 链接', guessMrUrl('git@192.168.1.5:g/r.git', 'dev', 'feat/x') === 'https://192.168.1.5/g/r/compare/dev...feat/x');
+  ok('https + 端口的远端也能拼', guessMrUrl('http://192.168.1.5:3000/g/r.git', 'dev', 'feat/x') === 'https://192.168.1.5/g/r/compare/dev...feat/x');
+  ok('无远端可表达的形态不编链接', guessMrUrl('/srv/git/r.git', 'dev', 'feat/x') === null && guessMrUrl('file:///srv/r.git', 'dev', 'feat/x') === null);
+
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'r.git');
+  git('init -q --bare r.git', tmp);
+  git('init -q -b dev seed', tmp);
+  const seed = path.join(tmp, 'seed');
+  fake(tmp, 'seed/app.txt', 'v1');
+  git('add -A && git commit -qm init', seed);
+  git(`remote add origin ${bare}`, seed);
+  git('push -q -u origin dev', seed);
+  git('symbolic-ref HEAD refs/heads/dev', bare);
+
+  const ws = mkws();
+  cleanups.push(ws);
+  fs.mkdirSync(path.join(ws, 'services'), { recursive: true });
+  git(`clone -q ${bare} services/backend`, ws);
+  await run('hk-init', '', ws);
+  const repo = path.join(ws, 'services/backend');
+  const kit = JSON.parse(fs.readFileSync(path.join(ws, '.harness/kit.json'), 'utf8'));
+  ok('hk-init 默认写 integration=push', kit.worktree?.integration === 'push');
+  await ensureTaskWorkspaces(ws, kit, 'task-p1', { forceSlot: true });
+  const slot = path.join(ws, '.worktrees/backend/slot-1');
+  fake(ws, '.worktrees/backend/slot-1/feat.txt', 'work');
+  git('add .', slot);
+  git('commit -m task-work', slot);
+  fake(ws, '.harness/deliverables/task-p1/proposal.md', '# p\n\n审批 1：通过\n');
+  fake(ws, '.harness/deliverables/task-p1/test-report.md', '# t\n\n## 结论\nPASS\n');
+  const r = await run('hk-archive', 'task-p1', ws);
+  ok('默认 push：归档成功并提示已推送', r.kind === 'success' && r.text.includes('已推送') && r.text.includes('feat/harness-task-p1'));
+  ok('默认 push：远端有任务分支', git('branch --list feat/harness-task-p1', bare).trim() !== '');
+  ok('默认 push：本地基线没被合入', !git('log --oneline dev', repo).includes('task-work'));
+  ok('默认 push：本地任务分支已删除', git('branch --list feat/harness-task-p1', repo).trim() === '');
+  ok('默认 push：台账已释放', !readWorkspaces(ws).tasks['task-p1']);
+  ok('默认 push：文档照常归档', !fs.existsSync(path.join(ws, '.harness/deliverables/task-p1')) && fs.existsSync(path.join(ws, '.harness/deliverables/_archive/task-p1/proposal.md')));
+}
+{
+  // 推送失败 → 中止归档（任务保持活跃、文档不归档）
+  const { ensureTaskWorkspaces, readWorkspaces } = await import(path.join(bundleRoot, 'kernel/worktree.js'));
+  const tmp = mkws();
+  cleanups.push(tmp);
+  git('init -q --bare r.git', tmp);
+  git('init -q -b dev seed', tmp);
+  const seed = path.join(tmp, 'seed');
+  fake(tmp, 'seed/app.txt', 'v1');
+  git('add -A && git commit -qm init', seed);
+  const bare = path.join(tmp, 'r.git');
+  git(`remote add origin ${bare}`, seed);
+  git('push -q -u origin dev', seed);
+  const ws = mkws();
+  cleanups.push(ws);
+  fs.mkdirSync(path.join(ws, 'services'), { recursive: true });
+  git(`clone -q ${bare} services/backend`, ws);
+  await run('hk-init', '', ws);
+  const repo = path.join(ws, 'services/backend');
+  git('remote set-url origin /nonexistent/hk-missing.git', repo);
+  const kit = JSON.parse(fs.readFileSync(path.join(ws, '.harness/kit.json'), 'utf8'));
+  await ensureTaskWorkspaces(ws, kit, 'task-p2', { forceSlot: true });
+  const slot2 = path.join(ws, '.worktrees/backend/slot-1');
+  fake(ws, '.worktrees/backend/slot-1/feat.txt', 'work');
+  git('add .', slot2);
+  git('commit -m task-work', slot2);
+  fake(ws, '.harness/deliverables/task-p2/proposal.md', '# p\n\n审批 1：通过\n');
+  fake(ws, '.harness/deliverables/task-p2/test-report.md', '# t\n\n## 结论\nPASS\n');
+  const r = await run('hk-archive', 'task-p2', ws);
+  ok('推送失败 → 中止归档并保持任务活跃', r.kind === 'error' && r.text.includes('推送失败') && fs.existsSync(path.join(ws, '.harness/deliverables/task-p2/proposal.md')) && !!readWorkspaces(ws).tasks['task-p2']);
+}
+{
+  // 无 origin 的仓：退回本地合入，不阻断归档
+  const { ensureTaskWorkspaces, readWorkspaces } = await import(path.join(bundleRoot, 'kernel/worktree.js'));
+  const ws = mkws();
+  cleanups.push(ws);
+  const repo = path.join(ws, 'services/backend');
+  fs.mkdirSync(repo, { recursive: true });
+  git('init -b dev', repo);
+  fake(ws, 'services/backend/app.txt', 'v1');
+  git('add .', repo);
+  git('commit -m init', repo);
+  await run('hk-init', '', ws);
+  const kit = JSON.parse(fs.readFileSync(path.join(ws, '.harness/kit.json'), 'utf8'));
+  await ensureTaskWorkspaces(ws, kit, 'task-p3', { forceSlot: true });
+  const slot3 = path.join(ws, '.worktrees/backend/slot-1');
+  fake(ws, '.worktrees/backend/slot-1/feat.txt', 'work');
+  git('add .', slot3);
+  git('commit -m task-work', slot3);
+  fake(ws, '.harness/deliverables/task-p3/proposal.md', '# p\n\n审批 1：通过\n');
+  fake(ws, '.harness/deliverables/task-p3/test-report.md', '# t\n\n## 结论\nPASS\n');
+  const r = await run('hk-archive', 'task-p3', ws);
+  ok('无远端仓退回本地合入并释放', r.kind === 'success' && r.text.includes('已本地合入') && !readWorkspaces(ws).tasks['task-p3']);
+  ok('无远端仓合并进基线', fs.existsSync(path.join(repo, 'feat.txt')));
+}
+
 // ---------------------------------------------------------------- hk-sync
 section('hk-sync 资产同步');
 {
@@ -3461,7 +3566,7 @@ section('M4b 面板：lane/claims/注意力/团队动态/配置更新');
     cleanups.push(ws);
     await run('hk-init', '', ws);
     const initialKit = JSON.parse(fs.readFileSync(path.join(ws, '.harness/kit.json'), 'utf8'));
-    ok('新工作区默认开启 autoClose', initialKit.worktree?.autoClose === true && initialKit.worktree?.targetSync === 'safe');
+    ok('新工作区默认 integration=push', initialKit.worktree?.integration === 'push' && initialKit.worktree?.targetSync === 'safe');
     fs.writeFileSync(path.join(ws, '.harness/kit.json'), JSON.stringify({
       version: 1, pack: 'ai-coding', hosts: ['dsh'],
       sources: [{ name: 'backend', path: 'services/backend', role: 'backend', branch: 'dev' }],
@@ -3491,9 +3596,16 @@ section('M4b 面板：lane/claims/注意力/团队动态/配置更新');
     const k3 = JSON.parse(fs.readFileSync(path.join(ws, '.harness/kit.json'), 'utf8'));
     ok('applyMode 保存进 kit.json', r3.ok === true && k3.applyMode === 'review');
     ok('worktree targetSync 非法值拒绝', updateKit(ws, { worktree: { targetSync: 'nope' } }).error !== undefined);
-    const r4 = updateKit(ws, { worktree: { autoClose: true, targetSync: 'ff-only' } });
-    const k4 = JSON.parse(fs.readFileSync(path.join(ws, '.harness/kit.json'), 'utf8'));
-    ok('worktree 收尾配置保存进 kit.json', r4.ok === true && k4.worktree.autoClose === true && k4.worktree.targetSync === 'ff-only');
+    ok('worktree integration 非法值拒绝', updateKit(ws, { worktree: { integration: 'nope' } }).error !== undefined);
+    // 老工作区留着的 autoClose 在写入 integration 时清掉（避免两个键各说各话）
+    const kitPath2 = path.join(ws, '.harness/kit.json');
+    const before = JSON.parse(fs.readFileSync(kitPath2, 'utf8'));
+    before.worktree = { ...(before.worktree ?? {}), autoClose: true };
+    fs.writeFileSync(kitPath2, JSON.stringify(before, null, 2) + '\n');
+    const r4 = updateKit(ws, { worktree: { integration: 'local', targetSync: 'ff-only' } });
+    const k4 = JSON.parse(fs.readFileSync(kitPath2, 'utf8'));
+    ok('worktree 收尾配置保存进 kit.json', r4.ok === true && k4.worktree.integration === 'local' && k4.worktree.targetSync === 'ff-only');
+    ok('写 integration 时清掉遗留 autoClose', k4.worktree.autoClose === undefined);
   }
   // 旧 config.json → kit.json 迁移并在 init 时删除（2026-11-18）
   {

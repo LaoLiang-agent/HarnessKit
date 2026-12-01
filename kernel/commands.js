@@ -14,7 +14,7 @@ import { activeTasks, taskIsPlanning } from './state.js';
 import { assetsLayout, syncAssets } from './sync.js';
 import { claimTask } from './panel.js';
 import { clearAdvanceMarks } from './advance.js';
-import { ensureTaskWorkspaces, releaseTaskWorkspaces, clearTaskWorkspaces, renderWorkspaceNotice, ensureBaselineMirrors, renderAnalysisNotice, ensureTaskAnalysisWorktrees, removeTaskAnalysisWorktrees, parseBaseSpec, describeMainWorktree, recordDecision, readDecisions, clearDecision, readWorkspaces, mergeTaskBranches, reconcileArchivedWorktrees } from './worktree.js';
+import { ensureTaskWorkspaces, releaseTaskWorkspaces, clearTaskWorkspaces, renderWorkspaceNotice, ensureBaselineMirrors, renderAnalysisNotice, ensureTaskAnalysisWorktrees, removeTaskAnalysisWorktrees, parseBaseSpec, describeMainWorktree, recordDecision, readDecisions, clearDecision, readWorkspaces, mergeTaskBranches, pushTaskBranches, resolveIntegration, reconcileArchivedWorktrees } from './worktree.js';
 import { readTaskArchiveConflict, setTaskArchiveConflict, clearTaskArchiveConflict, abortArchiveConflict, applyConflictChoice, commitArchiveConflict, buildConflictDecision, buildManualDecision, conflictSummaryLines } from './archive-conflict.js';
 import { readArchiveFinalizes, readTaskArchiveFinalize, setTaskArchiveFinalize, updateTaskArchiveFinalize, clearTaskArchiveFinalize } from './archive-finalize.js';
 import { acquireTestEnv, releaseTestEnv, describeTestEnv } from './te.js';
@@ -781,6 +781,66 @@ async function hkApply({ agent, rawInput }) {
   return ok(`apply 阶段已启动（任务 **${task}**，profile=${profile}）：\n- 就绪预检 PASS（${readyDoc}）\n- 执行剧本已提交 PM：${flowWorkers(loaded.flow, 'apply').map((w) => w.role).join(' → ')} → ⛔审批 2${feedback ? `\n- 已携带续接反馈` : ''}${wtSummary}${wtOverlap}\n- 审批 2 通过后，PM 把看板置 AWAITING_ARCHIVE 并记录审批 2 ✅，自动续接引擎会接力 \`/hk-archive ${task}\`（无需手动敲；关闭自动续接时由人运行）`);
 }
 
+// --------------------------------------------------------------- 归档前的代码集成
+
+/** push 模式的结果行（dry-run 用 planned 前缀）。 */
+function pushedLines(pushed) {
+  return (pushed?.pushed ?? []).map((x) => (x.planned
+    ? `📝 [dry-run] ${x.repo}：将推送 ${x.branch} → origin`
+    : `🚀 ${x.repo}：\`${x.branch}\` 已推送${x.url ? `（开 MR：${x.url}）` : '（请到远端开 MR）'}`));
+}
+
+/** 已确认推送到远端的仓名集合：释放工作区时跳过"是否已合入"判定。 */
+function trustedOf(pushed) {
+  return new Set((pushed?.pushed ?? []).filter((x) => !x.planned).map((x) => x.repo));
+}
+
+/**
+ * 归档/收尾前的代码集成（三种模式）：
+ *   push  → 推送任务分支（失败即中止归档）；无 origin 的仓退回本地合入
+ *   local → 本地合入目标基线（不推送）
+ *   off   → 不动代码
+ * 返回 { ok: true, mg, pushed } 或 { ok: false, result }（result 直接返回给调用方）。
+ */
+async function integrateBeforeArchive(ws, kit, task, { mode, mergeOverrides, mergeOpts }) {
+  const out = { mg: null, pushed: null };
+  if (mode === 'push') {
+    out.pushed = await pushTaskBranches(ws, kit, task, mergeOverrides, { dryRun: mergeOpts?.dryRun === true });
+    if (out.pushed.failed.length > 0) {
+      return {
+        ok: false,
+        result: err(`归档未执行：任务分支推送失败，任务 **${task}** 仍保持活跃、文档未归档。\n${out.pushed.failed.map((f) => `- ${f.repo}：${f.reason}`).join('\n')}\n\n修好远端/权限/分支冲突后重跑 \`/hk-archive ${task}\`（不会自动 force push）；确认这次先不共享代码可加 \`--no-merge\`。`),
+      };
+    }
+    if (out.pushed.localOnly.length > 0) {
+      out.mg = await mergeTaskBranches(ws, kit, task, mergeOverrides, { ...mergeOpts, onConflict: 'hold', only: new Set(out.pushed.localOnly) });
+    }
+  } else if (mode === 'local') {
+    out.mg = await mergeTaskBranches(ws, kit, task, mergeOverrides, { ...mergeOpts, onConflict: 'hold' });
+  }
+  const mg = out.mg;
+  if (mg?.conflicts?.length > 0) {
+    const record = persistHeldConflicts(ws, task, mg);
+    if (record) {
+      const d = buildConflictDecision(task, record);
+      recordDecision(ws, task, d);
+      return { ok: false, result: decision(d.text, d.code, d.options) };
+    }
+    const summary = conflictSummaryLines({ repos: mg.conflicts.map((c) => ({ repo: c.repo, target: c.target, files: c.details ?? [] })) });
+    return {
+      ok: false,
+      result: err(`归档未执行：工作区收尾被阻断，任务 **${task}** 仍保持活跃，文档未归档。\n${summary.join('\n')}\n${mg.conflicts.map((c) => c.reason).filter(Boolean).join('\n')}\n\n修复后重跑 \`/hk-archive ${task}\`；若只想先归档文档，加 \`--no-merge\`。`),
+    };
+  }
+  if (mg?.refused?.length > 0) {
+    return {
+      ok: false,
+      result: err(`归档未执行：工作区收尾被阻断，任务 **${task}** 仍保持活跃，文档未归档。\n${mergeLines(mg).join('\n')}\n\n修复后重跑 \`/hk-archive ${task}\`；若只想先归档文档，加 \`--no-merge\`。`),
+    };
+  }
+  return { ok: true, ...out };
+}
+
 // --------------------------------------------------------------- /hk-archive
 async function hkArchive({ agent, rawInput, ctx }) {
   const ws = wsRoot(agent);
@@ -789,8 +849,9 @@ async function hkArchive({ agent, rawInput, ctx }) {
   const { flags, positional } = parseArgs(rawInput);
   const task = positional[0];
   if (!task) return err('用法：/hk-archive <任务名> [--merge [仓:分支,…]] [--no-merge] [--dry-run] [--resolve recommended|ours|theirs|manual|--continue|--abort|--finalize]');
-  // 合入确认（B 方案，2026-11-17）：--merge = 人显式确认要把任务分支本地合入目标基线；
-  // 可带 repo:branch 覆盖目标（不带则用任务创建时指定的基线）。合并只做本地提交，不推送。
+  // 集成模式：默认按 kit.worktree.integration——push 推任务分支、合入由人开 MR；
+  // --merge 只影响本次，强制执行"本地合入目标基线（不推送）"；--no-merge 只归档文档。
+  // --merge 可带 repo:branch 覆盖目标（不带则用任务创建时指定的基线）。
   const mergeAsked = flags.merge !== undefined;
   const noMerge = flags['no-merge'] === true;
   const dryRun = flags['dry-run'] === true;
@@ -809,10 +870,9 @@ async function hkArchive({ agent, rawInput, ctx }) {
     return err('`--finalize` 只能单独使用。');
   }
   const mergeOverrides = mergeAsked && typeof flags.merge === 'string' ? parseBaseSpec(flags.merge) : {};
-  // 0.2.0：autoClose 取代 autoMergeClean（旧键兼容）；只做本地合并，不推送。
-  const autoClose = kit.worktree?.autoClose === true || kit.worktree?.autoMergeClean === true;
+  // 集成模式三选一（kit.worktree.integration，默认 push）。--merge / --no-merge 只影响本次。
   const targetSync = ['off', 'ff-only', 'safe'].includes(kit.worktree?.targetSync) ? kit.worktree.targetSync : 'safe';
-  const shouldMerge = !noMerge && (mergeAsked || autoClose);
+  const mode = noMerge ? 'off' : (mergeAsked ? 'local' : resolveIntegration(kit));
   const mergeOpts = { syncTarget: targetSync, dryRun };
 
   const taskDir = path.join(harnessDir(ws), 'deliverables', task);
@@ -870,40 +930,34 @@ async function hkArchive({ agent, rawInput, ctx }) {
     // 此时活目录已清，正常预检必然失败；这里识别为「只做工作区释放」的收尾模式。
     const wl = readWorkspaces(ws);
     if (wl.tasks?.[task]) {
-      const mg = shouldMerge ? await mergeTaskBranches(ws, kit, task, mergeOverrides, { ...mergeOpts, onConflict: 'hold' }) : null;
-      if (mg) {
-        const record = persistHeldConflicts(ws, task, mg);
-        if (record) {
-          const d = buildConflictDecision(task, record);
-          recordDecision(ws, task, d);
-          return decision(d.text, d.code, d.options);
-        }
-      }
+      const pre = await integrateBeforeArchive(ws, kit, task, { mode, mergeOverrides, mergeOpts });
+      if (!pre.ok) return pre.result;
+      const planLines = [...pushedLines(pre.pushed), ...(pre.mg ? mergeLines(pre.mg) : [])];
       if (dryRun) {
-        return ok(`/hk-archive ${task} 收尾预演（dry-run，未改动任何 ref）：\n${(mg ? mergeLines(mg) : ['（未启用自动收尾）']).join('\n')}`);
+        return ok(`/hk-archive ${task} 收尾预演（dry-run，未改动任何 ref）：\n${(planLines.length ? planLines : ['（无待集成的改动）']).join('\n')}`);
       }
-      const rel = await releaseTaskWorkspaces(ws, kit, task);
+      const rel = await releaseTaskWorkspaces(ws, kit, task, { trusted: trustedOf(pre.pushed) });
       const ta = await removeTaskAnalysisWorktrees(ws, kit, task);
       clearDecision(ws, task);
       const lines = [
-        ...(mg ? mergeLines(mg) : []),
+        ...planLines,
         ...rel.released.map((r) => `${r.placement === 'main' ? '主工作树' : `slot ${r.placement}`} 已释放（${r.source}）`),
         ...rel.stale.map((s) => `⚠️ ${s.source}：${s.reason}`),
         ...(ta.removed > 0 ? [`任务分析工作区已回收 ×${ta.removed}`] : []),
         ...ta.notes,
       ];
-      const mgFailed = mg && (mg.conflicts.length > 0 || mg.refused.length > 0);
-      if (mgFailed) {
-        return err(`任务 **${task}** 已归档，但工作区收尾被阻断：\n${lines.join('\n')}\n\n任务文档已在归档区；修复上述问题后重跑 \`/hk-archive ${task}\`（只做本地合并，推送仍由人执行）。`);
-      }
       if (rel.stale.length > 0) {
         const targets = [...new Set([...rel.stale.map((x) => x.source)])]
           .map((src) => `${src}→${(wl.tasks?.[task]?.repos?.[src]?.base) ?? '?'}`).join('、');
         const hint = noMerge
-          ? `已按 \`--no-merge\` 跳过代码收尾；确认合入目标基线（${targets}）后重跑不带该旗标：`
-          : `确认要本地合入目标基线（${targets}）后运行：`;
-        const command = noMerge ? `/hk-archive ${task}` : `/hk-archive ${task} --merge`;
-        return err(`任务 **${task}** 已归档，但工作区仍未释放：\n${lines.join('\n')}\n\n${hint}\n\`${command}\`（只做本地合并，推送仍由人执行）`);
+          ? `已按 \`--no-merge\` 跳过代码收尾；确认后重跑不带该旗标：`
+          : mode === 'off'
+            ? `已按 \`worktree.integration=off\` 跳过代码收尾；确认要本地合入目标基线（${targets}）后运行：`
+            : mode === 'local'
+              ? `确认要本地合入目标基线（${targets}）后运行：`
+              : `处理工作树里的未提交改动后重跑：`;
+        const command = mode === 'off' && !noMerge ? `/hk-archive ${task} --merge` : `/hk-archive ${task}`;
+        return err(`任务 **${task}** 已归档，但工作区仍未释放：\n${lines.join('\n')}\n\n${hint}\n\`${command}\``);
       }
       return ok(`任务 **${task}** 已归档，残留工作区已收尾：\n${lines.join('\n') || '（无残留）'}`);
     }
@@ -958,32 +1012,19 @@ async function hkArchive({ agent, rawInput, ctx }) {
     }
   }
 
-  // 0.2.0：收尾前置。干净可合入时先同步目标并合入；失败则任务保持活跃、文档不归档，
-  // 避免出现「已归档但 slot 还 stale」的中间态。--no-merge 保留旧行为（只归档文档）。
+  // 收尾前置：集成失败则任务保持活跃、文档不归档，避免「已归档但代码没出去/工作区没释放」。
+  // 默认 push：先推任务分支，合入由人开 MR；local 仍本地合入；off 只归档文档。
   if (dryRun) {
-    const mgPlan = shouldMerge ? await mergeTaskBranches(ws, kit, task, mergeOverrides, mergeOpts) : null;
-    const planLines = mgPlan ? mergeLines(mgPlan) : ['（未启用自动收尾，将只归档文档）'];
+    const pre = await integrateBeforeArchive(ws, kit, task, { mode, mergeOverrides, mergeOpts });
+    if (!pre.ok) return pre.result;
+    const planLines = [...pushedLines(pre.pushed), ...(pre.mg ? mergeLines(pre.mg) : [])];
+    if (planLines.length === 0) planLines.push(mode === 'off' ? '（只归档文档，不动代码）' : '（无改动需要集成）');
     return ok(`/hk-archive ${task} 预演（dry-run，未改动任何文件/ref）：\n${planLines.join('\n')}\n\n门禁已通过；去掉 --dry-run 即执行。`);
   }
-  let mgBefore = null;
-  if (shouldMerge) {
-    mgBefore = await mergeTaskBranches(ws, kit, task, mergeOverrides, { ...mergeOpts, onConflict: 'hold' });
-    if (mgBefore.conflicts.length > 0) {
-      const record = persistHeldConflicts(ws, task, mgBefore);
-      if (record) {
-        const d = buildConflictDecision(task, record);
-        recordDecision(ws, task, d);
-        return decision(d.text, d.code, d.options);
-      }
-      const summary = conflictSummaryLines({ repos: mgBefore.conflicts.map((c) => ({
-        repo: c.repo, target: c.target, files: c.details ?? [],
-      })) });
-      return err(`归档未执行：工作区收尾被阻断，任务 **${task}** 仍保持活跃，文档未归档。\n${summary.join('\n')}\n${mgBefore.conflicts.map((c) => c.reason).filter(Boolean).join('\n')}\n\n修复后重跑 \`/hk-archive ${task}\`；若只想先归档文档，加 \`--no-merge\`。`);
-    }
-    if (mgBefore.refused.length > 0) {
-      return err(`归档未执行：工作区收尾被阻断，任务 **${task}** 仍保持活跃，文档未归档。\n${mergeLines(mgBefore).join('\n')}\n\n修复后重跑 \`/hk-archive ${task}\`；若只想先归档文档，加 \`--no-merge\`。`);
-    }
-  }
+  const integrated = await integrateBeforeArchive(ws, kit, task, { mode, mergeOverrides, mergeOpts });
+  if (!integrated.ok) return integrated.result;
+  const mgBefore = integrated.mg;
+  const pushed = integrated.pushed;
 
   // Bind before collecting metrics: the archive command's own session is the
   // last reliable capture point, and metrics must not depend on a previous
@@ -1056,18 +1097,24 @@ async function hkArchive({ agent, rawInput, ctx }) {
     specMemory: 'pending',
   });
 
-  // worktree 收尾：合入已在前置阶段完成；这里只释放槽位/切回基线并删除已合入分支。
-  const wtResult = await releaseTaskWorkspaces(ws, kit, task);
+  // worktree 收尾：push 模式下分支已在远端，release 按"已推送"跳过合入判定；
+  // local 模式合入已在前置阶段完成；这里只释放槽位/切回基线并删除本地任务分支。
+  const wtResult = await releaseTaskWorkspaces(ws, kit, task, { trusted: trustedOf(pushed) });
   const taCleanup = await removeTaskAnalysisWorktrees(ws, kit, task);
   const staleLines = wtResult.stale.map((s) => `⚠️ ${s.source}：${s.reason}`);
   const confirmHint = wtResult.stale.length > 0
     ? [noMerge
         ? `已按 \`--no-merge\` 跳过代码收尾；确认合入目标基线后重跑不带该旗标：\`/hk-archive ${task}\``
-        : `收尾后仍有槽位未释放；确认合入目标基线后运行：\`/hk-archive ${task} --merge\`（可用 \`--merge 仓:分支\` 覆盖目标；只本地合并，推送由人执行）`]
+        : mode === 'off'
+          ? `已按 \`worktree.integration=off\` 跳过代码收尾；确认合入目标基线后运行：\`/hk-archive ${task} --merge\``
+          : mode === 'local'
+            ? `收尾后仍有槽位未释放；确认合入目标基线后运行：\`/hk-archive ${task} --merge\`（可用 \`--merge 仓:分支\` 覆盖目标；只本地合并，不推送）`
+            : `收尾后仍有槽位未释放（工作树有未提交改动或切回基线失败）；处理后重跑：\`/hk-archive ${task}\``]
     : [];
-  const wtNote = wtResult.missing && taCleanup.removed === 0 && taCleanup.notes.length === 0 && !mgBefore
+  const wtNote = wtResult.missing && taCleanup.removed === 0 && taCleanup.notes.length === 0 && !mgBefore && !pushed?.pushed?.length
     ? ''
     : [
+        ...pushedLines(pushed),
         ...(mgBefore ? mergeLines(mgBefore) : []),
         ...wtResult.released.map((r) => `${r.placement === 'main' ? '主工作树无需处理' : `slot ${r.placement} 已释放（切回基线，目录保留）`}（${r.source}）`),
         ...staleLines,
@@ -1763,7 +1810,7 @@ export function registerCommands(ctx) {
     { name: 'hk-new', description: '启动全流程任务（Bootstrap）：proposal 脚手架 + 需求澄清/profile 判定/定稿编排', hint: '[任务名] <需求描述> [--file <文件或目录>]... [--base <仓:分支,…>] [--auto]', handler: hkNew },
     { name: 'hk-propose', description: '执行 propose 方案阶段（BA→SA→RR→审批1，按 proposal profile）', hint: '[任务名] [--base <仓:分支,…>]', handler: hkPropose },
     { name: 'hk-apply', description: '执行 apply 实施阶段（Dev→CR→TE→审批2；含就绪预检与续接）', hint: '[任务名] [反馈]', handler: hkApply },
-    { name: 'hk-archive', description: '归档任务本轮产物到 _archive 并清空活目录（全流程附带 Spec/Memory Merge 收尾）', hint: '<任务名>', handler: hkArchive },
+    { name: 'hk-archive', description: '归档本轮产物并推送任务分支（默认推分支由人开 MR；--merge 本地合入、--no-merge 只归档文档）', hint: '<任务名>', handler: hkArchive },
     { name: 'hk-te', description: 'TE 环境串行租约（测试环境全局唯一）：acquire 授权/排队、release 释放/退队、status 查看', hint: '[acquire|release <任务名> | status]', handler: hkTe },
     { name: 'hk-local', description: '本机开发配置发现/确认：首次确认后新工作区自动补齐', hint: '[scan|status|approve all|path... | skip path... | mode copy|symlink | apply] [--repo <仓库>]', handler: hkLocal },
     { name: 'hk-sync', description: '资产仓库 git 同步：自动提交 → pull --rebase → 纯追加文件自动三路合并 → push（其余冲突中止回滚转人工；--allow-deletions 放行批量删除）', hint: '[--allow-deletions]', handler: hkSync },

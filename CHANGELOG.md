@@ -8,6 +8,13 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ### Changed
 
+- **归档默认改为「推送任务分支 + 人工开 MR」**（`kit.json` 的 `worktree.integration`，默认
+  `push`）：归档把干净任务分支推到 `origin`（只推任务分支、不推基线），输出 forge 给的开
+  MR/PR 链接，随后释放工作区并删除本地任务分支（远端保留）；基线合入由人在 MR 里完成。
+  `local` 恢复旧的「本地合入、不推送」（`--merge` 只对本次生效），`off` 只归档文档
+  （`--no-merge`）。推送失败中止归档、任务保持活跃且文档不归档；没有 `origin` 的仓退回本地合入。
+  迁移：不再写 `autoClose`，显式关过自动收尾（`autoClose:false`）的工作区保持 `off`，其余
+  升级后直接是 `push`；设置页把「自动收尾」勾选换成三选一，目标同步只在 `local` 下可编辑。
 - 运行时脚本对齐改为**按插件版本执行一次**，不再要求人记得跑 `/hk-doctor --fix`：工作区在
   `.harness/local/packfiles.json` 记下最近对齐的插件版本与内容哈希，三个入口（会话第一步前、
   面板轮询 30s 节流、创建任务前）只读标记——版本没变就只补被删的脚本（几次 `existsSync`），

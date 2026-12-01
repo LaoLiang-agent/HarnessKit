@@ -332,10 +332,10 @@ where it matters. On by default; there is little to configure.
   over when done
 - Claims and progress land in per-member board shards, so concurrent updates never overwrite each
   other
-- Closeout is one click: archiving syncs the base branch, merges a clean task branch, releases the
-  workspace and deletes the merged branch. Conflicts keep the workspace intact for your call, and
-  nothing is ever pushed automatically. A task can also pin which base branch it grows from —
-  handy for backports
+- Closeout is one click: archiving pushes the task branch and gives you a link to open the MR,
+  then releases the workspace. The base branch is untouched by default — merging stays your call.
+  Teams that merge locally can switch to `local` mode (conflicts keep the workspace intact for
+  your decision). A task can also pin which base branch it grows from — handy for backports
 
 **Models where they matter**
 
@@ -357,7 +357,7 @@ equivalent. Four daily entries:
 |---|---|
 | `/hk init [--assets <url\|init\|local>]` | Initialize or repair `.harness/`, bind the asset repository |
 | `/hk task [<task>] <description> [--file <path>]... [--base <repo:branch,...>] [--fix]` | Start a full-flow task; repeat `--file` for materials; `--base` pins the analysis/merge base per repo; `--fix` starts the quick fix path |
-| `/hk close <task> [--merge\|--no-merge] [--dry-run] [--continue\|--abort\|--finalize]` | Archive a round, close the worktree and write run metrics; resume a conflict or confirm asset finalization |
+| `/hk close <task> [--merge\|--no-merge] [--dry-run] [--continue\|--abort\|--finalize]` | Archive a round and push the task branch (default; merging is a human MR), release the workspace, write run metrics; `--merge` merges locally, `--no-merge` archives documents only |
 | `/hk doctor [--fix]` | Health check; `--fix` repairs deterministic gaps |
 
 Advanced aliases remain available:

@@ -421,10 +421,15 @@ export function updateKit(ws, patch) {
     if (patch.worktree.autoClose !== undefined && typeof patch.worktree.autoClose !== 'boolean') {
       return { error: 'worktree.autoClose 必须是布尔值' };
     }
+    if (patch.worktree.integration !== undefined && !['push', 'local', 'off'].includes(patch.worktree.integration)) {
+      return { error: "worktree.integration 必须是 'push' / 'local' / 'off'" };
+    }
     if (patch.worktree.targetSync !== undefined && !['safe', 'ff-only', 'off'].includes(patch.worktree.targetSync)) {
       return { error: "worktree.targetSync 必须是 'safe' / 'ff-only' / 'off'" };
     }
     kit.worktree = { ...(kit.worktree ?? {}), ...patch.worktree };
+    // integration 是唯一的集成口径；写它时清掉遗留 autoClose，避免两个键各说各话。
+    if (patch.worktree.integration !== undefined) delete kit.worktree.autoClose;
   }
   if (patch.autoSync !== undefined) {
     if (typeof patch.autoSync !== 'boolean') return { error: 'autoSync 必须是布尔值' };

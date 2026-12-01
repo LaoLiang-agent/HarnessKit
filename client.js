@@ -1655,7 +1655,8 @@ window.__ModuleLoader__.load({
       });
       const [branches, setBranches] = useState(() => Object.fromEntries((k.sources ?? []).map((s) => [s.name, s.branch ?? ''])));
       const [autoSync, setAutoSync] = useState(k.assets?.autoSync === true);
-      const [autoClose, setAutoClose] = useState(k.worktree?.autoClose === true);
+      // 集成模式：kit.worktree.integration（push 默认）；老配置 autoClose:false 视为 off
+      const [integration, setIntegration] = useState(k.worktree?.integration ?? (k.worktree?.autoClose === false ? 'off' : 'push'));
       const [targetSync, setTargetSync] = useState(k.worktree?.targetSync ?? 'safe');
       const [local, setLocal] = useState(null);
       const [localSel, setLocalSel] = useState({});
@@ -1680,7 +1681,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         setBranches(Object.fromEntries((k.sources ?? []).map((s) => [s.name, s.branch ?? ''])));
         setAutoSync(k.assets?.autoSync === true);
-        setAutoClose(k.worktree?.autoClose === true);
+        setIntegration(k.worktree?.integration ?? (k.worktree?.autoClose === false ? 'off' : 'push'));
         setTargetSync(k.worktree?.targetSync ?? 'safe');
         setTeamModels(Object.entries(k.models ?? {}).map(([name, m]) => toModelRow(name, m)));
         setLocalModels(Object.entries(k.localModels ?? {}).map(([name, m]) => toModelRow(name, m)));
@@ -2037,19 +2038,30 @@ window.__ModuleLoader__.load({
           h('div', { style: S.section },
             h('div', { style: S.secTitle }, '任务收尾'),
             h('div', { style: { fontSize: 12, color: V.sub, marginBottom: 8 } },
-              '开启后归档会先同步目标基线并本地合入干净任务分支；冲突、目标脏或分叉时停下，不会自动 push。'),
-            h('label', { style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, marginBottom: 8, cursor: 'pointer' } },
-              h('input', { type: 'checkbox', checked: autoClose, onChange: (e) => setAutoClose(e.target.checked) }),
-              '归档时自动收尾（autoClose）'),
-            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, fontSize: 12 } },
+              '归档时如何集成代码。推送任务分支只推任务分支、不推基线，合入由你在 forge 上开 MR/PR 完成；本地合入只改本机，不推送。'),
+            ['push', 'local', 'off'].map((m) => h('label', { key: m, style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, marginBottom: 6, cursor: 'pointer' } },
+              h('input', { type: 'radio', name: 'hk-integration', checked: integration === m, onChange: () => setIntegration(m) }),
+              h('span', null, m === 'push'
+                ? '推送任务分支（推荐）：推到远端后由你开 MR/PR 合入'
+                : m === 'local'
+                  ? '本地合入基线：只在本机合并，不推送'
+                  : '只归档文档：不动代码'))),
+            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, fontSize: 12, opacity: integration === 'local' ? 1 : 0.5 } },
               h('span', { style: { minWidth: 96, color: V.sub } }, '目标同步'),
-              h('select', { style: { ...S.select, width: 150 }, value: targetSync, onChange: (e) => setTargetSync(e.target.value) },
+              h('select', {
+                style: { ...S.select, width: 150 },
+                value: targetSync,
+                disabled: integration !== 'local',
+                onChange: (e) => setTargetSync(e.target.value),
+              },
                 h('option', { value: 'safe' }, 'safe（推荐）'),
                 h('option', { value: 'ff-only' }, 'ff-only（严格）'),
                 h('option', { value: 'off' }, 'off（不同步）'))),
+            h('div', { style: { fontSize: 11, color: V.sub, marginBottom: 8 } },
+              '目标同步只在"本地合入基线"模式生效。'),
             h('button', {
               style: S.btn(busy, true), disabled: busy,
-              onClick: () => saveConfig({ worktree: { autoClose, targetSync } }, '任务收尾配置已保存'),
+              onClick: () => saveConfig({ worktree: { integration, targetSync } }, '任务收尾配置已保存'),
             }, '保存')),
           h('div', { style: S.section },
             h('div', { style: S.secTitle }, '自动同步'),

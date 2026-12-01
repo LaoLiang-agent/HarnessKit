@@ -77,12 +77,15 @@ Source writes are blocked until the quality gate is recorded; `reset --hard`, `c
 Four daily entries cover the workflow: `/hk init`, `/hk task`, `/hk close`, `/hk doctor`. Existing
 `/hk-*` commands remain as advanced aliases.
 
-`/hk close` enables `worktree.autoClose` by default for new workspaces. It aligns the local target
-with `origin` according to `targetSync` (default `safe`, local only), merges a clean task branch
-locally, releases the slot and deletes the merged task branch. It never pushes. On a conflict it keeps the merge in a local detached worktree and offers
-"keep target / keep task / resolve manually / defer archive" in the panel; `--continue` commits the
-resolution and resumes archiving, `--abort` cleans it up. A dirty or diverged target still stops
-before archiving. `--no-merge` archives documents only; `--dry-run` previews. After archiving, a local
+`/hk close` integrates code according to `worktree.integration` (default `push`): it
+**pushes the clean task branch to origin** and leaves merging to a human-opened MR/PR, so the local
+base branch gains no merge commit; a failed push aborts the archive (task stays active, documents
+stay). `local` mode instead aligns the local target with `origin` per `targetSync` (default `safe`,
+local only), merges the task branch locally without pushing, and releases the slot; conflicts are
+kept in a local detached worktree with "keep target / keep task / resolve manually / defer archive"
+options, and `--continue` / `--abort` resume or clean up. A dirty or diverged target still stops
+before archiving. `off` archives documents only. `--merge` forces `local` for one run, `--no-merge`
+behaves as `off`, `--dry-run` previews. After archiving, a local
 finalization record prompts `/hk-sync`, then `/hk-archive <task> --finalize` to confirm
 Spec/Memory closeout; finalize checks the asset tree is clean, synced, and spec/memory gates pass.
 The prompt follows live git state, not the archive-time snapshot: new local commits or edits after

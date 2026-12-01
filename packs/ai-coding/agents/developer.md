@@ -134,7 +134,7 @@ PM 在首条消息必须告知 `PROFILE=<quick|standard|refactor>`。Dev 按下�
   「测试红了」但日志里连预期的失败路径都没进。
   同理，**验证注入是否真的生效**要读日志/调用栈，不能只看「测试红了」。
 - **打包纪律**：全量基线已由 `/hk-apply` 前置校验 3c+ 自动执行（`build_baseline.py`），Dev **禁止手动/重复执行全量 package**。改码后由 dev-gate hook 自动执行差量打包（`package-incr`）。**禁止**在 build-test / verify.py / TE 阶段重复执行全量 package——全量只跑一次（基线），之后一律增量
-- **子模块流程**：修改 services/ 后必须按流程走（本地 commit → CR → TE → archive 时 push）
+- **子模块流程**：修改 services/ 后必须按流程走（本地 commit → CR → TE → 归档；归档时内核会把任务分支推到远端，Dev 不自行 push/合入基线）
 - **同步 codebase-guide**：如有架构变动，同步更新受影响的 codebase-guide 文件
 - **禁止越界测试**：不创建、不修改、不运行**整套 E2E**（`npx playwright test` / 跑 `e2e/` 目录用例），整套验收是 TE 的职责
 - **受限探针（2026-11-29 定；实测某任务 Dev 跑了 46 次浏览器探针、58 分钟）**：为自查自己这轮改动的 UI 渲染，允许写一次性探针脚本，但必须满足三条——
