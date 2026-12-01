@@ -107,11 +107,21 @@ TE 同时服务三档 profile，具体执行差异由 PM 在 Task 中显式告�
 - **环境新鲜度前置（取证前必查）**：取证前先确认**运行中的后端进程启动时间晚于本轮代码提交时间**，
   且**构建产物**（jar / 二进制 / dll 等，位置见该子工程 `.harness/build.json` 的打包命令或打包脚本）的
   mtime 亦晚于提交；任一不满足 → 先按 `build.json` 声明的打包命令重新打包（有 `package-incr`
-  （增量）字段用增量，否则用 `package`），再**重启后端**（前端按需重启），然后才取证。
+  （增量）字段用增量，否则用 `package`），再**重启服务**（任何子工程，前端按需），然后才取证。
   **已在运行的旧进程不会因重新打包而自动更新**——不重启就取证，会拿旧代码跑出「凭空 PASS」
   （实录：运行中后端早于本轮 commit，取证拿到的仍是旧实现的行为；机理见工程记忆 infra 分类
   「打包后仍需重启才生效」相关条目）。
   重启前后若基线有差异，须留档。
+- **启动服务只走唯一执行入口（2026-12-01 定，语言无关）**：
+  `python3 .harness/scripts/harness.py run-field <子工程名> start`。它按该子工程的 `.env-cache` 注入运行时
+  （Java/JDK、Node、Go、Python 的版本），按 `build.json` 的 `start-ok` 判据等就绪，并在**进程提前退出时
+  秒级失败**并回日志尾部；同名 `stop` 停服务。分三档：
+  - 有 `start` 且声明了 `start-ok` → 直接用 run-field；
+  - 有 `start` 但没 `start-ok` → 先补判据（未声明 = 未验证 ≠ 通过），或 run-field 起 + `wait_ready --port/--pid` 判定；
+  - 没有 `start`（库 / 无长驻服务）→ 不需要启动。
+  **禁止**照 `build.json` 原文裸跑 `mvn` / `npm` / `cargo` / `dotnet`：那会绕过 `.env-cache` 用系统默认运行时
+  （实测 2026-11-30：默认 GraalVM 17 启动后端，cglib `InaccessibleObjectException` 秒退，TE 盲等 570 秒才发现）。
+  老工作区若 `wait_ready.py --help` 里没有 `--pid`/`--fail-on`，先 `/hk-doctor --fix` 刷新脚本再等。
 - **环境可达性防伪（探测前必做通配对照）**：判定任何「依赖环境是否可达 / 端口是否可用」之前，
   **必须先用一个保证不存在的主机名与一个保证无服务的端口做同样的探测作为对照**——推荐
   `.invalid` 结尾的域名（RFC 2606 保留 TLD，**永不可能**真正解析）与一个高位随机端口。
@@ -128,8 +138,9 @@ TE 同时服务三档 profile，具体执行差异由 PM 在 Task 中显式告�
   > 它们不依赖外部网络，**可跨轮次复用**。拿「某个已知在用的外部主机/端口」作**正向对照**会随 VPN / 隧道段切换而失效，
   > 使同一结论**不可复现**（典型表现：上一稿还通的外部对照，下一稿已 timeout，被迫改用本地对照组）。外部对照仅作补充。
 - **等待即结束，禁止 sleep 轮询（2026-11-29 定；实测某任务 TE 用 131 次 sleep 花了 106 分钟）**：
-  等就绪用 `python3 .harness/scripts/wait_ready.py --file /tmp/be.log --grep 'Started IIOTApplication' --timeout 300`
-  或 `--port 127.0.0.1:9778`；E2E 直接前台跑完（命令自己会阻塞到进程结束）再读日志，
+  等就绪用 `python3 .harness/scripts/wait_ready.py --file /tmp/be.log --grep 'Started IIOTApplication' --pid <PID> --timeout 300`
+  或 `--port 127.0.0.1:9778`；`--pid` 会在进程退出时立即失败，`--fail-on 'APPLICATION FAILED TO START'`
+  可在日志命中致命标记时立即失败并回尾部 20 行——**不要对一个已经崩掉的进程盲等到超时**；E2E 直接前台跑完（命令自己会阻塞到进程结束）再读日志，
   必须后台时用 `job_output(wait: true)`，不要起进程再 `sleep` 轮询。
   bash 默认 `timeoutMs=60000`，`sleep 75/100/170` 会被截断成多次轮询——**任何等待命令都要显式传 `timeoutMs`**
   （≥ 脚本超时 + 30s）。

@@ -48,15 +48,20 @@ echo '=== B: 引用 ==='; grep -rln 'FeatureBinding' services/backend | grep -v 
 ## 5. 等待：禁止 sleep 轮询
 
 - bash 工具默认 `timeoutMs=60000`。写 `sleep 90` 会被杀在 60 秒，然后只能再发一次——实测某任务因此产生 **131 次轮询，占它 6 小时生命周期里的 2.2 小时工具等待**。
+- **启动服务优先用 `python3 .harness/scripts/harness.py run-field <子工程名> start`**（跨语言）：
+  它按子工程 `.env-cache` 注入运行时（Java/JDK、Node、Go、Python 版本），按 `start-ok` 判据等就绪，
+  并在**进程提前退出时秒级失败**；不要照 `build.json` 原文裸跑（会绕过 `.env-cache` 用系统默认运行时）。
+- 自己起进程（run-field 不适用）时：把 PID 交给 `wait_ready --pid`，再加 `--fail-on` 认致命标记
+  （`APPLICATION FAILED TO START` / `BUILD FAILURE` / `Address already in use`）；**日志已报错还继续等 = 白等**。
 - 等就绪统一用脚本，一次调用完成：
 
 ```sh
 python3 .harness/scripts/wait_ready.py --port 127.0.0.1:9778 --timeout 300
-python3 .harness/scripts/wait_ready.py --file /tmp/be.log --grep 'Started IIOTApplication' --timeout 300
+python3 .harness/scripts/wait_ready.py --file /tmp/be.log --grep 'Started IIOTApplication' --pid <PID> --fail-on 'APPLICATION FAILED TO START' --timeout 300
 python3 .harness/scripts/wait_ready.py --url http://127.0.0.1:9778/api/health --timeout 120
 ```
 
-- 若 `.harness/scripts/wait_ready.py` 不存在（老工程未物化），先跑 `/hk-doctor --fix` 补齐再调用；不要绕回 `sleep` 轮询。
+- 若 `.harness/scripts/wait_ready.py` 不存在，或 `--help` 里没有 `--pid`/`--fail-on`（老工程脚本未刷新），先跑 `/hk-doctor --fix` 补齐再调用；不要绕回 `sleep` 轮询。
 - 调用时显式传 `timeoutMs` ≈ (脚本 `--timeout` + 30) × 1000，否则 60 秒就被杀。
 - 长任务（构建、E2E）用后台 job + `job_output(wait: true)`；收尾 `job_kill` 或确认已 settle，不留孤儿进程。
 - 自写等待循环必须带截止时间与成功/失败标记，结束时打 `tail -30` 日志。

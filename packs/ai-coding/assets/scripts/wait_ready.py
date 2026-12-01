@@ -13,8 +13,12 @@
   位置参数自动判定：http(s):// → URL；HOST:PORT → TCP；其余 → 文件路径。
   --file 配合 --grep 时，等待文件中出现该文本（默认子串，加 --regex 用正则）。
 
-退出码: 0 就绪 / 2 超时 / 1 用法或环境错误
-输出: 成功一行 `READY …`；超时一行 `TIMEOUT … (last: …)`；进度写 stderr，每 30 秒一行。
+  --pid <PID>       进程已退出 → 立即失败（不再盲等到超时）
+  --fail-on <TEXT>  日志命中致命标记（可重复）→ 立即失败，回尾部 20 行（与 --regex 同用）
+
+退出码: 0 就绪 / 2 超时 / 3 进程已退出或命中致命标记 / 1 用法或环境错误
+输出: 成功一行 `READY …`；超时一行 `TIMEOUT … (last: …)`；快速失败一行 `FAILED …`；
+      进度与失败明细写 stderr，每 30 秒一行。
 """
 from __future__ import annotations
 
@@ -119,6 +123,57 @@ def resolve_target(args: argparse.Namespace) -> tuple[str, str]:
     return "file", t
 
 
+def process_alive(pid: int) -> bool:
+    """跨平台判断进程是否存活（只读，不发信号、不误杀）。"""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        SYNCHRONIZE = 0x00100000
+        WAIT_TIMEOUT = 0x00000102
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+        if not handle:
+            return False
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def fatal_marker(path: str | None, markers, is_regex: bool) -> str | None:
+    """日志尾部命中任一致命标记则返回该标记。"""
+    if not markers or not path or not os.path.isfile(path):
+        return None
+    text = _read_tail(path)
+    for marker in markers:
+        try:
+            hit = re.search(marker, text) if is_regex else (marker in text)
+        except re.error as exc:
+            raise ValueError(f"--fail-on 正则非法: {exc}")
+        if hit:
+            return marker
+    return None
+
+
+def _tail_excerpt(path: str, lines: int = 20, width: int = 300) -> str:
+    """失败时回一段日志尾部，帮人/模型直接看到原因。"""
+    try:
+        text = _read_tail(path)
+    except NotReady:
+        return ""
+    tail = text.splitlines()[-lines:]
+    return "\n".join(line[:width] for line in tail)
+
+
 def describe(kind: str, value: str, args: argparse.Namespace) -> str:
     if kind == "file" and args.grep:
         return f"{value} contains {args.grep!r}"
@@ -141,6 +196,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--interval", type=float, default=2.0, help="探测间隔秒数（默认 2）")
     parser.add_argument("--attempt-timeout", type=float, default=3.0, help="单次探测超时秒数（默认 3）")
     parser.add_argument("--expect-status", type=int, help="--url 要求精确 HTTP 状态码")
+    parser.add_argument("--pid", type=int, help="进程 PID：进程退出即失败（退出码 3），不再盲等")
+    parser.add_argument("--fail-on", action="append", default=None, metavar="TEXT",
+                        help="配合 --file：日志命中该致命标记（可重复）即失败（退出码 3）；与 --regex 同用")
     parser.add_argument("--quiet", action="store_true", help="不输出进度，只保留最终一行")
     args = parser.parse_args(argv)
 
@@ -155,8 +213,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.grep and kind != "file":
         _log("wait_ready: --grep 只能配合 --file 使用")
         return 1
+    if args.fail_on and kind != "file":
+        _log("wait_ready: --fail-on 只能配合 --file 使用（没有日志就无从判致命标记）")
+        return 1
+    if args.pid is not None and args.pid <= 0:
+        _log("wait_ready: --pid 必须为正整数")
+        return 1
 
     label = describe(kind, value, args)
+    log_path = args.file or (value if kind == "file" else None)
     deadline = time.monotonic() + args.timeout
     started = time.monotonic()
     next_progress = started + PROGRESS_EVERY
@@ -165,6 +230,19 @@ def main(argv: list[str] | None = None) -> int:
 
     while True:
         tries += 1
+        if args.pid is not None and not process_alive(args.pid):
+            print(f"FAILED {label}: process {args.pid} exited before ready (tries={tries})")
+            return 3
+        try:
+            marker = fatal_marker(log_path, args.fail_on, args.regex)
+        except ValueError as exc:
+            _log(f"wait_ready: {exc}")
+            return 1
+        if marker is not None:
+            print(f"FAILED {label}: matched fatal marker {marker!r} (tries={tries})")
+            if log_path:
+                _log(_tail_excerpt(log_path))
+            return 3
         try:
             if kind == "url":
                 detail = check_url(value, args.attempt_timeout, args.expect_status)

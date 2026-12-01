@@ -30,6 +30,13 @@ All notable changes to Harness Kit are documented here. The format follows
   重发前先看上一次是 `started subagent` 还是 `Error:`，已启动就不重发。派发说明同步点明「只写
   `reasoning_effort` 不写 provider/model 也会被拒」。依据 `phm-fix-health-wave`：9 次派发里 2 次因这个
   参数组合白跑，多烧 2 份 10.8K 字符提示 + 2 个步（且提示会在后续每一步重放）。
+- 启动服务统一走唯一执行入口（语言无关）：TE 契约与工具纪律改为
+  `python3 .harness/scripts/harness.py run-field <子工程> start`——按子工程 `.env-cache` 注入运行时
+  （Java/Node/Go/Python 版本），按 `start-ok` 判据等就绪，进程提前退出时秒级失败；无 `start-ok` 先补判据，
+  无 `start`（库）不启动。`wait_ready.py` 新增 `--pid`（进程退出即失败）与 `--fail-on`（日志命中致命
+  标记即失败并回尾部 20 行），退出码 3；对 URL/TCP/文件三种等待都可用。
+  依据 `phm-fix-health-wave`：TE 照 `build.json` 裸跑 `mvn spring-boot:run` 绕过 `.env-cache`，默认
+  GraalVM 17 启动 cglib 秒退，盲等 570 秒才发现；改走 run-field 后 64 秒内就绪或秒级报错。
 
 - 模板**内置在插件里、不再物化进工作区**：新增 `.harness/scripts/template.py` 作为唯一取数入口
   （内置模板 + `.harness/template-overrides/` 覆写，覆写优先），init 流程与 PM 契约改用它；

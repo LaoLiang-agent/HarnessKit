@@ -2901,6 +2901,46 @@ section('探针与等待纪律：probe.py 超时、Dev 探针限流、TE 轮内�
   ok('Dev 契约：常规构建带 -o -q', dev.includes('`-o -q`'));
   ok('TE 契约：禁止 sleep 轮询、轮内复用后端',
     te.includes('wait_ready.py') && te.includes('禁止 sleep 轮询') && te.includes('轮内复用同一个后端'));
+  ok('TE 契约：启动服务统一走 run-field（跨语言）并给出快速失败等待',
+    te.includes('启动服务只走唯一执行入口') && te.includes('run-field') && te.includes('--fail-on')
+    && te.includes('语言无关'));
+  const disciplineSrc = fs.readFileSync(path.join(bundleRoot, 'packs/ai-coding/rules/tool-discipline.md'), 'utf8');
+  ok('工具纪律：启动优先 run-field，自己起进程用 --pid/--fail-on',
+    disciplineSrc.includes('run-field <子工程名> start') && disciplineSrc.includes('--fail-on'));
+
+  // wait_ready.py：进程已退出 / 日志命中致命标记 → 立即失败（不再盲等到超时）
+  const waitScript = path.join(scripts, 'wait_ready.py');
+  ok('wait_ready.py 支持 --pid 与 --fail-on（退出码 3）', (() => {
+    const src = fs.readFileSync(waitScript, 'utf8');
+    return src.includes('process_alive') && src.includes('--fail-on') && src.includes('退出码 3');
+  })());
+  {
+    let code = 0;
+    let out = '';
+    try {
+      out = execFileSync('python3', [waitScript, '--file', '/tmp/hk-wait-missing.log', '--grep', 'x',
+        '--pid', '999999', '--timeout', '30'], { encoding: 'utf8' });
+    } catch (e) {
+      code = e.status ?? -1;
+      out = String(e.stdout ?? '');
+    }
+    ok('进程已退出 → 立即失败（exit 3）', code === 3 && out.includes('exited before ready'));
+  }
+  {
+    const log = path.join(os.tmpdir(), `hk-wait-fail-${process.pid}.log`);
+    fs.writeFileSync(log, 'boot...\nAPPLICATION FAILED TO START\n', 'utf8');
+    let code = 0;
+    let out = '';
+    try {
+      out = execFileSync('python3', [waitScript, '--file', log, '--grep', 'Started',
+        '--fail-on', 'APPLICATION FAILED TO START', '--timeout', '30'], { encoding: 'utf8' });
+    } catch (e) {
+      code = e.status ?? -1;
+      out = String(e.stdout ?? '');
+    }
+    ok('日志命中致命标记 → 立即失败（exit 3）', code === 3 && out.includes('matched fatal marker'));
+    fs.rmSync(log, { force: true });
+  }
 
   const probe = path.join(scripts, 'probe.py');
   ok('probe.py 随包分发', fs.existsSync(probe) && fs.readFileSync(probe, 'utf8').includes('PROBE TIMEOUT'));
