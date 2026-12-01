@@ -153,7 +153,7 @@ export function dispatchSection(kit, workers, localModels = null) {
   }
   lines.push(
     '- 派发带模型的 Worker 前，先用 list_subagent_models 校验 provider/model 可用；',
-    '  可用 → subagent 调用传 provider/model（及 reasoning_effort，如有）：**provider 与 model 必须成对，缺一即报错**；',
+    '  可用 → subagent 调用传 provider/model（及 reasoning_effort，如有）：**provider 与 model 必须成对，缺一即报错；只写 `reasoning_effort` 不写 provider/model 也会被拒——三者要么都写、要么都不写**；',
     '  不可用或报错 → **不带 provider/model 任何参数**重新派发（= 会话默认），并在汇报中告知人「模型映射失效，已降级」；',
     '- 未映射的逻辑模型、或映射缺 provider（无法成对）→ 直接按会话默认派发，不必校验、不传任何模型参数。',
     '- 可用性是会话级作用域：子模型路由默认限父会话当前模型；其他 provider 需人在 DSH 会话的模型选择里显式授权子智能体路由。',

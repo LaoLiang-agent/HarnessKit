@@ -490,6 +490,14 @@ section('hk-new Bootstrap 脚手架');
     steered[0].includes('wait_ready.py') &&
     steered[0].includes('禁止裸 `| head -N`'));
   ok('Worker 工具纪律排在 PM 运行时纪律之前', steered[0].indexOf('## Worker 工具纪律') < steered[0].indexOf('## 运行时纪律'));
+  ok('Worker 工具纪律含收工回报上限（三段式）',
+    steered[0].includes('## 8. 收工回报') && steered[0].includes('1500 字符')
+    && steered[0].includes('证据指针') && steered[0].includes('待裁决'));
+  ok('裁决项超 3 条不丢信息（计数 + 指针 + 阻塞项不省略）',
+    steered[0].includes('另 N 条') && steered[0].includes('BLOCK：N 项')
+    && steered[0].includes('不得被字数上限吞掉'));
+  ok('3 条上限只约束 Worker→PM，明示人不适用',
+    steered[0].includes('只约束 Worker → PM') && steered[0].includes('不能拿「另 N 条」打发人'));
   const dup = await run('hk-new', 'device-onboard 重复', ws, []);
   ok('任务目录已存在 → 拒绝重复', dup.kind === 'error');
   const badFile = await run('hk-new', 't-x 描述 --file nope.md', ws, []);
@@ -938,6 +946,8 @@ section('模型路由解析');
   ok('路由收集：空/坏映射容忍', collectModelRoutes(null).length === 0 && collectModelRoutes({ models: { x: { provider: '', model: 'm' }, y: { provider: 'p' } } }).length === 0);
   const sec = dispatchSection(kit, [{ role: 'solution-architect', logical: 'reasoning' }, { role: 'developer', logical: 'reasoning' }]);
   ok('dispatchSection 含两级键说明与来源标注', sec.includes('两级键') && sec.includes('角色映射 solution-architect') && sec.includes('逻辑模型 reasoning'));
+  ok('dispatchSection 明示 reasoning_effort 不可单独传',
+    sec.includes('只写 `reasoning_effort`') && sec.includes('要么都写、要么都不写'));
 }
 {
   // 本机覆盖：local 角色 > team 角色 > local 逻辑 > team 逻辑 > 会话默认
@@ -3641,6 +3651,15 @@ section('阅读纪律：分级读取、handoff 模板、文档索引与 doctor �
   ok('PM 契约引用内置 handoff 模板与预算', pm.includes('template.py handoff.md') && pm.includes('模板内置在插件里') && pm.includes('≤150 行'));
   ok('PM 契约禁止清单写全文并要求回看段', pm.includes('禁止写「全文」') && pm.includes('回看段'));
   ok('PM 契约含返工收敛（连续 2 次打回升级）', pm.includes('返工收敛') && pm.includes('连续 2 次打回'));
+  ok('PM 契约收回报先读三段、不整份读交付物',
+    pm.includes('读交付物与收回报') && pm.includes('≤1500 字符') && pm.includes('禁止整份读')
+    && pm.includes('单次 ≤100 行'));
+  ok('PM 对「另 N 条 / BLOCK：N 项」必须按指针读清单节',
+    pm.includes('另 N 条') && pm.includes('BLOCK：N 项') && pm.includes('问题清单 / 待确认问题'));
+  ok('PM 呈报人时不受 3 条限制且不得截断',
+    pm.includes('对人没有 3 条上限') && pm.includes('逐条列出') && pm.includes('不得截断'));
+  ok('PM 契约含派发自检（模型三件套 + 先看结果再重发）',
+    pm.includes('派发自检') && pm.includes('要么都写，要么都不写') && pm.includes('先看上一次的结果再重发'));
   const core = fs.readFileSync(path.join(bundleRoot, 'packs/ai-coding/rules/core.md'), 'utf8');
   ok('core 含三级读取分级', core.includes('L1 清单内') && core.includes('L2 当前轮资产') && core.includes('L3 历史归档'));
   ok('core 要求先取章节表再局部读', core.includes('doc_index.py') && core.includes("grep -n '^## '") && core.includes('单次 ≤300 行'));

@@ -16,6 +16,20 @@ All notable changes to Harness Kit are documented here. The format follows
 - 自动刷新失败（只读盘等）或脚本被本地改动时进面板「需要你」，点「处理」即 `/hk-doctor --fix`；
   `/hk-doctor` 的漂移检查同步区分「插件写入但落后」与「本地改过」，修复提示由「重跑 `/hk-init`」
   改为 `/hk-doctor --fix`（先刷新脚本、再物化，原文件先备份）。
+- Worker 收工回报加硬上限：最终消息 **≤1500 字符**、固定三段（结论 / 证据指针 / 待裁决），
+  交付物正文不得搬进回报，进度不再用 `send_message` 汇报。**待裁决只列需要拍板的条目、最多 3 条**，
+  超出写「另 N 条，见 `<文件>§<章节>`」；阻塞项与失败项不受字数上限约束——BLOCK 的每一项必须
+  完整落进交付物的问题清单，回报给「数量 + 指针」，禁止用「待裁决：无」掩盖。PM 契约新增
+  「读交付物与收回报」：只读结论、阅读索引与失败项，收到 `BLOCK：N 项` 或「另 N 条」时必须按指针
+  读清单节（≤100 行）再裁决；禁止整份读 `requirements` / `design` / `impact-analysis` /
+  `code-review` / `test-report`，取窗口单次 ≤100 行。**「≤3 条」只约束 Worker→PM**：对人呈报不受
+  限制，PM 必须逐条列出（标注阻塞 / 可选）并附清单链接，弹窗只做二选一、不替代清单，不得截断或
+  只给计数。依据 `phm-fix-health-wave` 实测：PM 上下文
+  22% 花在整份读交付物、21.8% 花在 Worker 回报重放（38 条 / 21.3 万字符，且之后每一步都重放）。
+- 派发自检：PM 契约新增「派发自检」——`provider` / `model` / `reasoning_effort` 要么都写、要么都不写；
+  重发前先看上一次是 `started subagent` 还是 `Error:`，已启动就不重发。派发说明同步点明「只写
+  `reasoning_effort` 不写 provider/model 也会被拒」。依据 `phm-fix-health-wave`：9 次派发里 2 次因这个
+  参数组合白跑，多烧 2 份 10.8K 字符提示 + 2 个步（且提示会在后续每一步重放）。
 
 - 模板**内置在插件里、不再物化进工作区**：新增 `.harness/scripts/template.py` 作为唯一取数入口
   （内置模板 + `.harness/template-overrides/` 覆写，覆写优先），init 流程与 PM 契约改用它；
