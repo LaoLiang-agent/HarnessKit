@@ -321,28 +321,30 @@ Most of the time you do nothing:
 
 ### Parallelism and model routing
 
-- Task branch base: when a task was created with `--base` and the main worktree is clean, apply
-  fetches that base and switches the main worktree to a new task branch; dirty worktrees or foreign
-  harness branches still use a slot or ask for a decision
-- Pooled worktrees: concurrent tasks reuse a worktree slot per repository instead of fighting over
-  one branch
-- Test-environment lease: `/hk-te` keeps one task at a time on the single test environment
-- Model routing: team defaults in `kit.json`, per-machine overrides in `.harness/local/models.json`;
-  each level maps a role name (preferred) or logical name (`reasoning`, `coding`, `fast`) to a
-  concrete provider/model; unmapped names fall back to the session default
-- Zero-touch closeout: `/hk close` updates the target branch, merges a clean task branch locally,
-  releases the slot and deletes the merged branch. It never pushes; conflicts keep a local
-  resolution workspace (keep target / keep task / resolve manually) with `--continue` or `--abort`,
-  and ambiguous targets stop before archiving. `--no-merge` archives documents only, `--dry-run`
-  previews the plan.
-- Per-round run records: every archive writes `_archive/<task>/metrics/R<N>.json` with the actual
-  provider/model/effort, token components (uncached input / cache read / output / cache hit rate),
-  steps and tool calls, active duration versus wall clock, tool failures and context cost (peak /
-  average / over-budget steps). The panel shows the same summary live. No prompts, message bodies or
-  raw session ids are recorded.
-- Sharded boards: claims and board writes land in `tasks/<member>/board.md`, so each person only
-  edits their own shard and concurrent writers no longer overwrite each other. The legacy single
-  `board.md` stays as a permanent "unassigned" lane, so old and new plugin versions coexist.
+Several people and several tasks at once without stepping on each other — and model spend goes
+where it matters. On by default; there is little to configure.
+
+**Parallel without collisions**
+
+- Concurrent tasks each claim their own workspace, so branches never pollute each other; workspaces
+  are recycled automatically after archiving
+- With a single test environment, tasks queue for it automatically: one occupant at a time, handed
+  over when done
+- Claims and progress land in per-member board shards, so concurrent updates never overwrite each
+  other
+- Closeout is one click: archiving syncs the base branch, merges a clean task branch, releases the
+  workspace and deletes the merged branch. Conflicts keep the workspace intact for your call, and
+  nothing is ever pushed automatically. A task can also pin which base branch it grows from —
+  handy for backports
+
+**Models where they matter**
+
+- Map roles to models in the settings page: strong models for architecture and review, fast ones
+  for mechanical stages; unmapped roles follow the session default
+- The team shares one default mapping; your machine-local override wins and never syncs to anyone
+  else
+- Each round's run record shows which models the task actually used, the token breakdown, steps,
+  duration and context cost — live in the panel. Numbers only; no conversation content is recorded
 
 ---
 
