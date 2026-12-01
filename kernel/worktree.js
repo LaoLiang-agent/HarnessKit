@@ -166,32 +166,54 @@ async function checkoutTaskBranch(repoDir, branch, base) {
 }
 
 /**
- * 为任务分支准备基点：选了任务基线时先 fetch，能用远端最新就用 origin/<base>，
- * 但本地基线领先/分叉时保留本地提交，不强制同步。
- * 返回 { ref, note? } 或 { error }；只读远端 + 建任务分支，不改写本地基线。
+ * 分析/开发基点的 ref 选择（2026-12-01 定）：先 fetch 基线分支（单分支，只更新 origin/<base>），
+ *   本地落后 / 没有本地分支 → 用 origin/<base>；本地领先、分叉 → 用本地；fetch 失败 → 降级用本地并告警。
+ * 只决定"从哪个 ref 建分支/镜像"；台账里记的 base 与主工作树占用判定仍用本地分支名，
+ * 不能把 base 换成 origin/<x>——否则 mainWorktreeState 会认为主树不在基线上，误判占用。
+ * 返回 { ref, ok, fetched, note }（note 只在需要人知道时说：降级、使用远端、分叉）。
+ */
+export async function refreshBaseRef(repoDir, base, { timeoutMs = 30_000 } = {}) {
+  const raw = String(base ?? '').trim();
+  if (!raw || raw === 'HEAD') return { ref: raw || 'HEAD', ok: true, fetched: false, note: null };
+  const name = raw.startsWith('origin/') ? raw.slice('origin/'.length) : raw;
+  const hasLocal = await localBranchExists(repoDir, name);
+  const localRef = hasLocal ? name : raw;
+  if ((await runGit(['remote', 'get-url', 'origin'], { cwd: repoDir })).code !== 0) {
+    return { ref: localRef, ok: true, fetched: false, note: null };
+  }
+  const fetched = await runGit(['fetch', 'origin', name], { cwd: repoDir, timeoutMs });
+  if (fetched.code !== 0) {
+    const reason = `${fetched.stderr || fetched.stdout || ''}`.trim().split('\n')[0] || '网络/权限';
+    return {
+      ref: localRef, ok: false, fetched: false,
+      note: `拉取 origin/${name} 失败（${reason}），按本地基点 ${localRef}，分析/开发基点可能不是最新`,
+    };
+  }
+  const remoteRef = `origin/${name}`;
+  if (!(await refExists(repoDir, remoteRef))) return { ref: localRef, ok: true, fetched: true, note: null };
+  if (!hasLocal) return { ref: remoteRef, ok: true, fetched: true, note: `已使用远端基点 ${remoteRef}` };
+  const [localRev, remoteRev] = await Promise.all([
+    runGit(['rev-parse', name], { cwd: repoDir }).then((r) => r.stdout.trim()),
+    runGit(['rev-parse', remoteRef], { cwd: repoDir }).then((r) => r.stdout.trim()),
+  ]);
+  if (localRev && localRev === remoteRev) return { ref: name, ok: true, fetched: true, note: null };
+  if (await isAncestor(repoDir, name, remoteRef)) {
+    return { ref: remoteRef, ok: true, fetched: true, note: `已使用远端最新基点 ${remoteRef}` };
+  }
+  if (await isAncestor(repoDir, remoteRef, name)) {
+    return { ref: name, ok: true, fetched: true, note: null }; // 本地领先：用本地，不刷屏
+  }
+  return { ref: name, ok: true, fetched: true, note: `本地 ${name} 与 ${remoteRef} 分叉，按本地基点（未强制同步）` };
+}
+
+/**
+ * 为任务分支准备基点（--base 与普通任务统一走 refreshBaseRef）。
+ * 返回 { ref, note? }；只读远端 + 建任务分支，不改写本地基线。
  */
 async function prepareTaskBase(repoDir, base) {
   if (!base || base === 'HEAD') return { ref: base || 'HEAD' };
-  const local = base.startsWith('origin/') ? base.slice('origin/'.length) : base;
-  const hasLocal = await localBranchExists(repoDir, local);
-  const hasOrigin = (await runGit(['remote', 'get-url', 'origin'], { cwd: repoDir })).code === 0;
-  if (!hasOrigin) return hasLocal ? { ref: local } : { ref: base };
-  const fetched = await runGit(['fetch', 'origin', local], { cwd: repoDir, timeoutMs: 30_000 });
-  const remote = `origin/${local}`;
-  if (fetched.code !== 0) {
-    return hasLocal
-      ? { ref: local, note: `拉取 ${remote} 失败，按本地基点 ${local} 创建任务分支` }
-      : { ref: base, note: `拉取 ${remote} 失败，按现有基点 ${base} 创建任务分支` };
-  }
-  if (!(await refExists(repoDir, remote))) return hasLocal ? { ref: local } : { ref: base };
-  if (!hasLocal) return { ref: remote, note: `已使用远端最新基点 ${remote}` };
-  const localRev = (await runGit(['rev-parse', local], { cwd: repoDir })).stdout.trim();
-  const remoteRev = (await runGit(['rev-parse', remote], { cwd: repoDir })).stdout.trim();
-  if (localRev === remoteRev) return { ref: local };
-  if (await isAncestor(repoDir, local, remote)) {
-    return { ref: remote, note: `已使用远端最新基点 ${remote}` };
-  }
-  return { ref: local, note: `本地 ${local} 领先/分叉于 ${remote}，按本地基点创建任务分支（未强制同步）` };
+  const r = await refreshBaseRef(repoDir, base);
+  return r.note ? { ref: r.ref, note: r.note } : { ref: r.ref };
 }
 
 async function isDirty(dir) {
@@ -899,9 +921,9 @@ export async function ensureTaskWorkspaces(ws, kit, task, { branchPrefix = 'feat
       const prev = tEntry.repos[source.name];
       if (!prev) {
         tEntry.repos[source.name] = { placement: 'main', branch: null, base: null };
-        result.assigned.push({ source: source.name, placement: 'main', path: repoDir, branch: null, base: null, reused: false });
+        result.assigned.push({ source: source.name, placement: 'main', path: repoDir, branch: null, base: null, baseRef: null, reused: false });
       } else {
-        result.assigned.push({ source: source.name, placement: 'main', path: repoDir, branch: prev.branch, base: prev.base, reused: true });
+        result.assigned.push({ source: source.name, placement: 'main', path: repoDir, branch: prev.branch, base: prev.base, baseRef: prev.baseRef ?? prev.base, reused: true });
       }
       continue;
     }
@@ -920,6 +942,15 @@ export async function ensureTaskWorkspaces(ws, kit, task, { branchPrefix = 'feat
       }
     }
     const branch = `${branchPrefix}/harness-${task}`;
+    // 基点 ref：先 fetch 基线分支——本地落后就用 origin/<base> 建分支，本地领先/分叉用本地；
+    // fetch 失败降级用本地并告警（不阻断）。台账里记的 base 仍是本地分支名。
+    const prep = await prepareTaskBase(repoDir, base);
+    if (prep.error) {
+      result.refused.push({ source: source.name, reason: prep.error });
+      continue;
+    }
+    const baseRef = prep.ref;
+    if (prep.note) result.notes.push(`${source.name}：${prep.note}`);
 
     // 幂等：本任务已有有效分配 → 复用
     const existing = tEntry.repos[source.name];
@@ -929,14 +960,14 @@ export async function ensureTaskWorkspaces(ws, kit, task, { branchPrefix = 'feat
         // 选了开发基线但主树还停在别的分支（常见是 dev）：删掉旧分配，让下面的
         // selectedBase 规则决定是否从基线切到任务分支；否则保持原有复用行为。
         if (!selectedBase || current === branch) {
-          result.assigned.push({ source: source.name, placement: 'main', path: repoDir, branch, base, reused: true, ready: current === branch });
+          result.assigned.push({ source: source.name, placement: 'main', path: repoDir, branch, base, baseRef, reused: true, ready: current === branch });
         } else {
           delete tEntry.repos[source.name];
         }
       } else {
         const dir = path.join(worktreeRoot(ws, source.name), existing.placement);
         if (fs.existsSync(dir)) {
-          result.assigned.push({ source: source.name, placement: existing.placement, path: dir, branch, base, reused: true });
+          result.assigned.push({ source: source.name, placement: existing.placement, path: dir, branch, base, baseRef, reused: true });
         } else {
           delete tEntry.repos[source.name]; // slot 目录没了，重新分配
         }
@@ -961,13 +992,7 @@ export async function ensureTaskWorkspaces(ws, kit, task, { branchPrefix = 'feat
       && !!main.branch && main.branch !== branch
       && !/^(?:feat|fix)\/harness-/.test(main.branch);
     if (canAdoptSelectedBase && !mainOnAcceptedBranch) {
-      const prep = await prepareTaskBase(repoDir, base);
-      if (prep.error) {
-        result.refused.push({ source: source.name, reason: prep.error });
-        continue;
-      }
-      if (prep.note) result.notes.push(`${source.name}：${prep.note}`);
-      const co = await checkoutTaskBranch(repoDir, branch, prep.ref);
+      const co = await checkoutTaskBranch(repoDir, branch, baseRef);
       if (co.error) {
         result.refused.push({ source: source.name, reason: co.error });
         continue;
@@ -975,19 +1000,13 @@ export async function ensureTaskWorkspaces(ws, kit, task, { branchPrefix = 'feat
       result.notes.push(`${source.name}：主工作树已从 \`${main.branch}\` 切到任务分支 \`${branch}\`（基点 \`${prep.ref}\`）`);
       tEntry.repos[source.name] = { placement: 'main', branch, base };
       ledger.slots[source.name] ??= {};
-      result.assigned.push({ source: source.name, placement: 'main', path: repoDir, branch, base, reused: false, ready: true, switched: true });
+      result.assigned.push({ source: source.name, placement: 'main', path: repoDir, branch, base, baseRef, reused: false, ready: true, switched: true });
       continue;
     }
     if ((!main.occupied || mainOnAcceptedBranch) && !owner) {
       let switched = false;
       if (selectedBase && main.branch !== branch) {
-        const prep = await prepareTaskBase(repoDir, base);
-        if (prep.error) {
-          result.refused.push({ source: source.name, reason: prep.error });
-          continue;
-        }
-        if (prep.note) result.notes.push(`${source.name}：${prep.note}`);
-        const co = await checkoutTaskBranch(repoDir, branch, prep.ref);
+        const co = await checkoutTaskBranch(repoDir, branch, baseRef);
         if (co.error) {
           result.refused.push({ source: source.name, reason: co.error });
           continue;
@@ -997,7 +1016,7 @@ export async function ensureTaskWorkspaces(ws, kit, task, { branchPrefix = 'feat
       }
       tEntry.repos[source.name] = { placement: 'main', branch, base };
       ledger.slots[source.name] ??= {};
-      result.assigned.push({ source: source.name, placement: 'main', path: repoDir, branch, base, reused: false, ready: main.branch === branch || switched, switched });
+      result.assigned.push({ source: source.name, placement: 'main', path: repoDir, branch, base, baseRef, reused: false, ready: main.branch === branch || switched, switched });
       continue;
     }
     if (!owner && !forceSlot) {
@@ -1032,7 +1051,7 @@ export async function ensureTaskWorkspaces(ws, kit, task, { branchPrefix = 'feat
     }
     // 主工作树被本机其他台账任务占用（或其分配已落台账）→ slot
     ledger.slots[source.name] ??= {};
-    const acq = await acquireSlot(ws, repoDir, source.name, task, branch, base, ledger.slots);
+    const acq = await acquireSlot(ws, repoDir, source.name, task, branch, baseRef, ledger.slots);
     if (acq.error) {
       result.refused.push({ source: source.name, reason: acq.error });
       continue;
@@ -1041,7 +1060,7 @@ export async function ensureTaskWorkspaces(ws, kit, task, { branchPrefix = 'feat
     result.notes.push(...(await provisionLocalFiles(ws, source, acq.path)));
     ledger.slots[source.name][acq.placement] = { task, branch, since: new Date().toISOString(), state: 'bound' };
     tEntry.repos[source.name] = { placement: acq.placement, branch, base };
-    result.assigned.push({ source: source.name, placement: acq.placement, path: acq.path, branch, base, reused: false });
+    result.assigned.push({ source: source.name, placement: acq.placement, path: acq.path, branch, base, baseRef, reused: false });
   }
 
   ledger.tasks[task] = tEntry;
@@ -1295,7 +1314,11 @@ export async function ensureBaselineMirrors(ws, kit) {
       result.notes.push(`${source.name}：仓不可用，无分析镜像（设计期源码分析受限）`);
       continue;
     }
-    const base = await resolveBase(repoDir, source) ?? 'HEAD';
+    const baseName = await resolveBase(repoDir, source) ?? 'HEAD';
+    // 先 fetch 基线分支：能用远端最新就用 origin/<base>，本地领先/分叉/fetch 失败才用本地
+    const refreshed = await refreshBaseRef(repoDir, baseName);
+    const base = refreshed.ref;
+    if (!refreshed.ok && refreshed.note) result.notes.push(`${source.name}：${refreshed.note}`);
     const baseSha = (await runGit(['rev-parse', '--short', base], { cwd: repoDir })).stdout.trim();
     const dir = path.join(worktreeRoot(ws, source.name), '_baseline');
     if (!fs.existsSync(dir)) {
@@ -1313,8 +1336,8 @@ export async function ensureBaselineMirrors(ws, kit) {
     } else {
       const head = (await runGit(['rev-parse', base], { cwd: repoDir })).stdout.trim();
       const cur = (await runGit(['rev-parse', 'HEAD'], { cwd: dir })).stdout.trim();
-      if (head !== cur) {
-        // 基线前进（主树 pull 过）→ 镜像跟随到最新基线提交
+      if (head && head !== cur) {
+        // 基线（fetch 后的 origin/<base> 或本地）前进 → 镜像跟随
         const co = await runGit(['checkout', '--detach', base], { cwd: dir });
         if (co.code === 0) result.updated.push({ source: source.name, path: dir });
         else result.notes.push(`${source.name}：分析镜像跟随基线失败：${(co.stderr || '').trim().split('\n')[0]}`);
@@ -1323,7 +1346,10 @@ export async function ensureBaselineMirrors(ws, kit) {
       }
     }
     const sha = (await runGit(['rev-parse', '--short', 'HEAD'], { cwd: dir })).stdout.trim();
-    result.mirrors.push({ source: source.name, path: dir, base, sha: sha || baseSha });
+    result.mirrors.push({
+      source: source.name, path: dir, base, baseName, sha: sha || baseSha,
+      fetchedAt: refreshed.fetched ? new Date().toTimeString().slice(0, 5) : null,
+    });
   }
   return result;
 }
@@ -1404,15 +1430,13 @@ export async function ensureTaskAnalysisWorktrees(ws, kit, task, overrides = nul
       result.notes.push(`${repoName}：仓不可用，--base 分析工作区未建`);
       continue;
     }
-    // 分支解析：本地分支 → 远端 origin/<分支>；都没有 → 提示
-    let target = branch;
-    if ((await runGit(['rev-parse', '--verify', `refs/heads/${branch}`], { cwd: repoDir })).code !== 0) {
-      if ((await runGit(['rev-parse', '--verify', `refs/remotes/origin/${branch}`], { cwd: repoDir })).code === 0) {
-        target = `origin/${branch}`;
-      } else {
-        result.notes.push(`${repoName}：--base 分支 ${branch} 不存在（本地与 origin 均无）`);
-        continue;
-      }
+    // 分支解析：先 fetch 该基线分支（本地落后→origin/<分支>；领先/分叉用本地），都没有 → 提示
+    const refreshed = await refreshBaseRef(repoDir, branch);
+    if (!refreshed.ok && refreshed.note) result.notes.push(`${repoName}：${refreshed.note}`);
+    const target = refreshed.ref;
+    if (!(await refExists(repoDir, target))) {
+      result.notes.push(`${repoName}：--base 分支 ${branch} 不存在（本地与 origin 均无）`);
+      continue;
     }
     const dir = taskAnalysisDir(ws, repoName, task);
     if (fs.existsSync(dir)) {
@@ -1463,18 +1487,30 @@ export async function removeTaskAnalysisWorktrees(ws, kit, task) {
 }
 
 export function renderAnalysisNotice(res, taskRes = null) {
-  if ((!res || (res.mirrors?.length ?? 0) === 0) && (taskRes?.worktrees?.length ?? 0) === 0) return '';
+  const mirrors = res?.mirrors ?? [];
+  const taskWt = taskRes?.worktrees ?? [];
+  if (mirrors.length === 0 && taskWt.length === 0) return '';
   const lines = ['### 源码分析基线（只读，设计期专用）'];
-  if (res && (res.mirrors?.length ?? 0) > 0) {
+  // 同一仓既有 --base 专属区又有共享镜像时，以专属区为准：否则 BA/SA 会按仓库基线
+  // （共享镜像）分析一个跨版本任务，需求和影响面与目标分支对不上（2026-12-01 定）。
+  const covered = new Map(taskWt.map((w) => [w.source, w]));
+  if (taskWt.length > 0) {
+    lines.push('- 本任务**专属**分析工作区（`--base` 指定，任务独占，勿改勿切分支）——**本任务以此为准**：',
+      ...taskWt.map((w) => `  - ${w.source} → \`${w.path}\`（\`${w.branch}\` @ ${w.sha}）`));
+  }
+  const shared = mirrors.filter((m) => !covered.has(m.source));
+  if (shared.length > 0) {
     lines.push('- BA/SA/RR 与质量门评估**只读**以下镜像（常驻检出基线分支，多任务共享）：',
-      ...res.mirrors.map((m) => `  - ${m.source} → \`${m.path}\`（基线 \`${m.base}\` @ ${m.sha}）`));
+      ...shared.map((m) => `  - ${m.source} → \`${m.path}\`（基线 \`${m.base}\` @ ${m.sha}）`));
   }
-  if ((taskRes?.worktrees?.length ?? 0) > 0) {
-    lines.push('- 本任务**专属**分析工作区（--base 指定，任务独占，勿改勿切分支）：',
-      ...taskRes.worktrees.map((w) => `  - ${w.source} → \`${w.path}\`（\`${w.branch}\` @ ${w.sha}）`));
+  const ignored = mirrors.filter((m) => covered.has(m.source));
+  if (ignored.length > 0) {
+    lines.push(`- 共享镜像不用于本任务：${ignored.map((m) => `${m.source}（共享镜像在 \`${m.baseName ?? m.base}\`，本任务基点是 \`${covered.get(m.source).branch}\`）`).join('；')}——不要读这些共享镜像路径`);
   }
-  lines.push('- 禁止修改/切换上述目录；也不要读 \`services/\` 主工作树与其他任务 slot 的未提交改动——那些不属于本任务的分析上下文。',
-    '- 若需调整共享镜像的分析基点：让人在面板设置页调整该仓基线分支后重跑 /hk-propose（镜像自动跟随新基线）。');
+  lines.push('- 禁止修改/切换上述目录；也不要读 `services/` 主工作树与其他任务 slot 的未提交改动——那些不属于本任务的分析上下文。');
+  if (shared.length > 0) {
+    lines.push('- 若需调整共享镜像的分析基点：让人在面板设置页调整该仓基线分支后重跑 /hk-propose（镜像自动跟随新基线）。');
+  }
   for (const n of [...(res?.notes ?? []), ...(taskRes?.notes ?? [])]) lines.push(`- ⚠️ ${n}`);
   return lines.join('\n');
 }
@@ -1490,11 +1526,12 @@ export function renderWorkspaceNotice(res, task) {
   lines.push('### 并行工作区（源码红线）');
   lines.push('- 各仓工作区分配：**developer 写源码只进分配给自己的目录，其余目录（主工作树/其他 slot/其他仓）一律只读**：');
   for (const w of assigned) {
+    const basis = w.baseRef && w.baseRef !== w.base ? `${w.baseRef}（本地 ${w.base}）` : (w.baseRef ?? w.base);
     const where = w.placement === 'main'
       ? (w.branch
-          ? `主工作树 \`${w.path}\`（分支 \`${w.branch}\`，基点 \`${w.base}\`${w.ready ? '；内核已切好' : '；开工前从该基点新建分支'}）`
+          ? `主工作树 \`${w.path}\`（分支 \`${w.branch}\`，基点 \`${basis}\`${w.ready ? '；内核已切好' : '；开工前从该基点新建分支'}）`
           : `主工作树 \`${w.path}\`（非 git 仓，直接工作）`)
-      : `池化 worktree \`${w.path}\`（分支 \`${w.branch}\`，内核已切好；slot 常驻复用，不要删目录）`;
+      : `池化 worktree \`${w.path}\`（分支 \`${w.branch}\`，基点 \`${basis}\`，内核已切好；slot 常驻复用，不要删目录）`;
     lines.push(`  - ${w.source} → ${where}`);
   }
   lines.push('- worktree slot 由内核在归档时切回基线释放（不删目录，依赖/构建缓存保持热态）；不要手工删 slot 目录、不要在里面放与工作无关的私货。');

@@ -8,6 +8,15 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ### Changed
 
+- 设计期分析基点改为「先 fetch 再对齐」：`/hk-propose` 与 `/hk-apply` 都会对每个子工程
+  `git fetch origin <基线分支>`（只拉基线一条）。镜像与任务分支基点：本地落后用
+  `origin/<基线>`，本地领先或分叉保留本地（不覆盖未推送提交）；fetch 失败降级用本地基点并在
+  输出里告警，不阻断流程。对 `--base` 任务，专属分析区优先生效：该仓的共享镜像在下发给
+  BA/SA 的说明里标注「不用于本任务」（此前两者并列，BA/SA 可能按仓库基线分析跨版本任务）。
+  propose 输出与 `/hk-doctor` 都会显示分析基线（含 fetch 时刻、
+  镜像与远端跟踪引用的差距）。此前 propose/apply 全程不 fetch，BA/SA 读的镜像与新任务基点
+  都停在本地基线——本地没 pull 就按旧代码分析；push 模式上线后本地基线不再被归档推进，
+  这个缺口会放大。
 - **归档默认改为「推送任务分支 + 人工开 MR」**（`kit.json` 的 `worktree.integration`，默认
   `push`）：归档把干净任务分支推到 `origin`（只推任务分支、不推基线），输出 forge 给的开
   MR/PR 链接，随后释放工作区并删除本地任务分支（远端保留）；基线合入由人在 MR 里完成。

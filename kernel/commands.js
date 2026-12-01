@@ -689,8 +689,13 @@ async function hkPropose({ agent, rawInput }) {
   let claimHint = '';
   const who = await claimCurrentUser(ws, task);
   if (who) claimHint = `\n- 已自动认领给 **${who}**（claims.json，随 /hk-sync 共享）`;
+  // C：把本轮分析基点摊到人眼前（BA/SA 读的就是这些快照，fetch 失败要当场看见）
+  const basisLine = (mirrors.mirrors ?? []).length > 0
+    ? `\n- 分析基线：${mirrors.mirrors.map((m) => `${m.source} → \`${m.base}\` @ ${m.sha}${m.fetchedAt ? `（fetch 于 ${m.fetchedAt}）` : ''}`).join('；')}`
+    : '';
+  const basisWarn = (mirrors.notes ?? []).slice(0, 4).map((n) => `\n- ⚠️ ${n}`).join('');
   steer(agent, prompt);
-  return ok(`propose 阶段已启动（任务 **${task}**，profile=${profile}）：\n- 执行剧本已提交 PM：${flowWorkers(loaded.flow, 'propose').map((w) => w.role).join(' → ') || 'PM 自行执行'} → ⛔审批 1\n- 审批 1 通过后 PM 会把「审批 1：通过」写入 proposal.md（红线解锁），随后自动续接引擎会接力执行 \`/hk-apply ${task}\`（无需人再手动运行）${claimHint}`);
+  return ok(`propose 阶段已启动（任务 **${task}**，profile=${profile}）：${basisLine}${basisWarn}\n- 执行剧本已提交 PM：${flowWorkers(loaded.flow, 'propose').map((w) => w.role).join(' → ') || 'PM 自行执行'} → ⛔审批 1\n- 审批 1 通过后 PM 会把「审批 1：通过」写入 proposal.md（红线解锁），随后自动续接引擎会接力执行 \`/hk-apply ${task}\`（无需人再手动运行）${claimHint}`);
 }
 
 // ---------------------------------------------------------------- /hk-apply
@@ -773,12 +778,17 @@ async function hkApply({ agent, rawInput }) {
   steer(agent, prompt);
   bindCurrentSession(ws, task, agent);
   const wtSummary = wt.assigned.length > 0
-    ? `\n- 工作区分配：${wt.assigned.map((w) => `${w.source} → ${w.placement === 'main' ? '主工作树' : w.placement}${w.branch ? `（\`${w.branch}\` ← \`${w.base}\`）` : ''}`).join('；')}`
+    ? `\n- 工作区分配：${wt.assigned.map((w) => {
+      const basis = w.baseRef && w.baseRef !== w.base ? `${w.baseRef}` : w.base;
+      return `${w.source} → ${w.placement === 'main' ? '主工作树' : w.placement}${w.branch ? `（\`${w.branch}\` ← \`${basis}\`）` : ''}`;
+    }).join('；')}`
     : '';
+  // 基点拉取的告警（fetch 失败降级 / 本地领先 / 分叉）必须让人看见
+  const wtWarn = (wt.notes ?? []).filter((n) => /拉取|分叉|失败/.test(n)).slice(0, 3).map((n) => `\n- ⚠️ ${n}`).join('');
   const wtOverlap = wt.overlaps.length > 0
     ? `\n- ⚠️ 与在途任务文件重叠：${wt.overlaps.map((o) => `${o.task}（${o.source}：${o.files.slice(0, 3).join('、')}${o.files.length > 3 ? ' 等' : ''}）`).join('；')}——同文件并发修改必冲突，已写入剧本提示 PM 先向你确认`
     : '';
-  return ok(`apply 阶段已启动（任务 **${task}**，profile=${profile}）：\n- 就绪预检 PASS（${readyDoc}）\n- 执行剧本已提交 PM：${flowWorkers(loaded.flow, 'apply').map((w) => w.role).join(' → ')} → ⛔审批 2${feedback ? `\n- 已携带续接反馈` : ''}${wtSummary}${wtOverlap}\n- 审批 2 通过后，PM 把看板置 AWAITING_ARCHIVE 并记录审批 2 ✅，自动续接引擎会接力 \`/hk-archive ${task}\`（无需手动敲；关闭自动续接时由人运行）`);
+  return ok(`apply 阶段已启动（任务 **${task}**，profile=${profile}）：\n- 就绪预检 PASS（${readyDoc}）${wtSummary}${wtWarn}${wtOverlap}\n- 执行剧本已提交 PM：${flowWorkers(loaded.flow, 'apply').map((w) => w.role).join(' → ')} → ⛔审批 2${feedback ? `\n- 已携带续接反馈` : ''}\n- 审批 2 通过后，PM 把看板置 AWAITING_ARCHIVE 并记录审批 2 ✅，自动续接引擎会接力 \`/hk-archive ${task}\`（无需手动敲；关闭自动续接时由人运行）`);
 }
 
 // --------------------------------------------------------------- 归档前的代码集成
@@ -1564,6 +1574,22 @@ async function hkDoctor({ agent, rawInput, ctx }) {
     );
   } else {
     lines.push('- 归档工作区台账：⚠️ 对账失败（下一次命令或重跑 /hk-doctor 再试）');
+  }
+  // 分析基线新鲜度：镜像 vs 本地基线 / origin 跟踪引用（只读、不联网——fetch 发生在 propose/apply）
+  {
+    const bits = [];
+    for (const source of kit.sources ?? []) {
+      const repoDir = path.join(ws, source.path);
+      const dir = path.join(ws, '.worktrees', source.name, '_baseline');
+      if (!fs.existsSync(dir) || !fs.existsSync(repoDir)) continue;
+      const head = (await runGit(['rev-parse', '--short', 'HEAD'], { cwd: dir })).stdout.trim();
+      const baseName = source.branch ?? 'dev';
+      const local = (await runGit(['rev-parse', '--short', baseName], { cwd: repoDir })).stdout.trim();
+      const remote = (await runGit(['rev-parse', '--short', `origin/${baseName}`], { cwd: repoDir })).stdout.trim();
+      const behind = head && remote && head !== remote ? `（落后 origin/${baseName}，下次 /hk-propose 自动跟随）` : '';
+      bits.push(`${source.name} ${head || '—'}${behind}｜本地 ${baseName} ${local || '—'}｜origin/${baseName} ${remote || '—'}`);
+    }
+    if (bits.length > 0) lines.push(`- 分析基线：${bits.join('；')}`);
   }
   // 模板内置在插件里（不再物化到工作区）：遗留物化副本提示清理，项目覆写如实列出
   {

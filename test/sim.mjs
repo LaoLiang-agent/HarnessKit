@@ -1497,6 +1497,24 @@ section('基线分析镜像（设计期只读）');
     const n = renderAnalysisNotice(m3);
     return n.includes('只读') && n.includes('_baseline') && n.includes('基线分支');
   })());
+  // --base 任务：专属区优先，该仓共享镜像标注"不适用"（防止按仓库基线分析跨版本任务）
+  {
+    const mk = (src, base, sha) => ({ source: src, path: `/ws/.worktrees/${src}/_baseline`, base, baseName: base, sha });
+    const only = renderAnalysisNotice(
+      { mirrors: [mk('backend', 'dev', 'aaa')] },
+      { worktrees: [{ source: 'backend', path: '/ws/.worktrees/backend/_task-t1', branch: 'release/1.2', sha: 'ccc' }] },
+    );
+    ok('专属区标注"以此为准"且排在前面', only.includes('本任务以此为准') && only.indexOf('_task-t1') > 0);
+    ok('被 --base 覆盖的仓不列共享镜像路径', !only.includes('backend/_baseline'));
+    ok('共享镜像标注"不用于本任务"并给出两侧分支', only.includes('共享镜像不用于本任务') && only.includes('release/1.2') && only.includes('`dev`'));
+    ok('只有专属区时不再提示调整共享镜像', !only.includes('若需调整共享镜像'));
+    const mixed = renderAnalysisNotice(
+      { mirrors: [mk('backend', 'dev', 'aaa'), mk('frontend', 'dev', 'bbb')] },
+      { worktrees: [{ source: 'backend', path: '/ws/.worktrees/backend/_task-t1', branch: 'release/1.2', sha: 'ccc' }] },
+    );
+    ok('未覆盖的仓仍列共享镜像', mixed.includes('frontend/_baseline') && !mixed.includes('backend/_baseline'));
+    ok('混合场景保留"调整共享镜像"指引', mixed.includes('若需调整共享镜像'));
+  }
   // 镜像不占 slot：主树被占后新任务仍从 slot-1 开始
   await ensureTaskWorkspaces(ws, kit, 'task-a');           // 主树
   git('checkout -b feat/other', repo);                      // 主树被"别人"占用
@@ -2225,6 +2243,80 @@ section('归档：push 模式推任务分支（默认）');
   const r = await run('hk-archive', 'task-p3', ws);
   ok('无远端仓退回本地合入并释放', r.kind === 'success' && r.text.includes('已本地合入') && !readWorkspaces(ws).tasks['task-p3']);
   ok('无远端仓合并进基线', fs.existsSync(path.join(repo, 'feat.txt')));
+}
+
+// ---------------------------------------------------------------- 分析/开发基点（fetch 基线）
+section('分析/开发基点：propose/apply 先 fetch 基线分支');
+{
+  const { refreshBaseRef, ensureBaselineMirrors, ensureTaskWorkspaces } = await import(path.join(bundleRoot, 'kernel/worktree.js'));
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'r.git');
+  git('init -q --bare r.git', tmp);
+  git('init -q -b dev seed', tmp);
+  const seed = path.join(tmp, 'seed');
+  fake(tmp, 'seed/app.txt', 'v1');
+  git('add -A && git commit -qm init', seed);
+  git(`remote add origin ${bare}`, seed);
+  git('push -q -u origin dev', seed);
+  git('symbolic-ref HEAD refs/heads/dev', bare);
+
+  const ws = mkws();
+  cleanups.push(ws);
+  fs.mkdirSync(path.join(ws, 'services'), { recursive: true });
+  git(`clone -q ${bare} services/backend`, ws);
+  const repo = path.join(ws, 'services/backend');
+  const kit = { sources: [{ name: 'backend', path: 'services/backend', branch: 'dev' }] };
+  fake(ws, '.harness/kit.json', JSON.stringify({ version: 1, pack: 'ai-coding', sources: kit.sources }));
+
+  // 远端前进，本地 dev 不动
+  fake(tmp, 'seed/remote.txt', 'remote-1');
+  git('add -A && git commit -qm remote-1 && git push -q origin dev', seed);
+  const r = await refreshBaseRef(repo, 'dev');
+  ok('本地落后 → 基点用 origin/dev', r.ref === 'origin/dev' && r.ok === true && r.fetched === true);
+  ok('fetch 不改本地分支（本地 dev 仍落后）', git('rev-parse --short dev', repo).trim() !== git('rev-parse --short origin/dev', repo).trim());
+
+  // 分析镜像跟随 origin/dev
+  const mirrors = await ensureBaselineMirrors(ws, kit);
+  const m = mirrors.mirrors.find((x) => x.source === 'backend');
+  ok('分析镜像跟随 origin/dev（不看本地落后基线）',
+    !!m && m.base === 'origin/dev' && git('rev-parse HEAD', path.join(ws, '.worktrees/backend/_baseline')) === git('rev-parse origin/dev', repo));
+  ok('镜像记录 fetch 时刻', typeof m.fetchedAt === 'string' && /^\d\d:\d\d$/.test(m.fetchedAt));
+
+  // 任务分支从 origin/dev 分出（slot 模式，含远端新提交）
+  await ensureTaskWorkspaces(ws, kit, 'task-b1', { forceSlot: true });
+  ok('slot 任务分支从 origin/dev 分出（含远端新提交）', fs.existsSync(path.join(ws, '.worktrees/backend/slot-1/remote.txt')));
+
+  // C：propose 输出摊开分析基点与 fetch 时刻
+  fake(ws, '.harness/deliverables/task-c1/proposal.md', '# 提案\n\n> **状态**：approved\n\n> Profile：standard\n');
+  const p = await run('hk-propose', 'task-c1', ws, []);
+  ok('propose 输出带分析基线与 fetch 时刻', p.kind === 'success' && p.text.includes('分析基线') && p.text.includes('origin/dev') && p.text.includes('fetch 于'));
+
+  // 本地领先 → 用本地，不丢未推送提交
+  fake(ws, 'services/backend/local-only.txt', 'local');
+  git('add .', repo);
+  git('commit -m local-only', repo);
+  const r2 = await refreshBaseRef(repo, 'dev');
+  ok('本地领先 → 基点用本地 dev', r2.ref === 'dev' && r2.ok === true);
+
+  // fetch 失败 → 降级本地 + 告警，不阻断
+  git('remote set-url origin /nonexistent/hk-missing.git', repo);
+  const r3 = await refreshBaseRef(repo, 'dev');
+  ok('fetch 失败降级本地并告警', r3.ok === false && r3.ref === 'dev' && r3.note.includes('拉取 origin/dev 失败'));
+  const wt = await ensureTaskWorkspaces(ws, kit, 'task-b2', { forceSlot: true });
+  ok('fetch 失败不阻断工作区分配', wt.refused.length === 0 && wt.assigned.length === 1 && wt.notes.some((n) => n.includes('拉取')));
+
+  // 无远端：不 fetch、不告警
+  const ws2 = mkws();
+  cleanups.push(ws2);
+  const repo2 = path.join(ws2, 'services/backend');
+  fs.mkdirSync(repo2, { recursive: true });
+  git('init -b dev', repo2);
+  fake(ws2, 'services/backend/app.txt', 'v1');
+  git('add .', repo2);
+  git('commit -m init', repo2);
+  const r4 = await refreshBaseRef(repo2, 'dev');
+  ok('无远端仓不 fetch、不告警', r4.ref === 'dev' && r4.fetched === false && !r4.note);
 }
 
 // ---------------------------------------------------------------- hk-sync

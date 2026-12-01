@@ -48,6 +48,12 @@ Project Manager（当前会话 Lead，编排与看板）、Business Analyst（`r
 - `refactor`：SA 先做影响面分析
 - `fix` 快速修复：质量门 → Dev →（`--full` 含 CR/TE，`--light` 只验证）→ 归档
 
+### 设计期代码从哪来（分析基点）
+
+`/hk-new` 不碰开发工作区；`/hk-propose` 先对每个子工程 `git fetch origin <基线分支>`（只拉基线一条），再建/刷新常驻只读镜像 `_baseline`：本地落后就用 `origin/<基线>`，本地领先或分叉用本地（不覆盖未推送提交），fetch 失败降级用本地并在 propose 输出里告警。BA/SA/RR 只读这些镜像（`--base` 任务读任务专属 `_task-<任务>` 区，且该仓的共享镜像不再列给本任务——专属区优先，避免按仓库基线分析跨版本任务），禁止读主工作树和其他 slot 的未提交改动。镜像与 fetch 时刻会打印在 propose 输出里，`/hk-doctor` 也能看到镜像与远端跟踪引用的差距。
+
+`/hk-apply` 在分配工作区（主工作树或 slot）前**再 fetch 一次**基线：审批 1 可能隔很久，分支基点用当时最新的 `origin/<基线>`（本地领先/分叉仍用本地）。fetch 失败不阻断，降级用本地基点并在输出里告警。
+
 质量门未裁决时禁止写源码区；`reset --hard`、`clean -f`、`push --force` 直接拦截。
 
 ## 收尾与运行统计

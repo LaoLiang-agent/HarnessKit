@@ -69,6 +69,22 @@ Four profiles plus the `fix` shortcut:
 - `refactor`: blast-radius analysis first
 - `fix` (quick fix): quality gate → Dev → (`--full` adds CR/TE, `--light` verifies only) → archive
 
+### Where design-time code comes from (analysis basis)
+
+`/hk-new` does not touch the development workspace. `/hk-propose` first runs `git fetch origin <base>`
+for every repository (one branch only), then creates or refreshes the shared read-only mirror
+`_baseline`: it uses `origin/<base>` when the local branch is behind, keeps the local branch when it
+is ahead or diverged (never overwriting unpushed commits), and degrades to the local branch with a
+visible warning when the fetch fails. BA/SA/RR read only those mirrors (`--base` tasks read their own
+`_task-<task>` worktree, and the shared mirror for that repo is no longer listed for the task —
+the task-specific area wins, so cross-version work is not analysed against the repo baseline). The basis and fetch time are printed in the propose output, and
+`/hk-doctor` shows how far each mirror is from its remote-tracking ref.
+
+`/hk-apply` fetches the base once more **before** allocating the workspace (main tree or slot):
+approval 1 can take a long time, so the task branch forks from the freshest `origin/<base>` (local
+still wins when ahead/diverged). A failed fetch never blocks; it degrades to the local base with a
+warning.
+
 Source writes are blocked until the quality gate is recorded; `reset --hard`, `clean -f` and
 `push --force` are rejected.
 
