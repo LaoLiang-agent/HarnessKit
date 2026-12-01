@@ -324,7 +324,17 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
   agents.sort((a, b) => (a.label === 'PM' ? -1 : b.label === 'PM' ? 1 : a.label.localeCompare(b.label)));
   const anyUsage = agents.some((a) => a.inputTokens != null);
   const missing = idList.length - snapshots.size;
-  const coverage = snapshots.size === 0 ? 'unavailable' : (missing > 0 || notes.length > 0 || !anyUsage ? 'partial' : 'complete');
+  // 零 usage = 空壳：快照不携带任何运行信息，此前仍写 'partial' + 一列 null，看起来像
+  // 「任务没干活」。实测（2026-12-01 Windows 归档）采集时取不到 sessionQuery，只能退回
+  // 当前会话：两条 notes + token 全 0，却没人能直接看出是采集失败。改为 unavailable 并
+  // 给出可执行说明，面板据此显示「未采集」而不是假的运行数据。
+  if (!anyUsage) {
+    const fellBack = notes.some((n) => n.includes('回退当前会话'));
+    notes.push(fellBack
+      ? '本机读不到绑定的会话（可能在其他机器或已被清理）：请到 PM 会话所在机器重跑 `/hk-archive` 生成指标'
+      : '会话没有返回 usage（可能极短或统计未上报）：该快照不含运行数据');
+  }
+  const coverage = snapshots.size === 0 || !anyUsage ? 'unavailable' : (missing > 0 || notes.length > 0 ? 'partial' : 'complete');
   const totals = totalOf(agents);
   totals.wallClockSpanMs = spanStart != null && spanEnd != null ? Math.max(0, spanEnd - spanStart) : null;
   // 压缩阈值按「主会话（PM）」的路由估算：子代理可能跑在别的模型上，不能混算。

@@ -378,6 +378,17 @@ section('hk-doctor 体检');
   ok('初始化资产全量对账齐全', res.text.includes('初始化资产：✅') && !res.text.includes('初始化资产：❌'));
   ok('看板契约 7 列 ✅', res.text.includes('看板契约：✅'));
   ok('doctor 含成员配置行', res.text.includes('成员配置：'));
+  // 归档指标采集服务：取不到 sessionQuery 时归档会写出空壳（2026-12-01 实测），体检必须点名
+  ok('doctor 提示 sessionQuery 不可用（无服务时）', res.text.includes('归档指标采集：') && res.text.includes('sessionQuery 不可用'));
+  {
+    const withServices = new Map();
+    registerCommands({
+      commands: { register: (d) => withServices.set(d.name, d.handler) },
+      get: (n) => (n === 'sessionQuery' ? { readSession() {}, traceSession() {} } : n === 'tokenMeter' ? {} : n === 'sessions' ? { get() {} } : undefined),
+    });
+    const doc = await withServices.get('hk-doctor')({ agent: agentFor(ws), rawInput: '' });
+    ok('doctor 提示 sessionQuery 可用（服务就绪时）', doc.text.includes('sessionQuery 可用') && doc.text.includes('sessions ✅'));
+  }
   ok('运行时脚本与 pack 一致 ✅', res.text.includes('运行时脚本：✅'));
   // 手改 scripts → 报「本地改动」且不覆盖（能区分插件写入 vs 人工改）；恢复原样后一致
   const verifyPy = path.join(ws, '.harness/scripts/verify.py');
@@ -667,6 +678,9 @@ section('全流程 propose/apply/archive');
     !fs.existsSync(taskDir));
   ok('归档写入运行统计快照',
     fs.existsSync(path.join(ws, '.harness/deliverables/_archive/feat-x/metrics/R0.json')));
+  // 空壳不再静默：采集不到 usage 时归档结果直接给 unavailable + 原因（2026-12-01 实测）
+  ok('归档结果直说未采到运行统计', arch.text.includes('运行统计：') && arch.text.includes('unavailable') && arch.text.includes('运行统计未采到'));
+  ok('空壳快照标记 unavailable 而非 partial', (() => { const m = JSON.parse(fs.readFileSync(path.join(ws, '.harness/deliverables/_archive/feat-x/metrics/R0.json'), 'utf8')); return m.coverage === 'unavailable'; })());
   ok('收尾剧本锚定 spec/memory 格式契约模板',
     steered[steered.length - 1].includes('spec-template.md') &&
     steered[steered.length - 1].includes('memory/templates/entry.md') &&
@@ -2877,6 +2891,14 @@ section('任务运行统计：会话树、token、覆盖率、归档快照');
     currentSession: { id: 's-live', header: { id: 's-live' }, events: currentEvents },
   });
   ok('绑定会话不可读 → 回退当前会话', fallback.coverage === 'partial' && fallback.totals.totalTokens === 10 && fallback.notes.some((x) => x.includes('回退当前会话')));
+  // 空壳判定（2026-12-01 Windows 归档实测）：采集时取不到 sessionQuery，只能退回一个空会话，
+  // 快照 token 全 0。不能写 partial 冒充「任务没干活」——应标 unavailable 并给可执行说明。
+  const shell = await collectTaskMetrics(ws, { sources: [] }, 'ghost-task', {
+    currentSession: { id: 's-empty', header: { id: 's-empty' }, events: [] },
+  });
+  ok('零 usage 回退 → unavailable + 可执行说明（不写 partial 空壳）',
+    shell.coverage === 'unavailable' && shell.totals.totalTokens === 0
+    && shell.notes.some((x) => x.includes('重跑 `/hk-archive`')));
 }
 // ------------------------------------------------- 上下文成本诊断（面板只读卡）
 section('上下文成本诊断：峰值/平均/超预算步数/压缩阈值');

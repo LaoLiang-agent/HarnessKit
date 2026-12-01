@@ -50,6 +50,13 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ### Fixed
 
+- 归档运行统计不再写「token 全 0 的 partial 空壳」：采集器读不到绑定会话 usage 时（取不到
+  `sessionQuery`、会话在别的机器或已清理），快照原先仍标 `partial` + 一列 null，看起来像
+  「任务没干活」（2026-12-01 Windows 归档实测：notes 只有「绑定会话不可读，已回退当前会话」+
+  「PM 未返回 usage」，同一台机器 6 次归档全是空壳）。现在零 usage 一律标 `coverage: unavailable`
+  并写明可执行原因（到 PM 会话所在机器重跑 `/hk-archive`），面板据此显示「未采集」而不是假数据。
+- `/hk-doctor` 新增「归档指标采集」行，直接列出 `sessionQuery`（read/trace）/`tokenMeter`/
+  `sessions` 是否可用——服务不全的那台机器一跑体检就能定位，不必反推空壳快照。
 - 升级后旧运行时脚本不刷新，看板行被写进遗留 `tasks/board.md`，与内核写的成员分片撞成
   「看板重复归属」（`phm-fix-health-wave` 实测：工作区 `scripts/` 停留在 2026-11-17，
   `update_board.py` 还是成员分片之前的版本，PM 写看板全部落到遗留看板）。

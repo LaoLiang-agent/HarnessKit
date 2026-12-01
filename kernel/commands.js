@@ -1013,7 +1013,10 @@ async function hkArchive({ agent, rawInput, ctx }) {
       currentSession: agent?.session,
     });
     const written = writeTaskMetrics(ws, task, tag, metrics);
-    metricsNote = `\n- 运行统计：\`_archive/${task}/metrics/${tag}.json\`（${metrics.coverage}${written.skipped ? '，已存在' : ''}）`;
+    // 采集不到 usage 时当场讲清楚：空壳快照不该等到事后反推（2026-12-01 Windows 归档实测）。
+    const shell = metrics.coverage === 'unavailable'
+      ? `\n- ⚠️ 运行统计未采到（unavailable）：${metrics.notes?.find((n) => n.includes('/hk-archive')) ?? metrics.notes?.[0] ?? '本机读不到绑定的会话'}` : '';
+    metricsNote = `\n- 运行统计：\`_archive/${task}/metrics/${tag}.json\`（${metrics.coverage}${written.skipped ? '，已存在' : ''}）${shell}`;
   } catch (cause) {
     metricsNote = `\n- ⚠️ 运行统计写入失败：${String(cause?.message || cause).replace(/\s+/g, ' ').slice(0, 160)}`;
   }
@@ -1447,7 +1450,7 @@ export function docsMissingIndex(ws) {
   return missing;
 }
 
-async function hkDoctor({ agent, rawInput }) {
+async function hkDoctor({ agent, rawInput, ctx }) {
   const ws = wsRoot(agent);
   const { flags } = parseArgs(rawInput ?? '');
   const lines = ['## Harness Kit 体检', ''];
@@ -1602,6 +1605,21 @@ async function hkDoctor({ agent, rawInput }) {
     );
   }
   lines.push(`- Bootstrap 红线：${planning.length ? `🔒 锁定中（规划未裁决：${planning.join('、')}），写禁区 ${protectedSourcePaths(kit).join('、')}` : '🔓 未锁定'}`);
+
+  // 归档指标采集服务：取不到 sessionQuery 时，归档只能退回当前会话，历史会话读不到，
+  // 结果就是 token 全 0 的 unavailable 空壳（2026-12-01 Windows 归档实测，同类机器
+  // 上 6 次归档全是空壳，面板却看不出来）。这里把服务可用性直接摊在体检里。
+  {
+    const query = ctx?.get?.('sessionQuery');
+    const readOk = typeof query?.readSession === 'function';
+    const traceOk = typeof query?.traceSession === 'function';
+    const meterOk = !!ctx?.get?.('tokenMeter');
+    const sessionsOk = typeof ctx?.get?.('sessions')?.get === 'function';
+    lines.push(
+      `- 归档指标采集：${readOk ? '✅ sessionQuery 可用' : `❌ sessionQuery 不可用（read ${readOk ? '✅' : '❌'} / trace ${traceOk ? '✅' : '❌'}）：归档只能退回当前会话，历史会话会写出 token 全 0 的空壳；升级/重启 DSH 后再试`}`
+      + `；tokenMeter ${meterOk ? '✅' : '❌'}；sessions ${sessionsOk ? '✅' : '❌'}`,
+    );
+  }
 
   const flowNames = ['fix', 'new', 'standard', 'quick', 'bugfix', 'refactor', '_router', 'init'];
   const flowStatus = flowNames.map((n) => {

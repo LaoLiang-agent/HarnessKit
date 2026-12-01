@@ -92,7 +92,11 @@ member board shard.
 Each archive writes `.harness/deliverables/_archive/<task>/metrics/R<N>.json` with the actual
 provider/model/reasoning effort, turns, token components, active duration, tool failures and
 coverage. The panel's run record uses the same collector. Only metadata is stored: no prompts,
-message bodies or raw session ids. Historical tasks are not backfilled.
+message bodies or raw session ids. Historical tasks are not backfilled. When usage cannot be
+collected (no `sessionQuery`, session on another machine or pruned), the snapshot is marked
+`coverage: unavailable` with the reason instead of a `partial` all-zero shell, and `/hk-doctor`'s
+"archive metrics collection" line reports whether `sessionQuery`/`tokenMeter`/`sessions` are
+available so a missing service shows up before archiving.
 
 ## Context cost and reading discipline
 
