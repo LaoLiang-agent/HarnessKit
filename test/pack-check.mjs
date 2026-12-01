@@ -121,6 +121,33 @@ try {
     if (!fs.existsSync(path.join(pkgRoot, file))) fail(`missing ${file}`)
   }
   ok('content pack is present')
+
+  // 包内契约只写可复用规则与数字，不写具体任务名（历史任务名留在 CHANGELOG）。
+  // 2026-12-01 清理：PM 契约里留过 "归档 <任务名> 时补" 与 "实测 `<任务名>`"。
+  const taskToken = /(?:^|[^\w.-])([a-z0-9]+(?:-[a-z0-9]+){2,})(?![\w.-])/g
+  const offenders = []
+  const scan = (dir) => {
+    if (!fs.existsSync(dir)) return
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const abs = path.join(dir, entry.name)
+      if (entry.isDirectory()) { scan(abs); continue }
+      if (!/\.(md|yml|yaml)$/.test(entry.name)) continue
+      for (const line of fs.readFileSync(abs, 'utf8').split('\n')) {
+        if (!/(实测|归档)/.test(line)) continue
+        for (const match of line.matchAll(taskToken)) {
+          const token = match[1]
+          if (/^[0-9-]+$/.test(token)) continue // 日期之类
+          offenders.push(`${path.relative(pkgRoot, abs)}: ${token}`)
+        }
+      }
+    }
+  }
+  scan(path.join(pkgRoot, 'packs'))
+  if (offenders.length > 0) {
+    fail(`pack contracts cite specific task names (keep rules/numbers; task names go to CHANGELOG):\n  ${offenders.join('\n  ')}`)
+  } else {
+    ok('pack contracts carry no task-specific names')
+  }
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true })
 }
