@@ -192,18 +192,34 @@ function readProfile(proposal) {
 
 /**
  * Verdict of the LAST conclusion section (`## 结论` / `### 结论` / `## 就绪自评`).
- * Prefers an explicit 「结论：PASS/BLOCK」 line; falls back to the last PASS/BLOCK
- * token in the section. Returns 'PASS' | 'BLOCK' | null.
+ *
+ * 解析优先级（2026-12-01 修：RR 结论段首行写「**PASS（R2，0 项）**」、正文又提
+ * 「R1 的 BLOCK 项已闭环」，旧实现取段内最后一个 PASS/BLOCK → 误判 BLOCK）：
+ *   ① 结论段内的「结论：PASS/BLOCK」显式行；
+ *   ② 结论段的**第一行**行首 PASS/BLOCK（允许列表符与加粗，覆盖「PASS（R2，0 项）」写法）；
+ *   ③ 全文显式「结论：PASS/BLOCK」（兼容没有 `## 结论` 标题、只在开头写一行的报告）；
+ *   ④ 结论段内最后一个 PASS/BLOCK 标记（自由行文兜底）。
+ * `<details>` 折叠的旧轮次存档先剔除，避免历史 BLOCK 干扰。返回 'PASS' | 'BLOCK' | null。
  */
-function lastConclusion(text) {
-  const matches = [...text.matchAll(/^#{2,3}\s*\**\s*(结论|就绪自评)\s*\**\s*$/gm)];
-  if (matches.length === 0) return null;
-  const last = matches[matches.length - 1];
-  const rest = text.slice(last.index + last[0].length);
+export function lastConclusion(text) {
+  const cleaned = String(text ?? '').replace(/<details>[\s\S]*?<\/details>/gi, '');
+  const explicitIn = (chunk) => {
+    const m = [...chunk.matchAll(/结论[*＊]*[:：][ \t]*`?\**\s*(PASS|BLOCK)(?![\w-])/gi)];
+    return m.length > 0 ? m[m.length - 1][1].toUpperCase() : null;
+  };
+  const headings = [...cleaned.matchAll(/^#{2,3}\s*\**\s*(结论|就绪自评)\s*\**\s*$/gm)];
+  if (headings.length === 0) return explicitIn(cleaned);
+  const last = headings[headings.length - 1];
+  const rest = cleaned.slice(last.index + last[0].length);
   const next = rest.search(/^#{1,4}\s/m);
   const section = next === -1 ? rest : rest.slice(0, next);
-  const explicit = [...section.matchAll(/结论[*＊]*[:：][ \t]*`?\**\s*(PASS|BLOCK)(?![\w-])/gi)];
-  if (explicit.length > 0) return explicit[explicit.length - 1][1].toUpperCase();
+  const explicit = explicitIn(section);
+  if (explicit) return explicit;
+  const firstLine = section.split('\n').map((l) => l.trim()).find(Boolean) ?? '';
+  const head = firstLine.match(/^(?:[-*+]\s+)?(?:\*\*|__)?\s*(PASS|BLOCK)(?![\w-])/);
+  if (head) return head[1].toUpperCase();
+  const explicitDoc = explicitIn(cleaned);
+  if (explicitDoc) return explicitDoc;
   const tokens = [...section.matchAll(/(PASS|BLOCK)(?![\w-])/g)];
   return tokens.length > 0 ? tokens[tokens.length - 1][1].toUpperCase() : null;
 }

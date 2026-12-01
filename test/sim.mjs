@@ -4592,6 +4592,26 @@ section('会话分析器与合成夹具：指标可比对、夹具不含真实�
     fs.readFileSync(path.join(bundleRoot, 'AGENTS.md'), 'utf8').includes('数据安全红线'));
 }
 
+// ---------------------------------------------------------------- 结论解析
+section('结论解析：就绪/归档门禁的 PASS/BLOCK');
+{
+  const { lastConclusion } = await import(path.join(bundleRoot, 'kernel/commands.js'));
+  // 2026-12-01 事故：RR 结论段首行写「**PASS（R2，0 项）**」、正文提「R1 的 BLOCK 项已闭环」
+  // 旧实现取段内最后一个标记 → BLOCK，/hk-apply 被误拦
+  ok('结论段首行 PASS、正文提历史 BLOCK → PASS',
+    lastConclusion('## 结论\n\n**PASS（R2，0 项）**\n\nR1 的唯一 BLOCK 项已闭环；余下无回归。\n') === 'PASS');
+  ok('段内显式「结论：BLOCK」优先', lastConclusion('## 结论\n\n结论：BLOCK（2 项）\n\nPASS 项若干\n') === 'BLOCK');
+  ok('<details> 旧轮次存档不参与判定',
+    lastConclusion('<details><summary>R1</summary>\n## 结论\n\nBLOCK\n</details>\n\n结论：PASS（R2）\n') === 'PASS');
+  ok('没有结论标题时读全文显式结论', lastConclusion('结论：PASS（R2，0 项）\n\n明细…\n') === 'PASS');
+  ok('自由行文取最后一个标记（上一轮 BLOCK，本轮 PASS）',
+    lastConclusion('## 结论\n\n上一轮 BLOCK，本轮 PASS。\n') === 'PASS');
+  ok('自由行文取最后一个标记（本轮 PASS 但仍有 BLOCK 风险）',
+    lastConclusion('## 结论\n\n本轮 PASS，仍有 BLOCK 风险待观察。\n') === 'BLOCK');
+  ok('无结论 → null', lastConclusion('# 报告\n\n只有明细，没有结论段。\n') === null);
+  ok('加粗/列表符结论行可识别', lastConclusion('## 结论\n\n- **PASS（3 项）**\n') === 'PASS');
+}
+
 // ---------------------------------------------------------------- report
 
 let pass = 0;
