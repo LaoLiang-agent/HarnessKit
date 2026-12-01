@@ -433,6 +433,26 @@ window.__ModuleLoader__.load({
       if (ins.error) return h('div', { style: { marginTop: 4 } }, button, h('div', { style: { fontSize: 11, color: V.err, marginTop: 4 } }, ins.error));
       const d = ins.data;
       if (!d) return h('div', { style: { marginTop: 4 } }, button, h('div', { style: { fontSize: 11, color: V.sub, marginTop: 4 } }, '暂无运行统计'));
+      // 合计行：多 Agent 任务直接回答「这个任务一共花了多少」。轮次/步数/工具/token 求和；
+      // 命中率用 totals 里按输入加权的值；墙钟取跨会话跨度（并行时对各行求和会重复计）。
+      // 单 Agent 任务与唯一行完全重复，不显示。
+      const agents = d.agents ?? [];
+      const t = d.totals ?? {};
+      const totalRow = agents.length > 1 && (() => {
+        const tb = tokenBreakdown(t);
+        const cell = { ...S.td, whiteSpace: 'nowrap', borderTop: `2px solid ${V.border}`, fontWeight: 600 };
+        return h('tr', { key: '__totals__' },
+          h('td', { style: cell }, '合计'),
+          h('td', { style: cell }, '—'),
+          h('td', { style: cell }, n(t.turns)),
+          h('td', { style: cell }, n(t.steps)),
+          h('td', { style: cell }, `${n(t.toolCalls)}${t.toolFailures ? `（失败 ${n(t.toolFailures)}）` : ''}`),
+          h('td', { style: cell }, n(tb.uncached)),
+          h('td', { style: cell }, n(tb.cacheRead)),
+          h('td', { style: cell }, n(tb.output)),
+          h('td', { style: cell }, pct(tb.rate)),
+          h('td', { style: cell }, `${dur(t.activeDurationMs)} / ${dur(t.wallClockSpanMs)}`));
+      })();
       return h('div', { style: { marginTop: 4 } },
         button,
         h('div', { style: { fontSize: 11, color: d.coverage === 'complete' ? V.ok : V.warn, margin: '4px 0' } },
@@ -440,7 +460,7 @@ window.__ModuleLoader__.load({
         contextCostCard(d),
         h('table', { style: S.table },
           h('thead', null, h('tr', null, ['Agent', '模型', '轮次', '步数', '工具调用', '未缓存输入', '缓存读取', '输出', '缓存命中率', '耗时（活跃/墙钟）'].map((x) => h('th', { key: x, style: { ...S.th, position: 'sticky', top: 0, background: V.bg, zIndex: 1 } }, x)))),
-          h('tbody', null, (d.agents ?? []).map((a) => {
+          h('tbody', null, agents.map((a) => {
             const tb = tokenBreakdown(a);
             return h('tr', { key: a.label },
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, a.label),
@@ -454,7 +474,7 @@ window.__ModuleLoader__.load({
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, n(tb.output)),
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, pct(tb.rate)),
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, `${dur(a.activeDurationMs)} / ${dur(a.wallClockMs)}`));
-          }))),
+          }), totalRow)),
         (d.notes ?? []).length > 0 && h('div', { style: { fontSize: 11, color: V.sub, marginTop: 4 } }, d.notes.join('；')));
     }
 

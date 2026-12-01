@@ -182,6 +182,9 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
   // 工作区级压缩设置只读一次：预算/开关同时用于「超预算步数」与面板展示
   const ctxSettings = readContextSettings(ws);
   const agents = [];
+  // 跨会话墙钟跨度（最早事件→最晚事件）：多 Agent 并行时对各自 wallClockMs 求和会重复计。
+  let spanStart = null;
+  let spanEnd = null;
   for (const [id, snap] of snapshots.entries()) {
     // 子会话可能继承父会话事件；只统计自身的 seq，避免 token 重复计算。
     const inherited = Number.isFinite(snap.inherited) ? snap.inherited : 0;
@@ -278,6 +281,8 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
     const overBudgetSteps = budgetTokens > 0
       ? stepContextTokens.reduce((n2, c) => (c > budgetTokens ? n2 + 1 : n2), 0)
       : 0;
+    if (firstTime != null && (spanStart == null || firstTime < spanStart)) spanStart = firstTime;
+    if (lastTime != null && (spanEnd == null || lastTime > spanEnd)) spanEnd = lastTime;
     agents.push({
       label: sessionLabel(id, primaryId, catalog, currentId),
       provider: provider || null,
@@ -321,6 +326,7 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
   const missing = idList.length - snapshots.size;
   const coverage = snapshots.size === 0 ? 'unavailable' : (missing > 0 || notes.length > 0 || !anyUsage ? 'partial' : 'complete');
   const totals = totalOf(agents);
+  totals.wallClockSpanMs = spanStart != null && spanEnd != null ? Math.max(0, spanEnd - spanStart) : null;
   // 压缩阈值按「主会话（PM）」的路由估算：子代理可能跑在别的模型上，不能混算。
   const routeAgent = agents.find((a) => a.label === 'PM' && a.contextWindow) ?? agents.find((a) => a.contextWindow) ?? null;
   const compaction = routeAgent ? effectiveCompactionThreshold({

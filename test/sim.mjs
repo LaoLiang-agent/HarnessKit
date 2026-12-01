@@ -2815,6 +2815,8 @@ section('任务运行统计：会话树、token、覆盖率、归档快照');
   ok('未上报缓存的会话命中率 null（区分 0% 与不上报）', m.agents[1].cacheReported === false && m.agents[1].cacheHitRate === null);
   ok('合计命中率按总输入加权', m.totals.cacheReported === true && Math.abs(m.totals.cacheHitRate - 40 / 190) < 1e-9);
   ok('统计轮次/耗时/失败', m.totals.turns === 2 && m.totals.activeDurationMs === 3000 && m.totals.toolFailures === 1 && m.agents[0].contextPressure === 0.5);
+  ok('墙钟合计取跨会话跨度（PM 1000→子会话 5000），不对并行各行求和',
+    m.totals.wallClockSpanMs === 4000 && m.totals.wallClockMs === 3000);
   ok('统计不携带原始 session id / 正文', !JSON.stringify(m).includes('s-pm') && !JSON.stringify(m).includes('s-child') && !JSON.stringify(m).includes('assistant/message'));
   const written = writeTaskMetrics(ws, 'metric-task', 'R0', m);
   const file = path.join(ws, '.harness/deliverables/_archive/metric-task/metrics/R0.json');
@@ -4385,6 +4387,9 @@ section('client：工作区提醒');
   ok('运行记录表含步数/工具调用/墙钟三列',
     clientSrc.includes("'轮次', '步数', '工具调用'") && clientSrc.includes('耗时（活跃/墙钟）')
     && clientSrc.includes('a.toolCalls') && clientSrc.includes('a.wallClockMs') && clientSrc.includes('const dur = (ms)'));
+  ok('多 Agent 时表格带合计行（单 Agent 不显示），墙钟取跨会话跨度',
+    clientSrc.includes('agents.length > 1') && clientSrc.includes("'合计'") && clientSrc.includes('wallClockSpanMs')
+    && clientSrc.includes("key: '__totals__'"));
   ok('压缩累计展示（次数 + 累计折叠）',
     clientSrc.includes('累计折叠') && clientSrc.includes('cp.count'));
   ok('上下文卡以 HK 预算为参照系，不再拿 DSH 阈值当主线',
