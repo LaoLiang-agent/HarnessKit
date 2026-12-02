@@ -11,7 +11,7 @@ import { steer } from './steer.js';
 import { resolveRole, listRoles, readCoreRules, readToolDiscipline } from './roles.js';
 import { loadFlow, compileFlowPrompt } from './flows.js';
 import { activeTasks, taskIsPlanning } from './state.js';
-import { assetsLayout, syncAssets } from './sync.js';
+import { assetsLayout, syncAssets, kitProtectionProblem } from './sync.js';
 import { claimTask } from './panel.js';
 import { clearAdvanceMarks } from './advance.js';
 import { ensureTaskWorkspaces, releaseTaskWorkspaces, clearTaskWorkspaces, renderWorkspaceNotice, ensureBaselineMirrors, renderAnalysisNotice, ensureTaskAnalysisWorktrees, removeTaskAnalysisWorktrees, parseBaseSpec, describeMainWorktree, recordDecision, readDecisions, clearDecision, readWorkspaces, mergeTaskBranches, pushTaskBranches, resolveIntegration, reconcileArchivedWorktrees } from './worktree.js';
@@ -1290,6 +1290,8 @@ async function finalizeArchivedTask(ws, task) {
 async function commitArchiveAssets(ws, task, tag) {
   const hd = harnessDir(ws);
   if (!fs.existsSync(path.join(hd, '.git'))) return null;
+  const kitProblem = await kitProtectionProblem(hd);
+  if (kitProblem) return { error: kitProblem.split('\n')[0] };
   const activePath = `deliverables/${task}`;
   const tracked = (await runGit(['ls-files', '--', activePath], { cwd: hd, timeoutMs: 15_000 })).stdout.trim();
   // 看板目标随成员分片变化（tasks/<成员>/board.md），不能只认遗留 tasks/board.md：
@@ -1374,7 +1376,13 @@ const TE_NOTICE = [
 async function hkSync({ agent, rawInput }) {
   const ws = wsRoot(agent);
   const kit = readKit(ws);
-  if (!kit) return err('尚未初始化：请先运行 `/hk-init`。');
+  if (!kit) {
+    // 资产仓库里 kit.json 被删（HEAD 或某次提交）时，不能按“未初始化”引导重跑 /hk-init——
+    // 那会用默认 kit 覆盖团队配置；先给从 git 恢复的具体命令。
+    const hd = harnessDir(ws);
+    const hint = fs.existsSync(path.join(hd, '.git')) ? await kitProtectionProblem(hd) : null;
+    return err(hint ?? '尚未初始化：请先运行 `/hk-init`。');
+  }
   const { flags } = parseArgs(rawInput ?? '');
   await reconcileArchivedQuiet(ws, kit);
   const r = await syncAssets(ws, kit, { allowDeletions: flags['allow-deletions'] === true });

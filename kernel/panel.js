@@ -21,7 +21,7 @@ import { harnessDir, readKit, writeKit, defaultKit } from './paths.js';
 import { loadFlow } from './flows.js';
 import { runGit } from './exec.js';
 import { checkEnvironment } from './env.js';
-import { assetsLayout, syncAssets, previewSync, pullAssets } from './sync.js';
+import { assetsLayout, syncAssets, previewSync, pullAssets, kitProtectionProblem } from './sync.js';
 import { runInit, formatInitReport, inspectDir, ensurePackFiles, packScriptDrift } from './setup.js';
 import { readTaskSessions, recordTaskSession } from './bindings.js';
 import { scanAutoAdvance, markAdvanceFired } from './advance.js';
@@ -837,6 +837,13 @@ async function computeSyncHealth(ws) {
   }
 }
 
+/** 资产仓库里 kit.json 丢失时的恢复指引；历史里也没有则回落到「尚未初始化」。 */
+async function kitHint(wsPath) {
+  const hd = harnessDir(wsPath);
+  const hint = fs.existsSync(path.join(hd, '.git')) ? await kitProtectionProblem(hd) : null;
+  return hint ?? '尚未初始化：请先运行 /hk-init';
+}
+
 /** 低频缓存的同步健康（同步返回，后台刷新）；force=true 强制后台重检。 */
 /** 工作区内目录列举（新建任务「浏览…」）：拒绝越界/符号链接逃逸，过滤 .git 与 node_modules，目录优先排序。 */
 export function browseDir(wsPath, rel = '') {
@@ -1438,7 +1445,7 @@ export function registerPanelApi(ctx) {
         const ws = findWs(registry, workspace);
         if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
         const kit = readKit(ws.path);
-        if (!kit) return sendJson(res, 404, { ok: false, error: '尚未初始化' });
+        if (!kit) return sendJson(res, 404, { ok: false, error: await kitHint(ws.path) });
         const r = await syncAssets(ws.path, kit, { allowDeletions: allowDeletions === true });
         syncCache.delete(ws.path); // 同步后强制下次重检
         sendJson(res, r.kind === 'success' ? 200 : 409, { ok: r.kind === 'success', text: r.text });
@@ -1475,7 +1482,7 @@ export function registerPanelApi(ctx) {
         const ws = findWs(registry, workspace);
         if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
         const kit = readKit(ws.path);
-        if (!kit) return sendJson(res, 404, { ok: false, error: '尚未初始化' });
+        if (!kit) return sendJson(res, 404, { ok: false, error: await kitHint(ws.path) });
         if (mode !== 'pull' && mode !== 'commit') return sendJson(res, 400, { ok: false, error: 'mode 必须是 pull 或 commit' });
         if (mode === 'pull' && paths !== null) return sendJson(res, 400, { ok: false, error: '拉取模式不接受 paths' });
         const r = mode === 'pull'

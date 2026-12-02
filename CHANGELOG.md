@@ -4,6 +4,21 @@ All notable changes to Harness Kit are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **`kit.json` 的删除不会再被同步/提交出去**：`/hk-sync`、面板同步与归档资产提交前都会检查
+  完整性——工作区缺失、或删除已暂存时直接拦下，并给出
+  `cd .harness && git checkout HEAD -- kit.json`（HEAD 里也没有时给出从删除提交的父提交恢复）
+  的具体命令；此时 `/hk-sync` 不再报「尚未初始化」引导重跑 `/hk-init`（那会用默认配置覆盖
+  团队配置）。2026-12-02 实测：Windows 端解冲突时把 `kit.json` 弄丢，归档收尾的
+  `git add -A` 把删除一并提交推走，其他机器拉取后全部变成「未初始化」。
+- **`kit.json` 冲突改为结构合并**：`/hk-sync` 与面板「拉取」遇到 `kit.json` 文本冲突时，
+  按「本机优先、远端新增键/子工程保留」做 JSON 结构合并（`sources` 按 name 并集），
+  不再中止 rebase 让人手工解冲突——手工解冲突正是上面那次丢失的起点。冲突含其它文件时
+  仍按原规则转人工。
+
 ## [0.3.6] - 2026-12-01
 
 ### Changed

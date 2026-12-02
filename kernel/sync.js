@@ -102,6 +102,141 @@ export function mergeBoardText(baseText, oursText, theirsText) {
   return out.join('\n');
 }
 
+// ------------------------------------------------------- kit.json 结构合并与完整性守卫
+// kit.json 是团队配置，两边各改不同键很常见（一端登记子工程、另一端调模型映射），
+// 文本冲突直接中止 rebase 会逼人手工解冲突——而手工解冲突正是 2026-12-02 那次
+// 把 kit.json 解丢、又被 `git add -A` 提交上远端的起点。这里做结构合并：
+// 一边未改的键取改动侧；双方改同一键时保留本机；`sources` 按 name 取并集。
+
+function plainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+/** 稳定序列化（对象键排序），用于 JSON 结构等价判断。 */
+function canonicalJson(v) {
+  if (Array.isArray(v)) return v.map(canonicalJson);
+  if (plainObject(v)) {
+    const out = {};
+    for (const k of Object.keys(v).sort()) out[k] = canonicalJson(v[k]);
+    return out;
+  }
+  return v;
+}
+
+function jsonEqual(a, b) {
+  if (a === undefined || b === undefined) return a === b;
+  return JSON.stringify(canonicalJson(a)) === JSON.stringify(canonicalJson(b));
+}
+
+/** kit.json 的 sources 列表：本机优先、按 name 并集（远端新增的子工程照常保留）。 */
+function mergeSourceList(base, ours, theirs) {
+  const list = (v) => (Array.isArray(v) ? v : []);
+  const b = list(base);
+  const o = list(ours);
+  const t = list(theirs);
+  if (jsonEqual(o, b)) return t;
+  if (jsonEqual(t, b)) return o;
+  const out = o.slice();
+  const names = new Set(out.filter((s) => plainObject(s) && typeof s.name === 'string').map((s) => s.name));
+  for (const item of t) {
+    if (plainObject(item) && typeof item.name === 'string') {
+      if (names.has(item.name)) continue;
+      names.add(item.name);
+      out.push(item);
+    } else if (!out.some((x) => jsonEqual(x, item))) {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function mergeJsonValue(base, ours, theirs) {
+  if (jsonEqual(ours, base)) return theirs;
+  if (jsonEqual(theirs, base)) return ours;
+  if (jsonEqual(ours, theirs)) return ours;
+  if (plainObject(ours) && plainObject(theirs) && (base === undefined || plainObject(base))) {
+    const keys = new Set([...Object.keys(base ?? {}), ...Object.keys(ours), ...Object.keys(theirs)]);
+    const out = {};
+    for (const key of keys) {
+      const merged = mergeJsonValue(base?.[key], ours[key], theirs[key]);
+      if (merged !== undefined) out[key] = merged;
+    }
+    return out;
+  }
+  // 数组/标量双方都改：本机优先（sources 在下面单独按 name 并集）
+  return ours;
+}
+
+/**
+ * kit.json 三路结构合并（本机优先、远端新增键保留）。
+ * 参数顺序：base、local（本机）、remote（远端）。
+ * 返回合并后的完整 JSON 文本；任一侧解析失败或顶层不是对象时返回 null（交人工）。
+ */
+export function mergeKitJson(baseText, localText, remoteText) {
+  const parse = (text) => {
+    try { return { ok: true, value: JSON.parse(text) }; } catch { return { ok: false }; }
+  };
+  const base = parse(baseText);
+  const ours = parse(localText);
+  const theirs = parse(remoteText);
+  if (!base.ok || !ours.ok || !theirs.ok) return null;
+  if (!plainObject(base.value) || !plainObject(ours.value) || !plainObject(theirs.value)) return null;
+  const merged = mergeJsonValue(base.value, ours.value, theirs.value);
+  if (!plainObject(merged)) return null;
+  merged.sources = mergeSourceList(base.value.sources, ours.value.sources, theirs.value.sources);
+  return `${JSON.stringify(merged, null, 2)}\n`;
+}
+
+/** rebase / autostash-pop 冲突的 stage 语义：:2: 是上游（远端），:3: 是本机提交/stash；
+ *  本地优先要把两边的顺序反过来传。
+ */
+function mergeKitStages(base, ours, theirs) {
+  return mergeKitJson(base, theirs, ours);
+}
+
+/** 冲突文件里只有 kit.json 时按结构合并解掉；解不了返回 false。 */
+async function autoMergeKitConflict(g, hd) {
+  const base = await g(['show', ':1:kit.json']);
+  const ours = await g(['show', ':2:kit.json']);
+  const theirs = await g(['show', ':3:kit.json']);
+  if (base.code !== 0 || ours.code !== 0 || theirs.code !== 0) return false;
+  const text = mergeKitStages(base.stdout, ours.stdout, theirs.stdout);
+  if (text === null) return false;
+  fs.writeFileSync(path.join(hd, 'kit.json'), text, 'utf8');
+  const add = await g(['add', '--', 'kit.json']);
+  return add.code === 0;
+}
+
+/**
+ * kit.json 完整性守卫：独立资产仓库必须始终带着 kit.json。
+ * - 工作区缺失（删除可能已进 HEAD）→ 给出从 git 恢复的具体命令；
+ * - 删除已暂存（文件还在）→ 提示先恢复 index。
+ * 返回 null 表示正常；否则返回可直接展示的中文说明。
+ */
+export async function kitProtectionProblem(hd) {
+  const g = (args) => runGit(args, { cwd: hd, timeoutMs: 15_000 });
+  const abs = path.join(hd, 'kit.json');
+  const stagedDelete = (await g(['diff', '--cached', '--name-only', '--diff-filter=D', '--', 'kit.json'])).stdout.trim();
+  const inHead = (await g(['ls-tree', '--name-only', 'HEAD', '--', 'kit.json'])).stdout.trim();
+  if (fs.existsSync(abs) && !stagedDelete) return null;
+  if (fs.existsSync(abs)) {
+    return '`kit.json` 的删除已暂存（文件还在工作区），已阻止提交/同步：这类删除一旦提交，所有机器都会缺配置。\n' +
+      '恢复：`cd .harness && git checkout HEAD -- kit.json`（同时清掉暂存的删除），再重试。';
+  }
+  if (inHead) {
+    return '资产仓库的 `kit.json` 在工作区被删掉了（HEAD 里仍有），已阻止提交/同步：这类删除一旦推上去，所有机器都会变成「未初始化」。\n' +
+      '恢复：`cd .harness && git checkout HEAD -- kit.json`（若本来就想去掉本地改动，也用它），再重试。';
+  }
+  const del = await g(['log', '--diff-filter=D', '--format=%h %s', '-1', '--', 'kit.json']);
+  if (del.code === 0 && del.stdout.trim()) {
+    const [short, ...rest] = del.stdout.trim().split(' ');
+    return `资产仓库的 \`kit.json\` 已被一次提交删掉（最近删除：\`${short} ${rest.join(' ')}\`），已阻止提交/同步：这会让所有机器缺配置。\n` +
+      `恢复：\`cd .harness && git checkout ${short}^ -- kit.json\`，再检查内容后提交；若确实要删，先与团队确认。`;
+  }
+  // 历史里从来没有 kit.json：按「未初始化」处理，不在这里拦。
+  return null;
+}
+
 /** 本地时间戳（git 提交信息用本地时间，避免 UTC 与看板时间差 8 小时）。 */
 function localStamp(d = new Date()) {
   const p = (n) => String(n).padStart(2, '0');
@@ -292,6 +427,21 @@ export async function pullAssets(ws, kit) {
     if (conflicts.length > 0) {
       const rebasing = fs.existsSync(path.join(hd, '.git', 'rebase-merge'))
         || fs.existsSync(path.join(hd, '.git', 'rebase-apply'));
+      // kit.json 单独冲突 → 结构合并（本机优先），并把 rebase / autostash 收尾。
+      // 配置冲突不该逼人手工解：手工解冲突正是 2026-12-02 把 kit.json 解丢的入口。
+      if (conflicts.length === 1 && conflicts[0] === 'kit.json' && await autoMergeKitConflict(g, hd)) {
+        if (rebasing) {
+          const cont = await g(['-c', 'core.editor=true', 'rebase', '--continue']);
+          if (cont.code !== 0) {
+            return fail(`\`kit.json\` 已自动合并，但 \`rebase --continue\` 失败（本地改动未丢）：\n${(cont.stderr || cont.stdout).trim()}`);
+          }
+        } else {
+          const stashList = (await g(['stash', 'list'])).stdout.trim().split('\n').filter(Boolean);
+          const auto = stashList.findIndex((l) => /autostash$/.test(l));
+          if (auto >= 0) await g(['stash', 'drop', `stash@{${auto}}`]);
+        }
+        return ok('已拉取；`kit.json` 冲突已按「本机优先」自动合并（同键冲突保留本机值，远端新增键/子工程保留），其余本地改动仍在工作区。');
+      }
       return fail(
         `已拉取远端提交，但本地未提交改动与远端冲突（未覆盖你的任何改动）：\n${conflicts.map((f) => `- \`${f}\``).join('\n')}\n\n` +
           (rebasing
@@ -410,6 +560,11 @@ export async function syncAssets(ws, kit, { allowDeletions = false, paths = null
     );
   }
 
+  // kit.json 完整性：工作区缺失（或删除已暂存）时绝不提交/推送——提交一次，
+  // 所有机器下一次拉取都会变成「未初始化」（2026-12-02 事故）。
+  const kitProblem = await kitProtectionProblem(hd);
+  if (kitProblem) return fail(kitProblem);
+
   const safety = await checkSyncSafety(hd, { allowDeletions, paths });
   if (!safety.ok) return fail(safety.text);
 
@@ -466,6 +621,17 @@ export async function syncAssets(ws, kit, { allowDeletions = false, paths = null
             continue;
           }
 
+          // kit.json 是团队配置：结构合并（本机优先、远端新增键保留），别让人手工解冲突。
+          if (f === 'kit.json') {
+            const text = mergeKitStages(base.stdout, ours.stdout, theirs.stdout);
+            if (text === null) continue; // 解析不了 → 交人工
+            fs.writeFileSync(path.join(hd, 'kit.json'), text, 'utf8');
+            await g(['add', '--', 'kit.json']);
+            unresolved.delete(f);
+            merged.push(f);
+            continue;
+          }
+
           if (!isAppendOnly(f)) continue; // 非确定性资产冲突 → 人工
           if (!ours.stdout.startsWith(base.stdout) || !theirs.stdout.startsWith(base.stdout)) continue;
           fs.writeFileSync(path.join(hd, f), ours.stdout + theirs.stdout.slice(base.stdout.length), 'utf8');
@@ -497,10 +663,19 @@ export async function syncAssets(ws, kit, { allowDeletions = false, paths = null
       .split('\n')
       .filter(Boolean);
     if (leftovers.length > 0) {
-      return fail(
-        `已拉取远端并 rebase 本地提交，但未选中的本地改动与远端冲突：\n${leftovers.map((f) => `- \`${f}\``).join('\n')}\n\n` +
-          '原改动已保存在 autostash 中，不会丢失。解决上述文件的冲突并 `git add` 后，执行 `git stash drop` 丢弃 autostash 副本，再重跑 `/hk-sync`。',
-      );
+      // 只勾选部分文件时 kit.json 仍可能是脏的：autostash 回了盘但 pop 冲突。
+      // 只冲突这一份配置时按结构合并并丢掉 autostash 副本，推动 /hk-sync 自己收尾。
+      if (leftovers.length === 1 && leftovers[0] === 'kit.json' && await autoMergeKitConflict(g, hd)) {
+        const stashList = (await g(['stash', 'list'])).stdout.trim().split('\n').filter(Boolean);
+        const auto = stashList.findIndex((l) => /autostash$/.test(l));
+        if (auto >= 0) await g(['stash', 'drop', `stash@{${auto}}`]);
+        steps.push('kit.json 冲突自动合并（本机优先）');
+      } else {
+        return fail(
+          `已拉取远端并 rebase 本地提交，但未选中的本地改动与远端冲突：\n${leftovers.map((f) => `- \`${f}\``).join('\n')}\n\n` +
+            '原改动已保存在 autostash 中，不会丢失。解决上述文件的冲突并 `git add` 后，执行 `git stash drop` 丢弃 autostash 副本，再重跑 `/hk-sync`。',
+        );
+      }
     }
     steps.push(/already up[ -]to[ -]date/i.test(pull.stdout + pull.stderr) ? '远端无新提交' : '已 rebase 远端新提交');
   }

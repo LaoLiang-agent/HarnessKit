@@ -2532,13 +2532,13 @@ const { pullAssets, syncAssets } = await import(path.join(bundleRoot, 'kernel/sy
   ok('rebase 已干净收尾（无进行中状态）', !fs.existsSync(path.join(ws, '.harness/.git/rebase-merge')) && !fs.existsSync(path.join(ws, '.harness/.git/rebase-apply')));
 }
 {
-  // 非白名单冲突 → 中止回滚 + 转人工
+  // 非白名单冲突（非 kit.json）→ 中止回滚 + 转人工
   const tmp = mkws();
   cleanups.push(tmp);
   const bare = path.join(tmp, 'remote.git');
   const seed = path.join(tmp, 'seed');
-  fs.mkdirSync(seed, { recursive: true });
-  fs.writeFileSync(path.join(seed, 'kit.json'), '{"version":1}\n');
+  fs.mkdirSync(path.join(seed, 'specs'), { recursive: true });
+  fs.writeFileSync(path.join(seed, 'specs/spec.md'), 'base\n');
   git('init -q -b main && git add -A && git commit -qm seed', seed);
   git(`clone -q --bare ${seed} ${bare}`, tmp);
   const ws = mkws();
@@ -2548,13 +2548,141 @@ const { pullAssets, syncAssets } = await import(path.join(bundleRoot, 'kernel/sy
   fake(ws, '.harness/kit.json', JSON.stringify({ version: 1, pack: 'ai-coding', sources: [], assets: { mode: 'clone', url: bare, branch: 'main' } }));
   const other = path.join(tmp, 'other');
   git(`clone -q ${bare} ${other}`, tmp);
-  fs.writeFileSync(path.join(other, 'kit.json'), '{"version":2}\n');
+  fs.writeFileSync(path.join(other, 'specs/spec.md'), 'remote\n');
   git('add -A && git commit -qm remote-change && git push -q origin main', other);
-  fs.writeFileSync(path.join(ws, '.harness/kit.json'), '{"version":3}\n');
+  fs.writeFileSync(path.join(ws, '.harness/specs/spec.md'), 'local\n');
   const headBefore = git('rev-parse HEAD', path.join(ws, '.harness'));
   const r5 = await run('hk-sync', '', ws);
-  ok('非白名单冲突 → 报错转人工', r5.kind === 'error' && r5.text.includes('转人工') && r5.text.includes('kit.json'));
-  ok('rebase 已中止（无进行中状态）、本地改动保留、远端未被污染', !fs.existsSync(path.join(ws, '.harness/.git/rebase-merge')) && !fs.existsSync(path.join(ws, '.harness/.git/rebase-apply')) && git('show HEAD:kit.json', path.join(ws, '.harness')).includes('"version":3') && git('show main:kit.json', bare).includes('"version":2') && git('rev-parse HEAD', path.join(ws, '.harness')) !== headBefore);
+  ok('非白名单冲突 → 报错转人工', r5.kind === 'error' && r5.text.includes('转人工') && r5.text.includes('specs/spec.md'));
+  ok('rebase 已中止（无进行中状态）、本地改动保留、远端未被污染', !fs.existsSync(path.join(ws, '.harness/.git/rebase-merge')) && !fs.existsSync(path.join(ws, '.harness/.git/rebase-apply')) && git('show HEAD:specs/spec.md', path.join(ws, '.harness')).trim() === 'local' && git('show main:specs/spec.md', bare).trim() === 'remote' && git('rev-parse HEAD', path.join(ws, '.harness')) !== headBefore);
+}
+{
+  // kit.json 冲突 → 结构合并（本机优先、远端新增键与子工程保留），不让人手工解冲突
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(seed, { recursive: true });
+  fs.writeFileSync(path.join(seed, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [{ name: 'a', path: 'services/a', branch: 'dev' }], models: {} }));
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  const other = path.join(tmp, 'other');
+  git(`clone -q ${bare} ${other}`, tmp);
+  // 远端：新增子工程 b 与模型 fast
+  fs.writeFileSync(path.join(other, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [{ name: 'a', path: 'services/a', branch: 'dev' }, { name: 'b', path: 'services/b', branch: 'dev' }], models: { fast: { provider: 'ds', model: 'flash' } } }));
+  git('add -A && git commit -qm remote-kit && git push -q origin main', other);
+  // 本机：改 a 的基线分支并加 dev 模型映射（两边改的是不同键）
+  fake(ws, '.harness/kit.json', JSON.stringify({ version: 1, pack: 'ai-coding', sources: [{ name: 'a', path: 'services/a', branch: 'release' }], models: { dev: { provider: 'p', model: 'm' } }, assets: { mode: 'clone', url: bare, branch: 'main' } }));
+  const rk = await run('hk-sync', '', ws);
+  const mergedText = fs.readFileSync(path.join(ws, '.harness/kit.json'), 'utf8');
+  const mergedKit = JSON.parse(mergedText);
+  const srcA = mergedKit.sources.find((x) => x.name === 'a');
+  ok('kit.json 冲突自动合并并继续同步', rk.kind === 'success' && rk.text.includes('自动合并') && rk.text.includes('push'));
+  ok('kit.json 合并：本机改的键优先', srcA.branch === 'release');
+  ok('kit.json 合并：远端新增子工程保留', mergedKit.sources.some((x) => x.name === 'b'));
+  ok('kit.json 合并：双方模型映射都在', mergedKit.models.dev?.model === 'm' && mergedKit.models.fast?.model === 'flash');
+  ok('kit.json 合并：工作区无冲突标记、rebase 干净收尾', !mergedText.includes('<<<<<<<') && !fs.existsSync(path.join(ws, '.harness/.git/rebase-merge')) && !fs.existsSync(path.join(ws, '.harness/.git/rebase-apply')));
+  ok('kit.json 合并结果已推到远端', git('show main:kit.json', bare).includes('"release"') && git('show main:kit.json', bare).includes('"fast"'));
+}
+{
+  // kit.json 工作区被删 → 拒绝同步（不把删除提交/推走），并给 git 恢复命令
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(seed, { recursive: true });
+  fs.writeFileSync(path.join(seed, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [] }));
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  fs.rmSync(path.join(ws, '.harness/kit.json'));
+  const remoteBefore = git('rev-parse HEAD', bare).trim();
+  const rDel = await run('hk-sync', '', ws);
+  ok('kit.json 丢失 → 拒绝同步并给 git 恢复命令', rDel.kind === 'error' && rDel.text.includes('git checkout HEAD -- kit.json'));
+  ok('kit.json 丢失被拦时远端未新增提交', git('rev-parse HEAD', bare).trim() === remoteBefore);
+  const rDirect = await syncAssets(ws, {});
+  ok('syncAssets 自身也拦住 kit.json 缺失', rDirect.kind === 'error' && rDirect.text.includes('被删掉'));
+}
+{
+  // kit.json 删除已暂存（文件还在）→ 拒绝提交
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(seed, { recursive: true });
+  fs.writeFileSync(path.join(seed, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [] }));
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  git('rm --cached kit.json', path.join(ws, '.harness'));
+  const rStage = await run('hk-sync', '', ws);
+  ok('kit.json 删除已暂存 → 拒绝同步并提示恢复', rStage.kind === 'error' && rStage.text.includes('已暂存') && rStage.text.includes('git checkout HEAD -- kit.json'));
+  ok('暂存的删除未被提交', git('show HEAD:kit.json', path.join(ws, '.harness')).includes('"version"'));
+}
+{
+  // 归档资产提交同样的守卫：不把 kit.json 的删除收进归档提交
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(seed, { recursive: true });
+  fs.writeFileSync(path.join(seed, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [] }));
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  fake(ws, '.harness/kit.json', JSON.stringify({ version: 1, pack: 'ai-coding', sources: [], assets: { mode: 'clone', url: bare, branch: 'main' } }));
+  fake(ws, '.harness/deliverables/t9/bugfix.md', '# 修\n\n裁决：轻量\n');
+  fake(ws, '.harness/tasks/board.md', '# 任务看板\n\n| 任务名 | 状态 | Profile | Apply进度 | 分支 | 上次活动 | 续接提示 |\n|---|---|---|---|---|---|---|\n| t9 | IN_PROGRESS | — | — | — | 2026-11-10 | — |\n');
+  git('rm --cached kit.json', path.join(ws, '.harness'));
+  const rArch = await run('hk-archive', 't9', ws);
+  ok('kit.json 删除已暂存时归档提交被拦下', rArch.kind === 'success' && rArch.text.includes('归档资产本地提交失败') && rArch.text.includes('kit.json'));
+  ok('归档没有提交 kit.json 的删除', git('show HEAD:kit.json', path.join(ws, '.harness')).includes('"version"') && !git('log -1 --name-status', path.join(ws, '.harness')).includes('D\tkit.json'));
+}
+{
+  // 面板「拉取」：kit.json 单独冲突 → 结构合并并收尾 autostash
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(seed, { recursive: true });
+  fs.writeFileSync(path.join(seed, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [] }));
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  const other = path.join(tmp, 'other');
+  git(`clone -q ${bare} ${other}`, tmp);
+  fs.writeFileSync(path.join(other, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [{ name: 'b' }] }));
+  git('add -A && git commit -qm remote-kit && git push -q origin main', other);
+  fake(ws, '.harness/kit.json', JSON.stringify({ version: 1, pack: 'ai-coding', sources: [], models: { dev: { provider: 'p', model: 'm' } } }));
+  const rPull = await pullAssets(ws, readKitJson(ws));
+  const pulledKit = JSON.parse(fs.readFileSync(path.join(ws, '.harness/kit.json'), 'utf8'));
+  ok('拉取时的 kit.json 冲突自动合并', rPull.kind === 'success' && rPull.text.includes('自动合并'));
+  ok('拉取合并保留双方内容且无冲突标记', pulledKit.models.dev?.model === 'm' && pulledKit.sources.some((x) => x.name === 'b') && !fs.readFileSync(path.join(ws, '.harness/kit.json'), 'utf8').includes('<<<<<<<'));
+  ok('拉取合并后 autostash 已清理', !git('stash list', path.join(ws, '.harness')).includes('autostash'));
+}
+{
+  // mergeKitJson 纯函数：无改动侧取改动侧、双方改同一键时本机优先、解析失败交人工
+  const { mergeKitJson } = await import(path.join(bundleRoot, 'kernel/sync.js'));
+  const base = JSON.stringify({ version: 1, sources: [{ name: 'a', branch: 'dev' }], models: { dev: { provider: 'p', model: 'm' } } });
+  const merged = JSON.parse(mergeKitJson(base, JSON.stringify({ version: 1, sources: [{ name: 'a', branch: 'dev' }], models: { dev: { provider: 'p', model: 'local' } } }), JSON.stringify({ version: 1, sources: [{ name: 'a', branch: 'dev' }], models: { dev: { provider: 'p', model: 'remote' } } })));
+  ok('mergeKitJson：双方改同一键 → 本机优先', merged.models.dev.model === 'local');
+  ok('mergeKitJson：任一侧解析失败 → null', mergeKitJson('{bad', base, base) === null);
 }
 {
   // 本地分支与 kit.json assets.branch 不一致 → 阻止，避免把 master 提交推到 dev
