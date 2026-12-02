@@ -25,6 +25,14 @@ All notable changes to Harness Kit are documented here. The format follows
   不再中止 rebase 让人手工解冲突——手工解冲突正是上面那次丢失的起点。冲突含其它文件时
   仍按原规则转人工。
 
+- **Windows 非法路径会被提前拦下**：半角冒号、`<>"|?*`、`CON/NUL` 等设备名、以空格或
+  点结尾的路径在 macOS/Linux 上能正常提交，但 Windows 队友拉取/重建索引时会
+  `fatal: make_cache_entry failed` 中断——索引停在出错路径之前，`kit.json` 等文件显示成
+  「已删除」，随后任何 `git add -A` 都会把它当真删提交（2026-12-02 事故根因：一个
+  `docs/… : …` 文件名让 Windows 端的 kit.json 反复“被删”）。现在 `/hk-sync` 推送前检查
+  本次新增的路径并中止（`--allow-windows-paths` 可显式跳过），Windows 上的「拉取」会在
+  fetch 后先看远端树、命中就不拉，`/hk-doctor` 增加「资产路径」检查点名历史里的非法路径；`kit.json` 显示成「已删除」时，守卫会直接指出是非法路径导致索引中断，而不是让你去 checkout。
+
 ## [0.3.6] - 2026-12-01
 
 ### Changed

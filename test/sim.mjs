@@ -422,6 +422,18 @@ section('hk-doctor 体检');
     && resCtx.text.includes('会话一直是忙的') && resCtx.text.includes('40.6 万'));
   fs.rmSync(path.join(ws, '.harness/local/context-compact.json'));
 }
+{
+  // Windows 非法路径体检：Mac 上能提交，但 Windows 队友拉取时 git 索引会重建中断
+  const ws = mkws();
+  cleanups.push(ws);
+  await run('hk-init', '--assets init', ws);
+  const hd = path.join(ws, '.harness');
+  fs.mkdirSync(path.join(hd, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(hd, 'docs/趋势 : 置信区间.md'), '# x\n');
+  git('add -A && git commit -qm badpath', hd);
+  const res = await run('hk-doctor', '', ws);
+  ok('doctor 点名 Windows 非法路径', res.text.includes('资产路径：❌') && res.text.includes('Windows 非法路径') && res.text.includes('置信区间'));
+}
 
 // ---------------------------------------------------------------- 本机状态目录
 section('本机状态统一到 .harness/local/');
@@ -2762,6 +2774,88 @@ const { pullAssets, syncAssets } = await import(path.join(bundleRoot, 'kernel/sy
   git('config core.sparseCheckout true', path.join(ws, '.harness'));
   const rShell = await run('hk-sync', '', ws);
   ok('空壳 sparse 配置（工作区完整）不阻断同步', rShell.kind === 'success' && !rShell.text.includes('已关闭 sparse checkout'));
+}
+{
+  // Windows 非法路径：半角冒号等字符 Mac 上合法，但推给 Windows 队友会搞坏索引
+  const { windowsPathProblem, windowsPathProblems } = await import(path.join(bundleRoot, 'kernel/sync.js'));
+  ok('识别 Windows 保留字符（半角冒号）', (windowsPathProblem('docs/phm趋势 : 置信区间.md') || '').includes('保留字符'));
+  ok('合法路径不误报', windowsPathProblem('specs/phm/spec.md') === null && windowsPathProblem('memory/2026-12-02_x.md') === null);
+  ok('识别以空格/点结尾与保留设备名', windowsPathProblem('notes ') === '以空格或点结尾' && windowsPathProblem('NUL.txt') === '是 Windows 保留设备名');
+  ok('路径列表只挑出非法项', (() => {
+    const bad = windowsPathProblems(['a/b:c', 'ok.md', 'x/con']);
+    return bad.length === 2 && bad.every((b) => b.path && b.reason);
+  })());
+}
+{
+  // 新增 Windows 非法路径 → 推送前拦下；--allow-windows-paths 放行
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(seed, { recursive: true });
+  fs.writeFileSync(path.join(seed, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [] }));
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  fs.mkdirSync(path.join(ws, '.harness/docs'), { recursive: true });
+  fs.writeFileSync(path.join(ws, '.harness/docs/趋势 : 置信区间.md'), '# x\n');
+  const rBad = await run('hk-sync', '', ws);
+  ok('新增 Windows 非法路径 → 推送被拦下', rBad.kind === 'error' && rBad.text.includes('Windows 上无法检出') && rBad.text.includes('趋势 : 置信区间.md'));
+  ok('被拦时非法路径没有推到远端', !git('-c core.quotepath=false ls-tree -r --name-only main', bare).includes('置信区间'));
+  const rAllow = await run('hk-sync', '--allow-windows-paths', ws);
+  ok('--allow-windows-paths 显式放行', rAllow.kind === 'success' && git('-c core.quotepath=false ls-tree -r --name-only main', bare).includes('置信区间'));
+}
+{
+  // 远端已经共享的非法路径不阻断（本次没引入新路径），只在体检里点名
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(seed, { recursive: true });
+  fs.writeFileSync(path.join(seed, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [] }));
+  fs.mkdirSync(path.join(seed, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(seed, 'docs/旧 : 名字.md'), 'legacy\n');
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  fs.appendFileSync(path.join(ws, '.harness/kit.json'), '\n');
+  const rShared = await run('hk-sync', '', ws);
+  ok('已共享的非法路径不阻断同步', rShared.kind === 'success');
+  // Windows 端拉取含非法路径的远端树 → 拉取前拦下
+  const ws2 = mkws();
+  cleanups.push(ws2);
+  git(`clone -q ${bare} .harness`, ws2);
+  git('config user.email t@t && git config user.name t', path.join(ws2, '.harness'));
+  const rWin = await pullAssets(ws2, readKitJson(ws2), { platform: 'win32' });
+  ok('Windows 拉取前识别远端非法路径', rWin.kind === 'error' && rWin.text.includes('Windows 上无法检出'));
+  const rMac = await pullAssets(ws2, readKitJson(ws2));
+  ok('macOS/Linux 拉取不受影响', rMac.kind === 'success');
+}
+{
+  // 幻影删除（HEAD 有 Windows 非法路径 + kit.json 显示已删除）→ 指向真正原因，而不是诱导 checkout
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(path.join(seed, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(seed, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [] }));
+  fs.writeFileSync(path.join(seed, 'docs/旧 : 名字.md'), 'legacy\n');
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  // 模拟幻影删除：索引里去掉 kit.json（文件仍在），并在 HEAD 里留着非法路径
+  git('rm --cached kit.json', path.join(ws, '.harness'));
+  const rPhantom = await run('hk-sync', '', ws);
+  ok('幻影删除指向 Windows 非法路径根因', rPhantom.kind === 'error' && rPhantom.text.includes('假象') && rPhantom.text.includes('Windows 上无法检出') && !rPhantom.text.includes('恢复：`cd .harness && git checkout HEAD -- kit.json`'));
 }
 {
   // mergeKitJson 纯函数：无改动侧取改动侧、双方改同一键时本机优先、解析失败交人工

@@ -11,7 +11,7 @@ import { steer } from './steer.js';
 import { resolveRole, listRoles, readCoreRules, readToolDiscipline } from './roles.js';
 import { loadFlow, compileFlowPrompt } from './flows.js';
 import { activeTasks, taskIsPlanning } from './state.js';
-import { assetsLayout, syncAssets, kitProtectionProblem, recoverRepoState } from './sync.js';
+import { assetsLayout, syncAssets, kitProtectionProblem, recoverRepoState, windowsPathProblems } from './sync.js';
 import { claimTask } from './panel.js';
 import { clearAdvanceMarks } from './advance.js';
 import { ensureTaskWorkspaces, releaseTaskWorkspaces, clearTaskWorkspaces, renderWorkspaceNotice, ensureBaselineMirrors, renderAnalysisNotice, ensureTaskAnalysisWorktrees, removeTaskAnalysisWorktrees, parseBaseSpec, describeMainWorktree, recordDecision, readDecisions, clearDecision, readWorkspaces, mergeTaskBranches, pushTaskBranches, resolveIntegration, reconcileArchivedWorktrees } from './worktree.js';
@@ -1401,7 +1401,7 @@ async function hkSync({ agent, rawInput }) {
   }
   const { flags } = parseArgs(rawInput ?? '');
   await reconcileArchivedQuiet(ws, kit);
-  const r = await syncAssets(ws, kit, { allowDeletions: flags['allow-deletions'] === true, notes: recoveredNotes });
+  const r = await syncAssets(ws, kit, { allowDeletions: flags['allow-deletions'] === true, allowWindowsPaths: flags['allow-windows-paths'] === true, notes: recoveredNotes });
   if (r.kind === 'success') {
     for (const [task, d] of Object.entries(readDecisions(ws))) {
       if (d?.code === 'asset-sync-failed') clearDecision(ws, task);
@@ -1656,6 +1656,19 @@ async function hkDoctor({ agent, rawInput, ctx }) {
             : `📦 本地 git（分支 \`${a.branch ?? '?'}\`${a.url ? `，远端 \`${a.url}\`` : '，无远端'}）`
     }${a?.autoSync === true ? '，归档后自动同步（autoSync）' : ''}`,
   );
+
+  // Windows 非法路径：Mac/Linux 上能提交，但 Windows 队友拉取时 git 索引重建会中断，
+  // kit.json 等文件会变成“幻影删除”（2026-12-02 事故根因）。只读检查，改名由人决定。
+  {
+    const hd = harnessDir(ws);
+    if (fs.existsSync(path.join(hd, '.git'))) {
+      const tree = await runGit(['ls-tree', '-r', '-z', '--name-only', 'HEAD'], { cwd: hd, timeoutMs: 15_000 });
+      const bad = windowsPathProblems(tree.code === 0 ? tree.stdout.split('\0').filter(Boolean) : []);
+      lines.push(bad.length === 0
+        ? '- 资产路径：✅ 无 Windows 非法路径'
+        : `- 资产路径：❌ ${bad.length} 个 Windows 非法路径（Windows 队友拉取时 git 索引会重建中断，kit.json 会显示成删除）：${bad.slice(0, 3).map((b) => `\`${b.path}\`（${b.reason}）`).join('、')}${bad.length > 3 ? ` 等 ${bad.length} 个` : ''} → 用 \`git -C .harness mv\` 改成合法名后提交；团队没有 Windows 机器可忽略`);
+    }
+  }
 
   const roles = listRoles(ws, kit);
   lines.push(`- 角色注册表：${roles.length} 个（${roles.map((r) => `${r.role}${r.origin === 'workspace' ? '·覆写' : ''}`).join('、') || '无'}）`);

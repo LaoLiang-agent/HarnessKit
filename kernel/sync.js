@@ -220,6 +220,17 @@ export async function kitProtectionProblem(hd) {
   const inHead = (await g(['ls-tree', '--name-only', 'HEAD', '--', 'kit.json'])).stdout.trim();
   if (fs.existsSync(abs) && !stagedDelete) return null;
   if (fs.existsSync(abs)) {
+    // Windows 上的典型假象：HEAD 里有 Windows 非法路径，git 重建索引时在它那里中断，
+    // 排在后面的 kit.json 进不了索引 → status 显示“已删除”，文件其实一直在盘上。
+    // 这时 checkout/git add 都不可靠，先把真正原因摆出来（2026-12-02 事故）。
+    const tree = await g(['ls-tree', '-r', '-z', '--name-only', 'HEAD']);
+    const bad = windowsPathProblems(tree.code === 0 ? tree.stdout.split('\0').filter(Boolean) : []);
+    if (bad.length > 0) {
+      return `\`kit.json\` 显示成「已删除」是假象：资产仓库 HEAD 里有 ${bad.length} 个 Windows 上无法检出的路径，` +
+        'git 重建索引时在这些路径处中断，排在后面的 `kit.json` 等条目进不了索引（文件其实还在工作区）。任何 `git add -A` 都会把这个假删除提交上去。\n' +
+        bad.map((b) => `- \`${b.path}\`（${b.reason}）`).join('\n') +
+        '\n修复：让最近推送的同事（Mac/Linux 机器）用 `git mv` 改成合法名并推送；修复提交到远端后，本机先「拉取」（拉取前会检查远端树，干净才拉），索引会随干净目录树一起恢复。不要对 kit.json 单独 checkout / git add。';
+    }
     return '`kit.json` 的删除已暂存（文件还在工作区），已阻止提交/同步：这类删除一旦提交，所有机器都会缺配置。\n' +
       '恢复：`cd .harness && git checkout HEAD -- kit.json`（同时清掉暂存的删除），再重试。';
   }
@@ -306,7 +317,52 @@ function safePaths(hd, paths) {
   return { paths: [...new Set(out)] };
 }
 
-/** sparse checkout 是否真的让工作区不完整：有 skip-worktree 条目才算部分检出。
+/* ---------------------------------------------- Windows 非法路径预检
+ * 半角冒号、<>"|?* 等字符与 CON/NUL 等设备名在 macOS/Linux 上合法，但 Windows 上
+ * `git read-tree`/checkout 会 `fatal: make_cache_entry failed` 中断，索引停在出错
+ * 路径之前——kit.json 等后续条目进不了索引，`git status` 显示 `D kit.json`（幻影
+ * 删除），任何 `git add -A` 都会把它当真删提交（2026-12-02 事故根因）。
+ */
+const WINDOWS_BAD_CHAR_RE = /[<>:"|?*\u0000-\u001f]/;
+const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+
+/** 单个仓库相对路径在 Windows 上是否非法；非法返回原因，合法返回 null。 */
+export function windowsPathProblem(rel) {
+  for (const part of String(rel ?? '').split('/')) {
+    if (!part) continue;
+    const bad = part.match(WINDOWS_BAD_CHAR_RE);
+    if (bad) return `含 Windows 保留字符 \`${bad[0]}\``;
+    if (/[ .]$/.test(part)) return '以空格或点结尾';
+    if (WINDOWS_RESERVED_RE.test(part)) return '是 Windows 保留设备名';
+  }
+  return null;
+}
+
+/** 从路径列表里挑出 Windows 非法项：[{ path, reason }]。 */
+export function windowsPathProblems(paths) {
+  const out = [];
+  for (const p of paths ?? []) {
+    const reason = windowsPathProblem(p);
+    if (reason) out.push({ path: String(p), reason });
+  }
+  return out;
+}
+
+/** 读取某个 ref 的完整路径列表；ref 不存在（首次同步）返回 []。 */
+async function treePaths(g, ref) {
+  const r = await g(['ls-tree', '-r', '-z', '--name-only', ref]);
+  return r.code === 0 ? r.stdout.split('\0').filter(Boolean) : [];
+}
+
+/** 本机待推送的最终目录树里、远端还没有的 Windows 非法路径（已共享出去的不算本次责任）。 */
+async function introducedWindowsPaths(g, remote, branch) {
+  const [head, base] = await Promise.all([treePaths(g, 'HEAD'), treePaths(g, `${remote}/${branch}`)]);
+  const shared = new Set(base);
+  return windowsPathProblems(head.filter((p) => !shared.has(p)));
+}
+
+/**
+ * sparse checkout 是否真的让工作区不完整：有 skip-worktree 条目才算部分检出。
  *  只配了 core.sparseCheckout=true 但工作区完整（外部工具留下的空壳配置）不应阻止同步。 */
 export async function sparseCheckoutPartial(g) {
   const enabled = await g(['config', '--bool', 'core.sparseCheckout']);
@@ -439,7 +495,7 @@ export async function previewSync(ws) {
  * - 双方改动不重叠（常见：各自改看板不同行）→ 自动合并，工作区仍保持未提交；
  * - 重叠冲突 → 远端更新已落地、原改动保留在 stash，返回可执行的冲突指引。
  */
-export async function pullAssets(ws, kit) {
+export async function pullAssets(ws, kit, { platform = process.platform } = {}) {
   const hd = path.join(ws, '.harness');
   if (!fs.existsSync(path.join(hd, '.git'))) {
     return fail('资产目录 `.harness/` 没有独立 git，面板拉取不适用；请在根仓库 git pull。');
@@ -466,6 +522,17 @@ export async function pullAssets(ws, kit) {
     const out = fetched.stderr || fetched.stdout;
     if (/couldn't find remote ref|does not appear to be/i.test(out)) return ok(`远端暂无 ${branch} 分支，无需拉取。`);
     return fail(`fetch 失败（未提交任何本地文件）：\n${out}`);
+  }
+  // Windows 上拉取含非法路径的目录树会把索引直接搞坏（2026-12-02）：先看远端树再决定拉不拉。
+  if (platform === 'win32') {
+    const incoming = windowsPathProblems(await treePaths(g, `${remote}/${branch}`));
+    if (incoming.length > 0) {
+      return fail(
+        `已停止拉取：远端 \`${remote}/${branch}\` 里有 ${incoming.length} 个 Windows 上无法检出的路径，拉下来会让本机 git 索引中断（kit.json 等文件会显示成「已删除」）。\n` +
+          incoming.map((b) => `- \`${b.path}\`（${b.reason}）`).join('\n') +
+          '\n请让最近推送的同事（Mac/Linux 机器）用 `git mv` 改成合法名并推送后再拉取；本机不用先做任何 git 操作。',
+      );
+    }
   }
   const pull = await g(['pull', '--rebase', '--autostash', remote, branch]);
   const out = pull.stderr || pull.stdout;
@@ -578,7 +645,7 @@ async function resolveArchivedProposal(g, hd, conflicts, unresolved, merged) {
   }
 }
 
-export async function syncAssets(ws, kit, { allowDeletions = false, paths = null, notes = [] } = {}) {
+export async function syncAssets(ws, kit, { allowDeletions = false, paths = null, notes = [], allowWindowsPaths = false } = {}) {
   const hd = path.join(ws, '.harness');
   const g = (args) => runGit(args, { cwd: hd, timeoutMs: 300_000 });
 
@@ -739,7 +806,22 @@ export async function syncAssets(ws, kit, { allowDeletions = false, paths = null
     steps.push(/already up[ -]to[ -]date/i.test(pull.stdout + pull.stderr) ? '远端无新提交' : '已 rebase 远端新提交');
   }
 
-  // 3. push
+  // 3. 推送前预检：最终目录树里不能出现远端还没有的 Windows 非法路径
+  // （Mac/Linux 能提交，但 Windows 队友一拉就索引中断；已共享出去的不归本次推送负责）。
+  if (!allowWindowsPaths) {
+    const bad = await introducedWindowsPaths(g, remote, branch);
+    if (bad.length > 0) {
+      return fail(
+        `推送已中止：本次要同步的目录树里有 ${bad.length} 个 Windows 上无法检出的路径。\n` +
+          'Windows 队友拉取时 git 索引重建会中断，kit.json 等文件会显示成「已删除」，随后任何 `add -A` 都会误删它。\n' +
+          bad.map((b) => `- \`${b.path}\`（${b.reason}）`).join('\n') +
+          '\n\n改名后再同步（保留历史）：`git -C .harness mv \'<旧路径>\' \'<新路径>\'`，提交后重跑 `/hk-sync`。\n' +
+          '确认团队不需要 Windows 兼容时，可加 `--allow-windows-paths` 跳过本检查。',
+      );
+    }
+  }
+
+  // 4. push
   const push = await g(['push', remote, `HEAD:${branch}`]);
   if (push.code !== 0) {
     return fail(
