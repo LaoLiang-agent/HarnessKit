@@ -4,7 +4,7 @@ All notable changes to Harness Kit are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.7] - 2026-12-02
 
 ### Fixed
 
@@ -12,8 +12,9 @@ All notable changes to Harness Kit are documented here. The format follows
   完整性——工作区缺失、或删除已暂存时直接拦下，并给出
   `cd .harness && git checkout HEAD -- kit.json`（HEAD 里也没有时给出从删除提交的父提交恢复）
   的具体命令；此时 `/hk-sync` 不再报「尚未初始化」引导重跑 `/hk-init`（那会用默认配置覆盖
-  团队配置）。2026-12-02 实测：Windows 端解冲突时把 `kit.json` 弄丢，归档收尾的
-  `git add -A` 把删除一并提交推走，其他机器拉取后全部变成「未初始化」。
+  团队配置）。2026-12-02 事故：资产仓库里一个含半角冒号的 Windows 非法文件名让 Windows
+  端索引重建中断，`kit.json` 显示成「已删除」（幻影删除），归档收尾的 `git add -A` 把
+  它当真删提交推走，其他机器拉取后全部变成「未初始化」。
 - **被中断的同步能自愈**：上次同步被关闭（或外部 git 工具打断）后 `.harness` 会卡在
   rebase 中途，面板提示「资产同步冲突已中止回滚」但点「拉取/提交并同步」都没反应；
   现在同步与拉取会先自动 `git rebase --abort` 回到中断前状态再继续（手工解到一半的冲突
@@ -24,7 +25,6 @@ All notable changes to Harness Kit are documented here. The format follows
   按「本机优先、远端新增键/子工程保留」做 JSON 结构合并（`sources` 按 name 并集），
   不再中止 rebase 让人手工解冲突——手工解冲突正是上面那次丢失的起点。冲突含其它文件时
   仍按原规则转人工。
-
 - **Windows 非法路径会被提前拦下**：半角冒号、`<>"|?*`、`CON/NUL` 等设备名、以空格或
   点结尾的路径在 macOS/Linux 上能正常提交，但 Windows 队友拉取/重建索引时会
   `fatal: make_cache_entry failed` 中断——索引停在出错路径之前，`kit.json` 等文件显示成
@@ -653,7 +653,8 @@ First public release.
 - Screenshots of the war-room panel, the new-workspace wizard and the task dialog, rendered from a
   sample workspace; declared in `screenshots.json` for marketplace storefronts.
 
-[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.6...HEAD
+[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.7...HEAD
+[0.3.7]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.7
 [0.3.6]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.6
 [0.3.5]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.5
 [0.3.4]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.4
