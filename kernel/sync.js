@@ -306,6 +306,48 @@ function safePaths(hd, paths) {
   return { paths: [...new Set(out)] };
 }
 
+/** sparse checkout 是否真的让工作区不完整：有 skip-worktree 条目才算部分检出。
+ *  只配了 core.sparseCheckout=true 但工作区完整（外部工具留下的空壳配置）不应阻止同步。 */
+export async function sparseCheckoutPartial(g) {
+  const enabled = await g(['config', '--bool', 'core.sparseCheckout']);
+  if (enabled.code !== 0 || enabled.stdout.trim() !== 'true') return { enabled: false, skipped: 0 };
+  const ls = await g(['ls-files', '-v']);
+  const skipped = ls.code === 0 ? ls.stdout.split('\n').filter((l) => l.startsWith('S ')).length : 0;
+  return { enabled: true, skipped };
+}
+
+/**
+ * 资产仓库中间状态自愈：脚本被关掉/外部 git 工具打断后，`.harness` 可能停在
+ * rebase 中途或部分检出（sparse checkout）——这两种状态下任何同步都会失败，
+ * 面板按钮点了也“没反应”。同步/拉取是人的显式动作，先回到完整、非中途状态：
+ * - rebase 中途 → `git rebase --abort` 回到拉取前（手工冲突改动不再保留，已提交历史不变）；
+ * - sparse checkout（真有 skip-worktree 文件）→ 关闭并恢复完整工作区。
+ * 返回 { actions, failures }，由调用方写进结果；失败时给出可复制命令。
+ */
+export async function recoverRepoState(hd) {
+  const g = (args, timeoutMs = 300_000) => runGit(args, { cwd: hd, timeoutMs });
+  const actions = [];
+  const failures = [];
+  const rebaseDir = ['rebase-merge', 'rebase-apply']
+    .find((d) => fs.existsSync(path.join(hd, '.git', d)));
+  if (rebaseDir) {
+    const r = await g(['rebase', '--abort']);
+    if (r.code === 0) actions.push('已中止上次中断的 rebase，回到拉取前状态');
+    else failures.push(`git rebase --abort 失败（${(r.stderr || r.stdout).trim().split('\n')[0] || '未知原因'}），请手工执行：cd .harness && git rebase --abort`);
+  }
+  const sparse = await sparseCheckoutPartial(g);
+  if (sparse.enabled && sparse.skipped > 0) {
+    let r = await g(['sparse-checkout', 'disable']);
+    if (r.code !== 0) {
+      await g(['config', 'core.sparseCheckout', 'false']);
+      r = await g(['read-tree', '-mu', 'HEAD']);
+    }
+    if (r.code === 0) actions.push(`已关闭 sparse checkout，恢复完整工作区（${sparse.skipped} 个文件被排除过）`);
+    else failures.push(`关闭 sparse checkout 失败（${(r.stderr || r.stdout).trim().split('\n')[0] || '未知原因'}），请手工执行：cd .harness && git sparse-checkout disable`);
+  }
+  return { actions, failures };
+}
+
 /**
  * 同步前安全检查（导出供测试）。
  * @returns {Promise<{ok:true, tracked:number, deleted:string[]}|{ok:false, text:string}>}
@@ -316,9 +358,13 @@ export async function checkSyncSafety(hd, { allowDeletions = false, paths = null
   if (shallow.code === 0 && shallow.stdout.trim() === 'true') {
     return { ok: false, text: '资产仓库是浅克隆（shallow clone），可能缺少历史资产，已阻止同步。请重新完整 clone `.harness` 后再试。' };
   }
-  const sparse = await g(['config', '--bool', 'core.sparseCheckout']);
-  if (sparse.code === 0 && sparse.stdout.trim() === 'true') {
-    return { ok: false, text: '资产仓库启用了 sparse checkout，工作区可能只包含部分资产，已阻止同步。请关闭 sparse checkout 或重新完整 clone。' };
+  const sparse = await sparseCheckoutPartial(g);
+  if (sparse.enabled && sparse.skipped > 0) {
+    return {
+      ok: false,
+      text: `资产仓库是部分检出（sparse checkout 排除了 ${sparse.skipped} 个已跟踪文件），同步会误删/误推，已阻止。\n` +
+        '修复：`cd .harness && git sparse-checkout disable`（老 git：`git config core.sparseCheckout false && git read-tree -mu HEAD`），再重试 `/hk-sync`。',
+    };
   }
   const trackedOut = await g(['ls-files']);
   const tracked = trackedOut.code === 0 ? trackedOut.stdout.split('\n').filter(Boolean).length : 0;
@@ -399,6 +445,13 @@ export async function pullAssets(ws, kit) {
     return fail('资产目录 `.harness/` 没有独立 git，面板拉取不适用；请在根仓库 git pull。');
   }
   const g = (args) => runGit(args, { cwd: hd, timeoutMs: 120_000 });
+  // 上次同步被关闭/外部工具打断留下的中间状态（rebase 中途、部分检出）会让拉取必然失败，
+  // 表现为“点了拉取没反应”。这是显式动作，先自愈再继续，动作写进结果。
+  const repaired = await recoverRepoState(hd);
+  if (repaired.failures.length > 0) {
+    return fail(`资产仓库处于中间状态，自动修复失败：\n${repaired.failures.map((f) => `- ${f}`).join('\n')}\n修复后重试「拉取远端」或 \`/hk-sync\`。`);
+  }
+  const repairNote = repaired.actions.length > 0 ? `\n- ${repaired.actions.join('\n- ')}` : '';
   const remotes = (await g(['remote'])).stdout.split('\n').map((s) => s.trim()).filter(Boolean);
   if (remotes.length === 0) return fail('资产仓库尚无远端，无法拉取。');
   const remote = remotes.includes('origin') ? 'origin' : remotes[0];
@@ -440,7 +493,7 @@ export async function pullAssets(ws, kit) {
           const auto = stashList.findIndex((l) => /autostash$/.test(l));
           if (auto >= 0) await g(['stash', 'drop', `stash@{${auto}}`]);
         }
-        return ok('已拉取；`kit.json` 冲突已按「本机优先」自动合并（同键冲突保留本机值，远端新增键/子工程保留），其余本地改动仍在工作区。');
+        return ok(`已拉取；\`kit.json\` 冲突已按「本机优先」自动合并（同键冲突保留本机值，远端新增键/子工程保留），其余本地改动仍在工作区。${repairNote}`);
       }
       return fail(
         `已拉取远端提交，但本地未提交改动与远端冲突（未覆盖你的任何改动）：\n${conflicts.map((f) => `- \`${f}\``).join('\n')}\n\n` +
@@ -458,11 +511,11 @@ export async function pullAssets(ws, kit) {
     return fail(`拉取失败（未提交任何本地文件）：\n${out}`);
   }
   if (/already up[ -]to[ -]date/i.test(pull.stdout + pull.stderr)) {
-    return ok('远端无新提交。');
+    return ok(`远端无新提交。${repairNote}`);
   }
-  return ok(dirty
+  return ok((dirty
     ? '已拉取并 rebase 远端提交；本地未提交变更已自动暂存并恢复。'
-    : '已拉取并 rebase 远端提交。');
+    : '已拉取并 rebase 远端提交。') + repairNote);
 }
 
 function looksArchived(text) {
@@ -525,7 +578,7 @@ async function resolveArchivedProposal(g, hd, conflicts, unresolved, merged) {
   }
 }
 
-export async function syncAssets(ws, kit, { allowDeletions = false, paths = null } = {}) {
+export async function syncAssets(ws, kit, { allowDeletions = false, paths = null, notes = [] } = {}) {
   const hd = path.join(ws, '.harness');
   const g = (args) => runGit(args, { cwd: hd, timeoutMs: 300_000 });
 
@@ -541,6 +594,12 @@ export async function syncAssets(ws, kit, { allowDeletions = false, paths = null
       '资产目录 `.harness/` 未绑定 git（当前为本地模式）。绑定方式：新工作区用 `/hk-init --assets <url|init>`；' +
         '既有目录可手工 `cd .harness && git init && git remote add origin <url>` 后重跑 `/hk-init` 自动回填 kit.json，再执行 `/hk-sync`。',
     );
+  }
+  // 上次同步被关闭/外部工具打断留下的中间状态（rebase 中途、部分检出）会让同步必然失败；
+  // 这是显式同步动作，先自愈再继续，并把修复动作写进结果。
+  const repaired = await recoverRepoState(hd);
+  if (repaired.failures.length > 0) {
+    return fail(`资产仓库处于中间状态，自动修复失败：\n${repaired.failures.map((f) => `- ${f}`).join('\n')}\n修复后重跑 \`/hk-sync\`。`);
   }
   const remotes = (await g(['remote'])).stdout
     .split('\n')
@@ -568,7 +627,7 @@ export async function syncAssets(ws, kit, { allowDeletions = false, paths = null
   const safety = await checkSyncSafety(hd, { allowDeletions, paths });
   if (!safety.ok) return fail(safety.text);
 
-  const steps = [];
+  const steps = [...(Array.isArray(notes) ? notes : []), ...repaired.actions];
 
   // 1. 提交本地变更（显式选择时只提交所选路径；旧调用仍可 commit-all）
   let stageArgs;

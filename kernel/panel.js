@@ -21,7 +21,7 @@ import { harnessDir, readKit, writeKit, defaultKit } from './paths.js';
 import { loadFlow } from './flows.js';
 import { runGit } from './exec.js';
 import { checkEnvironment } from './env.js';
-import { assetsLayout, syncAssets, previewSync, pullAssets, kitProtectionProblem } from './sync.js';
+import { assetsLayout, syncAssets, previewSync, pullAssets, kitProtectionProblem, recoverRepoState } from './sync.js';
 import { runInit, formatInitReport, inspectDir, ensurePackFiles, packScriptDrift } from './setup.js';
 import { readTaskSessions, recordTaskSession } from './bindings.js';
 import { scanAutoAdvance, markAdvanceFired } from './advance.js';
@@ -291,7 +291,7 @@ export function attentionItems(tasks, sync, gaps = [], staleSlots = [], teEnv = 
     // embedded：rebase 中途发生在工作区根仓库，面板不能替用户动代码仓库，只指路不挂动作
     items.push(sync.layout === 'embedded'
       ? { level: 'block', kind: 'sync-blocked', text: `根仓库 rebase 中途（上次冲突未处理完），需人工在 ${sync.repoRoot ?? '根仓库'} 解冲突后 git rebase --continue` }
-      : { level: 'block', kind: 'sync-blocked', text: '资产同步冲突已中止回滚，需要人工合并（.harness 仓库）', sync: true });
+      : { level: 'block', kind: 'sync-blocked', text: '资产同步被中断的 rebase 卡住：点「提交并同步」会先中止残留 rebase 再重试（手工解到一半的冲突改动不会保留）', sync: true });
   }
   const archiveConflictTasks = new Set(Object.entries(decisions ?? {})
     .filter(([, d]) => d?.code === 'archive-conflict')
@@ -837,11 +837,16 @@ async function computeSyncHealth(ws) {
   }
 }
 
-/** 资产仓库里 kit.json 丢失时的恢复指引；历史里也没有则回落到「尚未初始化」。 */
+/** 资产仓库里 kit.json 丢失时的恢复指引；历史里也没有则回落到「尚未初始化」。
+ *  sparse checkout 可能把 kit.json 排除在工作区外，先自愈再判断，避免误报「被删了」。 */
 async function kitHint(wsPath) {
   const hd = harnessDir(wsPath);
-  const hint = fs.existsSync(path.join(hd, '.git')) ? await kitProtectionProblem(hd) : null;
-  return hint ?? '尚未初始化：请先运行 /hk-init';
+  if (!fs.existsSync(path.join(hd, '.git'))) return '尚未初始化：请先运行 /hk-init';
+  const rec = await recoverRepoState(hd);
+  try { if (readKit(wsPath)) return '资产仓库中间状态已修复（完整检出），请重试同步。'; } catch { /* 解析失败：继续给恢复指引 */ }
+  if (rec.failures.length > 0) return `资产仓库中间状态修复失败：${rec.failures[0]}`;
+  return (await kitProtectionProblem(hd))
+    ?? 'kit.json 解析失败（可能残留冲突标记）：可执行 cd .harness && git checkout HEAD -- kit.json 恢复';
 }
 
 /** 低频缓存的同步健康（同步返回，后台刷新）；force=true 强制后台重检。 */
@@ -1444,8 +1449,13 @@ export function registerPanelApi(ctx) {
         const { workspace, allowDeletions } = JSON.parse(await readBody(req) || '{}');
         const ws = findWs(registry, workspace);
         if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
-        const kit = readKit(ws.path);
-        if (!kit) return sendJson(res, 404, { ok: false, error: await kitHint(ws.path) });
+        let kit = null;
+        try { kit = readKit(ws.path); } catch { kit = null; }
+        if (!kit) {
+          const hint = await kitHint(ws.path);
+          try { kit = readKit(ws.path); } catch { kit = null; }
+          if (!kit) return sendJson(res, 404, { ok: false, error: hint });
+        }
         const r = await syncAssets(ws.path, kit, { allowDeletions: allowDeletions === true });
         syncCache.delete(ws.path); // 同步后强制下次重检
         sendJson(res, r.kind === 'success' ? 200 : 409, { ok: r.kind === 'success', text: r.text });
@@ -1481,8 +1491,13 @@ export function registerPanelApi(ctx) {
         const { workspace, mode = 'commit', paths = null, allowDeletions } = JSON.parse(await readBody(req) || '{}');
         const ws = findWs(registry, workspace);
         if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
-        const kit = readKit(ws.path);
-        if (!kit) return sendJson(res, 404, { ok: false, error: await kitHint(ws.path) });
+        let kit = null;
+        try { kit = readKit(ws.path); } catch { kit = null; }
+        if (!kit) {
+          const hint = await kitHint(ws.path);
+          try { kit = readKit(ws.path); } catch { kit = null; }
+          if (!kit) return sendJson(res, 404, { ok: false, error: hint });
+        }
         if (mode !== 'pull' && mode !== 'commit') return sendJson(res, 400, { ok: false, error: 'mode 必须是 pull 或 commit' });
         if (mode === 'pull' && paths !== null) return sendJson(res, 400, { ok: false, error: '拉取模式不接受 paths' });
         const r = mode === 'pull'

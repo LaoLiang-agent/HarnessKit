@@ -11,7 +11,7 @@ import { steer } from './steer.js';
 import { resolveRole, listRoles, readCoreRules, readToolDiscipline } from './roles.js';
 import { loadFlow, compileFlowPrompt } from './flows.js';
 import { activeTasks, taskIsPlanning } from './state.js';
-import { assetsLayout, syncAssets, kitProtectionProblem } from './sync.js';
+import { assetsLayout, syncAssets, kitProtectionProblem, recoverRepoState } from './sync.js';
 import { claimTask } from './panel.js';
 import { clearAdvanceMarks } from './advance.js';
 import { ensureTaskWorkspaces, releaseTaskWorkspaces, clearTaskWorkspaces, renderWorkspaceNotice, ensureBaselineMirrors, renderAnalysisNotice, ensureTaskAnalysisWorktrees, removeTaskAnalysisWorktrees, parseBaseSpec, describeMainWorktree, recordDecision, readDecisions, clearDecision, readWorkspaces, mergeTaskBranches, pushTaskBranches, resolveIntegration, reconcileArchivedWorktrees } from './worktree.js';
@@ -1375,17 +1375,33 @@ const TE_NOTICE = [
 // ---------------------------------------------------------------- /hk-sync
 async function hkSync({ agent, rawInput }) {
   const ws = wsRoot(agent);
-  const kit = readKit(ws);
+  let kit = null;
+  let kitError = null;
+  const recoveredNotes = [];
+  try { kit = readKit(ws); } catch (cause) { kitError = cause; }
   if (!kit) {
-    // 资产仓库里 kit.json 被删（HEAD 或某次提交）时，不能按“未初始化”引导重跑 /hk-init——
-    // 那会用默认 kit 覆盖团队配置；先给从 git 恢复的具体命令。
     const hd = harnessDir(ws);
-    const hint = fs.existsSync(path.join(hd, '.git')) ? await kitProtectionProblem(hd) : null;
-    return err(hint ?? '尚未初始化：请先运行 `/hk-init`。');
+    if (!fs.existsSync(path.join(hd, '.git'))) return err('尚未初始化：请先运行 `/hk-init`。');
+    // 中断的 rebase 会把冲突标记留在 kit.json（readKit 解析失败），sparse checkout 也可能
+    // 把它排除在工作区外：先把仓库拉回完整、非中途状态，再重新读一次。
+    const rec = await recoverRepoState(hd);
+    recoveredNotes.push(...rec.actions);
+    try { kit = readKit(ws); kitError = null; } catch (cause) { kitError = cause; }
+    if (!kit) {
+      if (rec.failures.length > 0) {
+        return err(`资产仓库处于中间状态，自动修复失败：\n${rec.failures.map((f) => `- ${f}`).join('\n')}`);
+      }
+      // 资产仓库里 kit.json 被删（HEAD 或某次提交）时，不能按“未初始化”引导重跑 /hk-init——
+      // 那会用默认 kit 覆盖团队配置；先给从 git 恢复的具体命令。
+      const hint = await kitProtectionProblem(hd);
+      return err(hint ?? (kitError
+        ? `${kitError.message}（可能残留冲突标记；可执行 \`cd .harness && git checkout HEAD -- kit.json\` 恢复）`
+        : '尚未初始化：请先运行 `/hk-init`。'));
+    }
   }
   const { flags } = parseArgs(rawInput ?? '');
   await reconcileArchivedQuiet(ws, kit);
-  const r = await syncAssets(ws, kit, { allowDeletions: flags['allow-deletions'] === true });
+  const r = await syncAssets(ws, kit, { allowDeletions: flags['allow-deletions'] === true, notes: recoveredNotes });
   if (r.kind === 'success') {
     for (const [task, d] of Object.entries(readDecisions(ws))) {
       if (d?.code === 'asset-sync-failed') clearDecision(ws, task);

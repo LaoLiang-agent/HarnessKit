@@ -2677,6 +2677,93 @@ const { pullAssets, syncAssets } = await import(path.join(bundleRoot, 'kernel/sy
   ok('拉取合并后 autostash 已清理', !git('stash list', path.join(ws, '.harness')).includes('autostash'));
 }
 {
+  // 中断的 rebase（上次同步被关掉/外部工具打断）→ 点同步/拉取先自愈再继续
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(seed, { recursive: true });
+  fs.writeFileSync(path.join(seed, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [] }));
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  const other = path.join(tmp, 'other');
+  git(`clone -q ${bare} ${other}`, tmp);
+  fs.writeFileSync(path.join(other, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [{ name: 'b' }] }));
+  git('add -A && git commit -qm remote-kit && git push -q origin main', other);
+  fake(ws, '.harness/kit.json', JSON.stringify({ version: 1, pack: 'ai-coding', sources: [], models: { dev: { provider: 'p', model: 'm' } } }));
+  git('add -A && git commit -qm local-kit', path.join(ws, '.harness'));
+  // 模拟被打断的同步：pull --rebase 卡在 kit.json 冲突，进程随后被关闭
+  try { git('pull --rebase origin main', path.join(ws, '.harness')); } catch { /* 预期冲突 */ }
+  const stuck = fs.existsSync(path.join(ws, '.harness/.git/rebase-merge')) || fs.existsSync(path.join(ws, '.harness/.git/rebase-apply'));
+  const rStuck = await run('hk-sync', '', ws);
+  ok('中断的 rebase 会被同步自愈后继续', stuck && rStuck.kind === 'success' && rStuck.text.includes('已中止上次中断的 rebase'));
+  ok('自愈后 rebase 状态清理干净且配置已合并', !fs.existsSync(path.join(ws, '.harness/.git/rebase-merge')) && !fs.existsSync(path.join(ws, '.harness/.git/rebase-apply')) && JSON.parse(fs.readFileSync(path.join(ws, '.harness/kit.json'), 'utf8')).sources.some((x) => x.name === 'b'));
+
+  // 同样场景直接点「拉取远端」也能自愈
+  const ws2 = mkws();
+  cleanups.push(ws2);
+  git(`clone -q ${bare} .harness`, ws2);
+  git('config user.email t@t && git config user.name t', path.join(ws2, '.harness'));
+  fake(ws2, '.harness/kit.json', JSON.stringify({ version: 1, pack: 'ai-coding', sources: [{ name: 'x' }] }));
+  git('add -A && git commit -qm local-kit2', path.join(ws2, '.harness'));
+  // 远端再前进一次，制造 ws2 的 pull 冲突（模拟上次同步卡在 rebase）
+  const pusher = path.join(tmp, 'pusher');
+  git(`clone -q ${bare} ${pusher}`, tmp);
+  fs.writeFileSync(path.join(pusher, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [{ name: 'y' }] }));
+  git('add -A && git commit -qm remote-kit2 && git push -q origin main', pusher);
+  try { git('pull --rebase origin main', path.join(ws2, '.harness')); } catch { /* 预期冲突 */ }
+  const rPullStuck = await pullAssets(ws2, { assets: { branch: 'main' } });
+  ok('中断的 rebase 会被「拉取」自愈后继续', rPullStuck.kind === 'success' && rPullStuck.text.includes('已中止上次中断的 rebase'));
+}
+{
+  // sparse checkout（真排除了文件）→ 同步前自动关闭并恢复完整工作区
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(path.join(seed, 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(seed, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [] }));
+  fs.writeFileSync(path.join(seed, 'sub/kept.md'), '# kept\n');
+  fs.writeFileSync(path.join(seed, 'notes.md'), 'x\n');
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  git("sparse-checkout set --no-cone '/*.md'", path.join(ws, '.harness'));
+  ok('sparse checkout 确实排除了文件', !fs.existsSync(path.join(ws, '.harness/sub/kept.md')) && git('ls-files -v', path.join(ws, '.harness')).includes('S sub/kept.md'));
+  const rSparse = await run('hk-sync', '', ws);
+  ok('sparse checkout 被同步自动关闭', rSparse.kind === 'success' && rSparse.text.includes('已关闭 sparse checkout'));
+  const sparseCfg = (() => {
+    try { return git('config --bool core.sparseCheckout', path.join(ws, '.harness')).trim(); } catch { return ''; }
+  })();
+  ok('sparse checkout 关闭后工作区完整', fs.existsSync(path.join(ws, '.harness/sub/kept.md')) && sparseCfg !== 'true');
+}
+{
+  // 只配了 core.sparseCheckout=true、工作区其实完整（外部工具留下的空壳配置）→ 不误拦
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(seed, { recursive: true });
+  fs.writeFileSync(path.join(seed, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [] }));
+  fs.writeFileSync(path.join(seed, 'a.md'), 'a\n');
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  git('config core.sparseCheckout true', path.join(ws, '.harness'));
+  const rShell = await run('hk-sync', '', ws);
+  ok('空壳 sparse 配置（工作区完整）不阻断同步', rShell.kind === 'success' && !rShell.text.includes('已关闭 sparse checkout'));
+}
+{
   // mergeKitJson 纯函数：无改动侧取改动侧、双方改同一键时本机优先、解析失败交人工
   const { mergeKitJson } = await import(path.join(bundleRoot, 'kernel/sync.js'));
   const base = JSON.stringify({ version: 1, sources: [{ name: 'a', branch: 'dev' }], models: { dev: { provider: 'p', model: 'm' } } });
