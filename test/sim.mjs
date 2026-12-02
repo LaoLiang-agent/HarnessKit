@@ -2732,6 +2732,55 @@ const { pullAssets, syncAssets } = await import(path.join(bundleRoot, 'kernel/sy
   ok('中断的 rebase 会被「拉取」自愈后继续', rPullStuck.kind === 'success' && rPullStuck.text.includes('已中止上次中断的 rebase'));
 }
 {
+  // rebase 状态不完整（head-name 丢失）：abort 还原不了，用 --quit 清状态再继续
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(seed, { recursive: true });
+  fs.writeFileSync(path.join(seed, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [] }));
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  // 空壳 rebase-merge（缺 head-name）会让 git rebase --abort 永远失败
+  fs.mkdirSync(path.join(ws, '.harness/.git/rebase-merge'), { recursive: true });
+  const rQuit = await run('hk-sync', '', ws);
+  ok('不完整 rebase 状态用 rebase --quit 清理后继续', rQuit.kind === 'success' && rQuit.text.includes('git rebase --quit'));
+  ok('清理后 rebase 状态目录已消失', !fs.existsSync(path.join(ws, '.harness/.git/rebase-merge')));
+}
+{
+  // rebase 状态损坏且还有未解决冲突 → 不自动提交，给出逐文件恢复命令
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(seed, { recursive: true });
+  fs.writeFileSync(path.join(seed, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [] }));
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  const other = path.join(tmp, 'other');
+  git(`clone -q ${bare} ${other}`, tmp);
+  fs.writeFileSync(path.join(other, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [{ name: 'b' }] }));
+  git('add -A && git commit -qm remote-kit && git push -q origin main', other);
+  fs.writeFileSync(path.join(ws, '.harness/kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [{ name: 'x' }] }));
+  git('add -A && git commit -qm local-kit', path.join(ws, '.harness'));
+  try { git('pull --rebase origin main', path.join(ws, '.harness')); } catch { /* 预期冲突 */ }
+  ok('测试前置：确实进入 rebase 中途', fs.existsSync(path.join(ws, '.harness/.git/rebase-merge')));
+  fs.rmSync(path.join(ws, '.harness/.git/rebase-merge/head-name'), { force: true });
+  const headBefore = git('rev-parse HEAD', path.join(ws, '.harness')).trim();
+  const rStuck2 = await run('hk-sync', '', ws);
+  ok('rebase 状态损坏 + 有冲突文件 → 不自动提交并给恢复命令',
+    rStuck2.kind === 'error' && rStuck2.text.includes('未解决的冲突文件') && rStuck2.text.includes('保留本机版本') && rStuck2.text.includes('git switch'));
+  ok('冲突未解决时没有产生新提交', git('rev-parse HEAD', path.join(ws, '.harness')).trim() === headBefore);
+}
+{
   // sparse checkout（真排除了文件）→ 同步前自动关闭并恢复完整工作区
   const tmp = mkws();
   cleanups.push(tmp);

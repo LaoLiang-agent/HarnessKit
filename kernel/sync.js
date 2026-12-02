@@ -372,15 +372,23 @@ export async function sparseCheckoutPartial(g) {
   return { enabled: true, skipped };
 }
 
+/** 工作区里仍未解决的冲突文件（相对路径）。 */
+async function unmergedPaths(g) {
+  const r = await g(['diff', '--name-only', '--diff-filter=U']);
+  return r.code === 0 ? r.stdout.split('\n').filter(Boolean) : [];
+}
+
 /**
  * 资产仓库中间状态自愈：脚本被关掉/外部 git 工具打断后，`.harness` 可能停在
  * rebase 中途或部分检出（sparse checkout）——这两种状态下任何同步都会失败，
  * 面板按钮点了也“没反应”。同步/拉取是人的显式动作，先回到完整、非中途状态：
  * - rebase 中途 → `git rebase --abort` 回到拉取前（手工冲突改动不再保留，已提交历史不变）；
+ * - rebase 状态不完整（head-name 丢失等，--abort 还原不了）→ `git rebase --quit`
+ *   只清状态、不动工作区，再切回原分支；有未解决冲突文件时给逐文件命令，不自动提交；
  * - sparse checkout（真有 skip-worktree 文件）→ 关闭并恢复完整工作区。
  * 返回 { actions, failures }，由调用方写进结果；失败时给出可复制命令。
  */
-export async function recoverRepoState(hd) {
+export async function recoverRepoState(hd, { branch = null } = {}) {
   const g = (args, timeoutMs = 300_000) => runGit(args, { cwd: hd, timeoutMs });
   const actions = [];
   const failures = [];
@@ -388,8 +396,34 @@ export async function recoverRepoState(hd) {
     .find((d) => fs.existsSync(path.join(hd, '.git', d)));
   if (rebaseDir) {
     const r = await g(['rebase', '--abort']);
-    if (r.code === 0) actions.push('已中止上次中断的 rebase，回到拉取前状态');
-    else failures.push(`git rebase --abort 失败（${(r.stderr || r.stdout).trim().split('\n')[0] || '未知原因'}），请手工执行：cd .harness && git rebase --abort`);
+    if (r.code === 0) {
+      actions.push('已中止上次中断的 rebase，回到拉取前状态');
+    } else {
+      // 状态不完整（2026-12-02：索引被非法路径搞坏后，rebase-merge 里只剩空壳，
+      // 缺 head-name 会让 --abort 永远失败）→ --quit 只清理状态，不动工作区文件。
+      const quit = await g(['rebase', '--quit']);
+      if (quit.code !== 0) {
+        failures.push(`rebase 状态不完整，\`git rebase --abort\` 与 \`--quit\` 都失败（${(quit.stderr || quit.stdout).trim().split('\n')[0] || '未知原因'}）：在 .harness 手工执行 \`git rebase --quit\`；仍失败时只删除 \`.git/rebase-merge\`（状态目录，不动工作区文件）后再试`);
+      } else {
+        actions.push('上次 rebase 状态不完整（无法自动还原），已用 `git rebase --quit` 清理中间状态，工作区文件未改动');
+        const target = branch ?? '<原分支>';
+        if (!(await g(['branch', '--show-current'])).stdout.trim() && branch) {
+          const sw = await g(['switch', branch]);
+          if (sw.code === 0) actions.push(`已切回分支 \`${branch}\``);
+        }
+        const left = await unmergedPaths(g);
+        const branchNow = (await g(['branch', '--show-current'])).stdout.trim();
+        if (left.length > 0) {
+          failures.push(
+            `rebase 状态已清理，但工作区还有 ${left.length} 个未解决的冲突文件，先把它们处理掉再同步：\n` +
+              left.map((f) => `- \`${f}\`：保留本机版本 \`git checkout ${target} -- ${f}\`；保留远端版本 \`git checkout --ours -- ${f}\`；处理完 \`git add ${f}\``).join('\n') +
+              `\n全部处理完后执行 \`git switch ${target}\`（若当前已是该分支可跳过），再重试同步。`,
+          );
+        } else if (!branchNow) {
+          failures.push(`rebase 状态已清理，但当前不在任何分支：执行 \`git switch ${target}\` 后重试同步`);
+        }
+      }
+    }
   }
   const sparse = await sparseCheckoutPartial(g);
   if (sparse.enabled && sparse.skipped > 0) {
@@ -503,9 +537,12 @@ export async function pullAssets(ws, kit, { platform = process.platform } = {}) 
   const g = (args) => runGit(args, { cwd: hd, timeoutMs: 120_000 });
   // 上次同步被关闭/外部工具打断留下的中间状态（rebase 中途、部分检出）会让拉取必然失败，
   // 表现为“点了拉取没反应”。这是显式动作，先自愈再继续，动作写进结果。
-  const repaired = await recoverRepoState(hd);
+  const repaired = await recoverRepoState(hd, { branch: kit?.assets?.branch ?? null });
   if (repaired.failures.length > 0) {
     return fail(`资产仓库处于中间状态，自动修复失败：\n${repaired.failures.map((f) => `- ${f}`).join('\n')}\n修复后重试「拉取远端」或 \`/hk-sync\`。`);
+  }
+  if (!(await g(['branch', '--show-current'])).stdout.trim()) {
+    return fail(`资产仓库当前不在任何分支（detached HEAD），已停止拉取。先执行 \`cd .harness && git switch ${kit?.assets?.branch || '<原分支>'}\` 再重试。`);
   }
   const repairNote = repaired.actions.length > 0 ? `\n- ${repaired.actions.join('\n- ')}` : '';
   const remotes = (await g(['remote'])).stdout.split('\n').map((s) => s.trim()).filter(Boolean);
@@ -664,9 +701,12 @@ export async function syncAssets(ws, kit, { allowDeletions = false, paths = null
   }
   // 上次同步被关闭/外部工具打断留下的中间状态（rebase 中途、部分检出）会让同步必然失败；
   // 这是显式同步动作，先自愈再继续，并把修复动作写进结果。
-  const repaired = await recoverRepoState(hd);
+  const repaired = await recoverRepoState(hd, { branch: kit?.assets?.branch ?? null });
   if (repaired.failures.length > 0) {
     return fail(`资产仓库处于中间状态，自动修复失败：\n${repaired.failures.map((f) => `- ${f}`).join('\n')}\n修复后重跑 \`/hk-sync\`。`);
+  }
+  if (!(await g(['branch', '--show-current'])).stdout.trim()) {
+    return fail(`资产仓库当前不在任何分支（detached HEAD），已停止同步（避免把分离的提交推到远端）。先执行 \`cd .harness && git switch ${kit?.assets?.branch || '<原分支>'}\` 再重试。`);
   }
   const remotes = (await g(['remote'])).stdout
     .split('\n')

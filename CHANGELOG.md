@@ -4,6 +4,17 @@ All notable changes to Harness Kit are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **rebase 状态不完整时的恢复**：Windows 端索引被 Windows 非法路径搞坏后，`.git/rebase-merge`
+  可能只剩空壳（缺 `head-name`），`git rebase --abort` 永远失败——0.3.7 的自愈因此报
+  「自动修复失败」。现在 abort 失败会回落 `git rebase --quit`（只清状态、不动工作区文件），
+  再尝试切回原分支；仍有未解决冲突文件时不自动提交，而是给出逐文件命令（保留本机版本 /
+  保留远端版本 / `git add` / `git switch <分支>`）。另外新增 detached HEAD 守卫：
+  不在任何分支时同步/拉取直接拒绝，避免把分离的提交推到远端。
+
 ## [0.3.7] - 2026-12-02
 
 ### Fixed
