@@ -102,6 +102,26 @@ export function mergeBoardText(baseText, oursText, theirsText) {
   return out.join('\n');
 }
 
+/**
+ * 纯追加文件（claims.json / index 类）的三路合并：保留 base 行，再补双方新增行，按行去重。
+ * 要求严格前缀追加会漏掉 EOL 归一/重排序后的同一语义文件；行级并集足够安全。
+ */
+export function mergeAppendText(baseText, oursText, theirsText) {
+  const seen = new Set();
+  const out = [];
+  for (const text of [baseText, oursText, theirsText]) {
+    for (const line of String(text ?? '').split('\n')) {
+      if (line.trim()) {
+        if (seen.has(line)) continue;
+        seen.add(line);
+      }
+      out.push(line);
+    }
+  }
+  while (out.length > 0 && out[out.length - 1] === '') out.pop();
+  return out.length ? `${out.join('\n')}\n` : '';
+}
+
 // ------------------------------------------------------- kit.json 结构合并与完整性守卫
 // kit.json 是团队配置，两边各改不同键很常见（一端登记子工程、另一端调模型映射），
 // 文本冲突直接中止 rebase 会逼人手工解冲突——而手工解冲突正是 2026-12-02 那次
@@ -192,6 +212,43 @@ export function mergeKitJson(baseText, localText, remoteText) {
  */
 function mergeKitStages(base, ours, theirs) {
   return mergeKitJson(base, theirs, ours);
+}
+
+/** 冲突文件的确定性合并结果（不落盘）：kit.json / 看板行 / 纯追加。合不了返回 null。 */
+async function conflictMergeText(g, rel) {
+  const ours = await g(['show', `:2:${rel}`]);
+  const theirs = await g(['show', `:3:${rel}`]);
+  if (ours.code !== 0 || theirs.code !== 0) return null;
+  const base = await g(['show', `:1:${rel}`]);
+  if (rel === 'tasks/board.md' || isMemberBoard(rel)) {
+    if (base.code !== 0) return null;
+    return mergeBoardText(base.stdout, ours.stdout, theirs.stdout);
+  }
+  if (rel === 'kit.json') {
+    if (base.code !== 0) return null;
+    return mergeKitStages(base.stdout, ours.stdout, theirs.stdout);
+  }
+  if (isAppendOnly(rel)) {
+    // 双方各自新建同一文件（无 base）也按并集处理：追加日志不该转人工。
+    return mergeAppendText(base.code === 0 ? base.stdout : '', ours.stdout, theirs.stdout);
+  }
+  return null;
+}
+
+/** 单个冲突文件的确定性合并并 `git add`；合不了返回 false。 */
+export async function autoMergeConflictedFile(g, hd, rel) {
+  const text = await conflictMergeText(g, rel);
+  if (text === null) return false;
+  fs.writeFileSync(path.join(hd, rel), text, 'utf8');
+  const add = await g(['add', '--', rel]);
+  return add.code === 0;
+}
+
+/** 收尾 pull --rebase --autostash 留下的 autostash 副本（已重新应用到工作区时）。 */
+async function dropAutostash(g) {
+  const list = (await g(['stash', 'list'])).stdout.trim().split('\n').filter(Boolean);
+  const idx = list.findIndex((l) => /autostash$/.test(l));
+  if (idx >= 0) await g(['stash', 'drop', `stash@{${idx}}`]);
 }
 
 /** 冲突文件里只有 kit.json 时按结构合并解掉；解不了返回 false。 */
@@ -593,11 +650,29 @@ export async function pullAssets(ws, kit, { platform = process.platform } = {}) 
             return fail(`\`kit.json\` 已自动合并，但 \`rebase --continue\` 失败（本地改动未丢）：\n${(cont.stderr || cont.stdout).trim()}`);
           }
         } else {
-          const stashList = (await g(['stash', 'list'])).stdout.trim().split('\n').filter(Boolean);
-          const auto = stashList.findIndex((l) => /autostash$/.test(l));
-          if (auto >= 0) await g(['stash', 'drop', `stash@{${auto}}`]);
+          await dropAutostash(g);
         }
         return ok(`已拉取；\`kit.json\` 冲突已按「本机优先」自动合并（同键冲突保留本机值，远端新增键/子工程保留），其余本地改动仍在工作区。${repairNote}`);
+      }
+      // 纯追加（tasks/claims.json、memory/index.md…）与成员看板分片冲突同样是可确定性合并的：
+      // 两边各追加自己的行不该逼人手工解（2026-12-03 实测拉取时 claims.json 转人工）。
+      {
+        const texts = await Promise.all(conflicts.map((f) => conflictMergeText(g, f)));
+        if (texts.every((t) => t !== null)) {
+          for (let i = 0; i < conflicts.length; i += 1) {
+            fs.writeFileSync(path.join(hd, conflicts[i]), texts[i], 'utf8');
+            await g(['add', '--', conflicts[i]]);
+          }
+          if (rebasing) {
+            const cont = await g(['-c', 'core.editor=true', 'rebase', '--continue']);
+            if (cont.code !== 0) {
+              return fail(`冲突已自动合并，但 \`rebase --continue\` 失败（本地改动未丢）：\n${(cont.stderr || cont.stdout).trim()}`);
+            }
+          } else {
+            await dropAutostash(g);
+          }
+          return ok(`已拉取；冲突已自动合并（${conflicts.map((f) => `\`${f}\``).join('、')}），本地改动未丢。${repairNote}`);
+        }
       }
       return fail(
         `已拉取远端提交，但本地未提交改动与远端冲突（未覆盖你的任何改动）：\n${conflicts.map((f) => `- \`${f}\``).join('\n')}\n\n` +
@@ -772,38 +847,11 @@ export async function syncAssets(ws, kit, { allowDeletions = false, paths = null
         await resolveArchivedProposal(g, hd, conflicts, unresolved, merged);
         for (const f of conflicts) {
           if (!unresolved.has(f)) continue;
-          const base = await g(['show', `:1:${f}`]);
-          const ours = await g(['show', `:2:${f}`]);
-          const theirs = await g(['show', `:3:${f}`]);
-          if (base.code !== 0 || ours.code !== 0 || theirs.code !== 0) continue;
-
-          if (f === 'tasks/board.md' || isMemberBoard(f)) {
-            const text = mergeBoardText(base.stdout, ours.stdout, theirs.stdout);
-            if (text === null) continue;
-            fs.writeFileSync(path.join(hd, f), text, 'utf8');
-            await g(['add', f]);
+          // 确定性合并：kit.json 结构合并 / 看板行三路 / 纯追加并集；都不适用就交人工。
+          if (await autoMergeConflictedFile(g, hd, f)) {
             unresolved.delete(f);
             merged.push(f);
-            continue;
           }
-
-          // kit.json 是团队配置：结构合并（本机优先、远端新增键保留），别让人手工解冲突。
-          if (f === 'kit.json') {
-            const text = mergeKitStages(base.stdout, ours.stdout, theirs.stdout);
-            if (text === null) continue; // 解析不了 → 交人工
-            fs.writeFileSync(path.join(hd, 'kit.json'), text, 'utf8');
-            await g(['add', '--', 'kit.json']);
-            unresolved.delete(f);
-            merged.push(f);
-            continue;
-          }
-
-          if (!isAppendOnly(f)) continue; // 非确定性资产冲突 → 人工
-          if (!ours.stdout.startsWith(base.stdout) || !theirs.stdout.startsWith(base.stdout)) continue;
-          fs.writeFileSync(path.join(hd, f), ours.stdout + theirs.stdout.slice(base.stdout.length), 'utf8');
-          await g(['add', f]);
-          unresolved.delete(f);
-          merged.push(f);
         }
         if (unresolved.size > 0) {
           await g(['rebase', '--abort']);

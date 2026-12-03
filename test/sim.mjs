@@ -2763,6 +2763,32 @@ const { pullAssets, syncAssets } = await import(path.join(bundleRoot, 'kernel/sy
   ok('拉取合并后 autostash 已清理', !git('stash list', path.join(ws, '.harness')).includes('autostash'));
 }
 {
+  // 面板「拉取」：纯追加文件（tasks/claims.json）两边各追加 → 行级并集合并，不再转人工
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(path.join(seed, 'tasks'), { recursive: true });
+  fs.writeFileSync(path.join(seed, 'tasks/claims.json'), '{"task":"base","by":"t","ts":"2026-12-01T00:00:00Z"}\n');
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  fake(ws, '.harness/kit.json', JSON.stringify({ version: 1, pack: 'ai-coding', sources: [], assets: { mode: 'clone', url: bare, branch: 'main' } }));
+  const other = path.join(tmp, 'other');
+  git(`clone -q ${bare} ${other}`, tmp);
+  fs.appendFileSync(path.join(other, 'tasks/claims.json'), '{"task":"remote","by":"r","ts":"2026-12-03T01:00:00Z"}\n');
+  git('add -A && git commit -qm remote-claim && git push -q origin main', other);
+  fs.appendFileSync(path.join(ws, '.harness/tasks/claims.json'), '{"task":"local","by":"l","ts":"2026-12-03T02:00:00Z"}\n');
+  const r = await pullAssets(ws, readKitJson(ws));
+  const text = fs.readFileSync(path.join(ws, '.harness/tasks/claims.json'), 'utf8');
+  ok('拉取：claims.json 纯追加冲突自动合并', r.kind === 'success' && r.text.includes('自动合并') && r.text.includes('claims.json'));
+  ok('拉取合并含双方行且无冲突标记', text.includes('"local"') && text.includes('"remote"') && text.includes('"base"') && !text.includes('<<<<<<<'));
+  ok('拉取合并后无 autostash 残留', !git('stash list', path.join(ws, '.harness')).includes('autostash'));
+}
+{
   // 中断的 rebase（上次同步被关掉/外部工具打断）→ 点同步/拉取先自愈再继续
   const tmp = mkws();
   cleanups.push(tmp);

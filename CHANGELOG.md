@@ -4,6 +4,17 @@ All notable changes to Harness Kit are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **纯追加文件的冲突不再转人工**：`tasks/claims.json`（认领记录）、`memory/index.md`、
+  `specs/_index.md` 与归档 `rounds.md` 在面板「拉取」时只对 `kit.json` 做确定性合并，
+  两边各追加自己的行就会报「本地未提交改动与远端冲突」——认领记录是每人一条追加，属于
+  可确定性合并。现在拉取与 `/hk-sync` 共用同一套合并：`kit.json` 结构合并、成员看板分片
+  按行三路合并、纯追加文件按行并集（保留 base 行、补双方新增行、去重），合不了才回滚转人工。
+  面板拉取还有一处细节：合并前先判断所有冲突文件是否都能合，避免只合了一半就报错。
+
 ## [0.3.8] - 2026-12-03
 
 ### Fixed
@@ -675,6 +686,7 @@ First public release.
 - Screenshots of the war-room panel, the new-workspace wizard and the task dialog, rendered from a
   sample workspace; declared in `screenshots.json` for marketplace storefronts.
 
+[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.8...HEAD
 [0.3.8]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.8
 [0.3.7]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.7
 [0.3.6]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.6
