@@ -3679,7 +3679,7 @@ section('探针与等待纪律：probe.py 超时、Dev 探针限流、TE 轮内�
 // --------------------------------------------- HK 专属上下文压缩（不动全局配置）
 section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压、忙时跳过、有冷却');
 {
-  const { compactIdleSessions, readContextBudget, readCompactionRecord, DEFAULT_CONTEXT_BUDGET, MAX_PER_TICK } = await import(path.join(bundleRoot, 'kernel/compact.js'));
+  const { compactIdleSessions, readContextBudget, readCompactionRecord, readCompactionTick, DEFAULT_CONTEXT_BUDGET, MAX_PER_TICK } = await import(path.join(bundleRoot, 'kernel/compact.js'));
   const { recordTaskSession } = await import(path.join(bundleRoot, 'kernel/bindings.js'));
 
   ok('预算默认取窗口 20%，可绝对 token / 百分比覆盖，0 = 关闭',
@@ -3729,6 +3729,11 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
       && !JSON.stringify(rec).includes('s-live');
   })());
 
+  ok('空闲巡检留 30s 心跳（绑定/在线/已压都记数字）', (() => {
+    const t = readCompactionTick(ws);
+    return t?.bound === 1 && t?.owned === 2 && t?.over === 2 && t?.compacted === 2
+      && typeof t?.at === 'string' && !JSON.stringify(t).includes('s-live');
+  })());
   const r2 = await compactIdleSessions({ ctx: makeCtx(), registry, now: 1_000_000 + 60_000, attempts });
   ok('冷却期内不重复压缩', calls.length === 2 && r2.length === 0);
   const r3 = await compactIdleSessions({ ctx: makeCtx(), registry, now: 1_000_000 + 11 * 60_000, attempts, maxPerTick: 1 });
@@ -3824,7 +3829,7 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
 
   // 轮首压缩：空闲看门狗覆盖不到「父会话立刻又派活」，在子会话第一步之前补一次
   {
-    const { selectTurnStartRange, compactAtTurnStart, writeContextSettings, readCompactionRecord } = await import(path.join(bundleRoot, 'kernel/compact.js'));
+    const { selectTurnStartRange, compactAtTurnStart, writeContextSettings, readCompactionRecord, latestCompactionAttempt, attemptKey } = await import(path.join(bundleRoot, 'kernel/compact.js'));
     const session = (nodes, turnStartSeq, id = 's-live') => ({
       id,
       header: { cwd: ws },
@@ -3846,6 +3851,8 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
     };
     const agent = { session: session([1, 2, 3, 4, 5, 6], 5) };
     ok('轮首压缩默认关闭', (await compactAtTurnStart({ ctx, agent, ws })) === null && regionCalls.length === 0);
+    ok('默认关闭也落记录（disabled，不再静默）',
+      readCompactionRecord(ws, 't-ctx')?.lastAttempt?.reason === 'disabled');
     writeContextSettings(ws, { turnStartCompact: true });
     const on = await compactAtTurnStart({ ctx, agent, ws });
     ok('开启后按区间压缩一次',
@@ -3871,6 +3878,14 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
       ok('payload 只带 id 时先解析完整 Agent 再压', viaId?.shadowedTokenCount === 88_000 && seen[0] === true);
       const ghost = await compactAtTurnStart({ ctx: ctxId, agent: { id: 's-gone' }, ws });
       ok('注册表里找不到该会话时安全跳过', ghost === null && seen.length === 1);
+      // 没有任务绑定时也要留痕：旧版 `if (!task) return` 会把记录整条丢掉，
+      // 「检查过」和「钩子没跑」在本机文件里长得一模一样（2026-12-03 事故）。
+      const goneKey = attemptKey(null, 's-gone');
+      const goneRec = readCompactionRecord(ws, goneKey);
+      ok('解析不到会话也留痕（键退回会话指纹，不落原始 id）',
+        goneRec?.lastAttempt?.reason === 'no-session'
+        && String(goneKey).startsWith('session:')
+        && !JSON.stringify(goneRec).includes('s-gone'));
     }
 
     // 未超预算 / 出错也要留痕，不能只有成功时才有记录
@@ -3893,6 +3908,9 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
     };
     ok('压缩器拒绝时不抛错（不阻塞本轮）', (await compactAtTurnStart({ ctx: bad, agent, ws })) === null);
     ok('出错记 lastAttempt=error', readCompactionRecord(ws, 't-ctx')?.lastAttempt?.reason === 'error');
+    ok('体检能取到全工作区最新一条（不认任务绑定）',
+      latestCompactionAttempt(ws)?.attempt?.reason === 'error'
+      && latestCompactionAttempt(ws)?.key === 't-ctx');
     writeContextSettings(ws, { turnStartCompact: false });
   }
   ok('单轮压缩上限默认 2', MAX_PER_TICK === 2);
@@ -4038,7 +4056,9 @@ section('M4b 面板：lane/claims/注意力/团队动态/配置更新');
     const panelSrc = fs.readFileSync(path.join(bundleRoot, 'kernel/panel.js'), 'utf8');
     ok('所有面板路由统一经 guardPanelHandler', panelSrc.includes('handler: guardPanelHandler(route.handler, connection)'));
     ok('宿主在 agent/pre-step 做运行时脚本自愈', indexSrc.includes("'agent/pre-step'") && indexSrc.includes('ensurePackFiles(cwd)'));
-    ok('轮首压缩 hook 把 id-only Agent 换回完整 Agent', indexSrc.includes("compactCtx.get('agents')?.get?.(payload.agent.id)"));
+    ok('轮首压缩 hook 把 id-only Agent 换回完整 Agent（agents → sessions 两级兜底）',
+      indexSrc.includes("compactCtx.get('agents')?.get?.(id)")
+      && indexSrc.includes("compactCtx.get('sessions')?.get?.(id)"));
     ok('面板轮询也触发运行时脚本自愈', panelSrc.includes('healRuntimeScripts(w.path)'));
     ok('历史任务统计优先归档快照', panelSrc.includes('readLatestTaskMetrics') && panelSrc.includes("!fs.existsSync(path.join(harnessDir(ws.path), 'deliverables', task))"));
     ok('本机配置 POST 从 body 解析工作区', panelSrc.includes("const { workspace, repo, action, paths } = JSON.parse") && panelSrc.includes('const targetWs = findWs(registry, workspace)'));

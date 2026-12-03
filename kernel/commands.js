@@ -26,7 +26,7 @@ import { readLocalModels } from './local-models.js';
 import { collectTaskMetrics, writeTaskMetrics } from './metrics.js';
 import { copyMaterials, cleanupStages } from './materials.js';
 import { writeBoardTarget, requireMember, readMember } from './members.js';
-import { readCompactionRecord, readContextSettings, readContextBudget, autoCompactEnabled } from './compact.js';
+import { latestCompactionAttempt, readCompactionTick, readContextSettings, readContextBudget, autoCompactEnabled } from './compact.js';
 
 const ok = (text) => ({ kind: 'success', text });
 const err = (text) => ({ kind: 'error', text });
@@ -1698,13 +1698,17 @@ async function hkDoctor({ agent, rawInput, ctx }) {
     const on = autoCompactEnabled(kit, settings);
     const rawBudget = settings.budget ?? kit.contextBudget;
     const budgetText = typeof rawBudget === 'string' ? rawBudget : readContextBudget(kit, null, settings);
-    const marks = active
-      .map((t) => [t, readCompactionRecord(ws, t)?.lastAttempt])
-      .filter(([, a]) => a && typeof a === 'object');
+    // 取「全工作区最近一次检查」而不是只认活动任务的键：没有任务绑定的记录
+    // （Worker 会话、任务还没登记时）也要看得见，否则又是一片寂静。
+    const latest = latestCompactionAttempt(ws);
+    const tick = readCompactionTick(ws);
     const reasonText = (a) => {
       switch (a.reason) {
         case 'compacted': return `✅ 已压（折叠 ${a.folded ?? 0} tokens）`;
         case 'below-budget': return '✅ 未超预算';
+        case 'hook-fired': return '⚠️ 轮首钩子只写了心跳，检查没走完（看宿主日志）';
+        case 'no-session': return '⚠️ 轮首钩子触发但解析不到会话（agents / sessions 都没有）';
+        case 'disabled': return '⏸ 工作区关了轮首压缩（local/context.json 的 turnStartCompact）';
         case 'busy': return '⚠️ 会话一直是忙的，没拿到空闲窗口';
         case 'agent-offline': return '⚠️ 会话不在线（Agent 已回收），空闲压缩轮不到';
         case 'no-range': return '⚠️ 没有可折叠的区间';
@@ -1715,17 +1719,23 @@ async function hkDoctor({ agent, rawInput, ctx }) {
       }
     };
     const num = (n) => (Number.isFinite(n) ? (n >= 10000 ? `${(n / 10000).toFixed(1)} 万` : String(Math.round(n))) : null);
-    const tail = marks.length === 0
-      ? ''
-      : (() => {
-        const [task, last] = marks.sort((a, b) => String(b[1]?.at ?? '').localeCompare(String(a[1]?.at ?? '')))[0];
-        const ratio = num(last.before) === null || num(last.budget) === null ? '' : `（${num(last.before)} / 预算 ${num(last.budget)}）`;
-        return `；最近检查 \`${task}\`：${reasonText(last)}${ratio}`;
-      })();
+    const ratio = (a) => (num(a.before) === null || num(a.budget) === null ? '' : `（${num(a.before)} / 预算 ${num(a.budget)}）`);
+    const tail = latest
+      ? `；最近检查${String(latest.key).startsWith('session:') ? '（按会话）' : ` \`${latest.key}\``}：${reasonText(latest.attempt)}${ratio(latest.attempt)}`
+      : '；最近检查：无记录';
+    const tickText = (() => {
+      if (!tick?.at) return '；30s 巡检：❌ 无心跳（定时器没跑或面板未挂载）';
+      const at = Date.parse(tick.at);
+      const ageMin = Number.isFinite(at) ? Math.max(0, Math.round((Date.now() - at) / 60000)) : null;
+      if (tick.services === false) return '；30s 巡检：⚠️ compaction/tokenMeter 服务不可用';
+      if (tick.off) return '；30s 巡检：自动压缩已关';
+      const head = `绑定 ${tick.bound ?? 0} / 在线 ${tick.owned ?? 0} / 超预算 ${tick.over ?? 0} / 已压 ${tick.compacted ?? 0}`;
+      return `；30s 巡检：${ageMin === null ? '刚跑过' : `${ageMin} 分钟前`}（${head}）`;
+    })();
     lines.push(
       `- 上下文压缩：${on
         ? `自动开（预算 ${budgetText}，轮首压缩${settings.turnStartCompact === true ? '开' : '关'}）`
-        : '自动关'}${tail}`,
+        : '自动关'}${tail}${tickText}`,
     );
   }
   {

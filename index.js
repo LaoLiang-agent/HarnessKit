@@ -67,17 +67,35 @@ export function apply(ctx) {
   // 压缩永远静默跳过（2026-11-30 实测：PM 406K / 预算 209K，0 次压缩）。
   ctx.inject(['compaction', 'tokenMeter'], (compactCtx) => {
     const logger = compactCtx.get('logger');
+    // 会话解析的三级兜底：payload 自带 session → agents 注册表 → sessions 会话库。
+    // 2026-11-30~12-03 三次任务实测轮首压缩 0 次、连记录都没有：只要这条链在任一环
+    // 断掉（agent 未注册 / 契约只给 id），钩子就等于不存在。会话库只按 id 就能取，
+    // 是最后一道保险；都取不到时仍会把 id 传给 compactAtTurnStart，由它决定能否留痕。
+    const resolve = (payload) => {
+      const agent = payload?.agent;
+      if (!agent) return null;
+      if (agent.session) return agent;
+      const id = agent.id;
+      if (typeof id !== 'string' || id === '') return null;
+      const live = compactCtx.get('agents')?.get?.(id);
+      if (live?.session) return live;
+      const session = compactCtx.get('sessions')?.get?.(id);
+      return session ? { id, session } : null;
+    };
     const dispose = compactCtx.on('agent/pre-step', async (payload, next) => {
       try {
         if (payload?.step === 1 && payload?.agent) {
-          const live = payload.agent.session
-            ? payload.agent
-            : compactCtx.get('agents')?.get?.(payload.agent.id);
-          if (live?.session) {
-            await compactAtTurnStart({ ctx: compactCtx, agent: live, logger, ws: live.session.header?.cwd });
-          }
+          const live = resolve(payload);
+          await compactAtTurnStart({
+            ctx: compactCtx,
+            agent: live ?? payload.agent,
+            logger,
+            ws: live?.session?.header?.cwd ?? payload.agent.session?.header?.cwd,
+          });
         }
-      } catch { /* 压缩失败绝不阻塞本轮 */ }
+      } catch (cause) { /* 压缩失败绝不阻塞本轮 */
+        logger?.warn?.(`harness-kit 轮首压缩钩子异常：${cause?.message ?? cause}`);
+      }
       return next();
     }, { global: true });
     return () => dispose();

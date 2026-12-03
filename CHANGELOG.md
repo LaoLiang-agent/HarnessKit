@@ -8,6 +8,20 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ### Fixed
 
+- **压缩链路不再全线静默**：三次任务（PM 峰值 40.6 万 / 58 万 / 52.7 万，预算均 20.9 万）
+  跑完都是 0 次压缩，而本机连一条检查记录都没有——「钩子没投递」「函数半路退出」
+  「检查过但没压」三种情况在磁盘上完全一样。现在三处都留痕：轮首钩子进到 HK 工作区就写
+  一条 `hook-fired` 心跳（后续真实原因覆盖它，仍是 `hook-fired` 说明半路夭折）；空闲巡检
+  每 30s 打点、计数有变化或间隔满 5 分钟才落盘 `compact-tick.json`（绑定 / 在线 / 超预算 /
+  已压几个会话，没有心跳即定时器没跑；单次巡检实测 0.2 ms，空闲工作区每天 ~288 次小写入）；
+  检查记录不再要求任务绑定——Worker 会话按会话指纹（`session:<6 位 sha256>`）落记录，
+  `/hk-doctor` 的「上下文压缩」行改为显示全工作区最新一条（含按会话的记录）与巡检心跳时间，
+  新增 `hook-fired` / `no-session` / `disabled` / 服务不可用四种原因。
+- **轮首压缩的会话解析多一级兜底**：`agent/pre-step` 的契约只保证 `{ id }`，此前只从
+  `agents` 注册表换回完整 Agent，注册表里没有就整条静默跳过；现在再退一级到 `sessions`
+  会话库（只按 id 就能取），仍然失败才记 `no-session`。钩子异常也不再被空 catch 吞掉，
+  会写进宿主日志。
+
 - **纯追加文件的冲突不再转人工**：`tasks/claims.json`（认领记录）、`memory/index.md`、
   `specs/_index.md` 与归档 `rounds.md` 在面板「拉取」时只对 `kit.json` 做确定性合并，
   两边各追加自己的行就会报「本地未提交改动与远端冲突」——认领记录是每人一条追加，属于
