@@ -19,6 +19,7 @@ const bundleRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 const { registerCommands } = await import(path.join(bundleRoot, 'kernel/commands.js'));
 const { installGuards } = await import(path.join(bundleRoot, 'kernel/guards.js'));
 const { addSource, runInit, inspectDir, formatInitReport, syncRootAgents, verifyWorkspace } = await import(path.join(bundleRoot, 'kernel/setup.js'));
+const { lockedSourcePaths, planningTasks } = await import(path.join(bundleRoot, 'kernel/state.js'));
 
 const handlers = new Map();
 registerCommands({ commands: { register: (d) => handlers.set(d.name, d.handler) } });
@@ -362,6 +363,33 @@ section('红线护栏');
   ok('规划未裁决 → 放行非保护区', !exec('edit', { file_path: '.harness/deliverables/g1/bugfix.md' }));
   fs.appendFileSync(path.join(ws, '.harness/deliverables/g1/bugfix.md'), '\n\n裁决：轻量\n');
   ok('裁决后 → 放行源码区', !exec('edit', { file_path: 'services/backend/src/Main.java' }));
+}
+
+// ---------------------------------------------------------------- 规划锁按成员作用域
+section('规划锁：按成员作用域，别人的草稿不再全局锁死');
+{
+  const ws = mkws();
+  cleanups.push(ws);
+  fake(ws, 'services/backend/.git/HEAD', 'x');
+  await run('hk-init', '', ws);
+  await setMember(ws); // slug: tester
+  fake(ws, '.harness/tasks/liqiao/board.md', '| liqiao-task | PENDING | standard | — | 2026-12-03 09:46 | — |\n');
+  fake(ws, '.harness/deliverables/liqiao-task/proposal.md', '---\n---\n\n# 别人的方案\n');
+  const kit = readKitJson(ws);
+  ok('别人分片的 planning 任务不锁本机', lockedSourcePaths(ws, kit, { member: 'tester' }).length === 0);
+  ok('同一个任务对 liqiao 本人仍然锁', lockedSourcePaths(ws, kit, { member: 'liqiao' }).length > 0);
+  ok('不给成员名 → 保守全量锁', lockedSourcePaths(ws, kit).length > 0 && planningTasks(ws).length === 1);
+  fake(ws, '.harness/tasks/tester/board.md', '| mine | PENDING | standard | — | 2026-12-03 10:00 | — |\n');
+  fake(ws, '.harness/deliverables/mine/proposal.md', '---\n---\n\n# 本机方案\n');
+  ok('本机自己的 planning 任务照锁', lockedSourcePaths(ws, kit, { member: 'tester' }).length > 0);
+  let guardFn;
+  installGuards({ tools: { guard: (fn) => { guardFn = fn; } } }, null);
+  const blocked = guardFn({ name: 'edit', arguments: { file_path: 'services/backend/src/A.java' }, agent: agentFor(ws) });
+  ok('拦截时报错点名卡住的任务', !!blocked && blocked.includes('mine') && blocked.includes('审批 1') && blocked.includes('services/backend'));
+  fake(ws, '.harness/deliverables/mine/proposal.md', '# 本机方案\n\n审批 1：通过\n');
+  ok('本机任务记录审批后放行源码区', !guardFn({ name: 'edit', arguments: { file_path: 'services/backend/src/A.java' }, agent: agentFor(ws) }));
+  fake(ws, '.harness/deliverables/orphan/proposal.md', '# 没有看板行\n');
+  ok('归属不明（没有看板行）→ 保守锁', lockedSourcePaths(ws, kit, { member: 'tester' }).length > 0);
 }
 
 // ---------------------------------------------------------------- hk-doctor

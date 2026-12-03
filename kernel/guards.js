@@ -1,12 +1,13 @@
 // ToolGuard set. M1 scope:
 //  - unconditional: destructive git operations (reset --hard / clean -f / push --force)
 //  - phase-conditional (Bootstrap red line): writes to kit.json sources paths
-//    and e2e/ while any active task lacks a recorded human quality-gate verdict
-//    (see kernel/state.js — the verdict recorded in bugfix.md unlocks Dev).
+//    and e2e/ while a planning task that belongs to this member lacks a recorded
+//    human gate (see kernel/state.js — 别人的 planning 任务不再跨成员锁人).
 import fs from 'node:fs';
 import path from 'node:path';
-import { wsRoot, readKit } from './paths.js';
-import { lockedSourcePaths } from './state.js';
+import { wsRoot, readKit, protectedSourcePaths } from './paths.js';
+import { planningTasks } from './state.js';
+import { readMember } from './members.js';
 
 const DESTRUCTIVE = /\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[a-zA-Z]*f|\bgit\s+push\b[^|&;]*--force|\bgit\s+push\s+-f\b/;
 const NPM_PUBLISH = /\b(?:npm|pnpm|yarn)\s+publish\b/;
@@ -69,20 +70,26 @@ export function installGuards(ctx, logger) {
       return undefined;
     }
     if (!kit) return undefined;
-    const locked = lockedSourcePaths(ws, kit);
+    // 规划锁按成员作用域：只有「本成员自己（或归属不明）」的计划中任务才会锁住写源码。
+    let member = null;
+    try { member = readMember(ws)?.slug ?? null; } catch { /* 无成员名 → 保守全量锁 */ }
+    const planning = planningTasks(ws, { member });
+    const locked = planning.length > 0 ? protectedSourcePaths(kit) : [];
     if (locked.length === 0) return undefined;
+    const who = `${planning.slice(0, 2).map((t) => `\`${t}\``).join('、')}${planning.length > 2 ? ` 等 ${planning.length} 个任务` : ''}`;
+    const gate = 'proposal.md 缺「审批 1：通过」/ bugfix.md 缺「裁决：轻量|--full」';
 
     if ((name === 'edit' || name === 'write') && typeof args.file_path === 'string') {
       const abs = normalizeTarget(ws, args.file_path);
       const hit = abs && pathHits(abs, ws, locked);
       if (hit) {
-        return `Harness Bootstrap 红线：规划阶段（质量门未裁决）禁止修改源码区 ${hit}。请先完成 bugfix.md 并交人裁决质量门。`;
+        return `Harness Bootstrap 红线：${who} 的规划文档还没有人裁决（${gate}），禁止修改源码区 ${hit}。`;
       }
     }
     if (name === 'bash' && typeof args.command === 'string') {
       const hit = bashHitsProtected(args.command, locked);
       if (hit) {
-        return `Harness Bootstrap 红线：规划阶段（质量门未裁决）禁止通过 shell 写源码区 ${hit}。请先完成规划文档并交人裁决质量门。`;
+        return `Harness Bootstrap 红线：${who} 的规划文档还没有人裁决（${gate}），禁止通过 shell 写源码区 ${hit}。`;
       }
     }
     return undefined;

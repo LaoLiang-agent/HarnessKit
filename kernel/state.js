@@ -50,10 +50,50 @@ export function taskIsPlanning(ws, task) {
 }
 
 /**
- * Source paths currently locked by the Bootstrap red line: non-empty while
- * any active task is still in planning (no recorded human gate).
+ * 任务 → 归属成员：读各成员看板分片（tasks/<slug>/board.md）的首列。
+ * 遗留 tasks/board.md 没有归属，其中登记的任务保持“归属不明”。
  */
-export function lockedSourcePaths(ws, kit) {
-  const planning = activeTasks(ws).filter((t) => taskIsPlanning(ws, t));
-  return planning.length > 0 ? protectedSourcePaths(kit) : [];
+function boardTaskOwners(ws) {
+  const dir = path.join(harnessDir(ws), 'tasks');
+  const owners = new Map();
+  if (!fs.existsSync(dir)) return owners;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const file = path.join(dir, entry.name, 'board.md');
+    let text = '';
+    try { text = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    for (const line of text.split('\n')) {
+      if (!line.startsWith('|')) continue;
+      const task = (line.split('|')[1] ?? '').trim();
+      if (!task || task === '任务' || /^[-: ]+$/.test(task)) continue;
+      if (!owners.has(task)) owners.set(task, new Set());
+      owners.get(task).add(entry.name);
+    }
+  }
+  return owners;
+}
+
+/**
+ * 规划中（planning）的任务列表。
+ * 给了 member 时只返回「本成员或归属不明」的任务：别人分片里还没过审批的任务
+ * 不该拦住本成员的开发（共享资产仓库里，成员 A 的草稿会让成员 B 全局锁死）。
+ * 归属不明（没有看板行 / 遗留看板）的任务保守地仍然算数。
+ */
+export function planningTasks(ws, { member = null } = {}) {
+  const owners = member ? boardTaskOwners(ws) : null;
+  return activeTasks(ws).filter((task) => {
+    if (!taskIsPlanning(ws, task)) return false;
+    if (!member || !owners) return true;
+    const set = owners.get(task);
+    if (!set || set.size === 0) return true;
+    return set.has(member);
+  });
+}
+
+/**
+ * Source paths currently locked by the Bootstrap red line: non-empty while
+ * an active task that belongs to this member is still in planning.
+ */
+export function lockedSourcePaths(ws, kit, opts = {}) {
+  return planningTasks(ws, opts).length > 0 ? protectedSourcePaths(kit) : [];
 }

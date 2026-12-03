@@ -8,6 +8,11 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ### Fixed
 
+- **规划锁按成员作用域**：此前 `.harness/deliverables/` 下任意任务缺「审批 1：通过」，整个工作区的
+  `services/*`、`e2e/` 就全部锁死——共享资产仓库里别人的草稿会把所有成员一起卡住（实测一个 PENDING
+  任务锁住了队友已审批任务的 Dev）。现在按 `tasks/<slug>/board.md` 的归属判定：只锁本成员自己
+  （或没有看板行、归属不明）的未裁决任务；拦截提示点名卡住的任务与缺失的记录，`/hk-doctor` 的
+  Bootstrap 红线行同时列出「其他成员的规划中任务（不锁本机）」。
 - **记忆文件编码兼容**：Windows 上用 PowerShell 重定向/`Add-Content` 写出的 memory 条目默认是
   GBK 或 UTF-16，归档收尾的 `memory_index.py check` 会抛 `UnicodeDecodeError`，而面板只显示
   traceback 前 12 行、真正原因被截掉。现在 `check` 会点名具体文件并提示运行新增的

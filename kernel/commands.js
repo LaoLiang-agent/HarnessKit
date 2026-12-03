@@ -10,7 +10,7 @@ import { runPython } from './python.js';
 import { steer } from './steer.js';
 import { resolveRole, listRoles, readCoreRules, readToolDiscipline } from './roles.js';
 import { loadFlow, compileFlowPrompt } from './flows.js';
-import { activeTasks, taskIsPlanning } from './state.js';
+import { activeTasks, taskIsPlanning, planningTasks } from './state.js';
 import { assetsLayout, syncAssets, kitProtectionProblem, recoverRepoState, windowsPathProblems } from './sync.js';
 import { claimTask } from './panel.js';
 import { clearAdvanceMarks } from './advance.js';
@@ -1728,7 +1728,15 @@ async function hkDoctor({ agent, rawInput, ctx }) {
         : '自动关'}${tail}`,
     );
   }
-  lines.push(`- Bootstrap 红线：${planning.length ? `🔒 锁定中（规划未裁决：${planning.join('、')}），写禁区 ${protectedSourcePaths(kit).join('、')}` : '🔓 未锁定'}`);
+  {
+    const selfMember = (() => { try { return readMember(ws)?.slug ?? null; } catch { return null; } })();
+    const mine = planningTasks(ws, { member: selfMember });
+    const others = planning.filter((t) => !mine.includes(t));
+    const lockText = mine.length
+      ? `🔒 锁定中（本成员未裁决：${mine.join('、')}），写禁区 ${protectedSourcePaths(kit).join('、')}`
+      : '🔓 未锁定';
+    lines.push(`- Bootstrap 红线：${lockText}${others.length ? `；其他成员的规划中任务不锁本机：${others.join('、')}` : ''}`);
+  }
 
   // 归档指标采集服务：取不到 sessionQuery 时，归档只能退回当前会话，历史会话读不到，
   // 结果就是 token 全 0 的 unavailable 空壳（2026-12-01 Windows 归档实测，同类机器
