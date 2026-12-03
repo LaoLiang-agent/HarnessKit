@@ -609,6 +609,19 @@ section('memory hot/cold 索引与自动降温');
   fs.rmSync(path.join(memory, 'entries/2026-12-03_backend_binary.md'));
   py('sync');
   ok('删除坏文件后 check 恢复 PASS', py('check').includes('PASS'));
+
+  // hot 超限（归档时漏跑 cool）：报错必须给出降温命令，而不是只报数字
+  for (let i = 0; i < 31; i += 1) {
+    fake(ws, `.harness/memory/entries/2026-12-01_backend_bulk-${i}.md`, [
+      '---', `id: M-20261201-backend-bulk-${i}`, 'date: 2026-12-01', 'scope: backend',
+      `tags: [bulk${i}]`, 'pinned: false', '---', '', `# 批量条目 ${i}`, '',
+    ].join('\n'));
+  }
+  py('sync');
+  const over = checkFail('check');
+  ok('hot 超限 → 报错并给出 cool 命令', over.code === 1 && over.out.includes('hot index has') && over.out.includes('memory_index.py cool --days 60'));
+  py('cool --days 60 --max-hot 30 --apply');
+  ok('降温后 check 通过', py('check').includes('PASS'));
 }
 
 // ---------------------------------------------------------------- 任务名：ASCII / --auto

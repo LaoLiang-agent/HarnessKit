@@ -329,6 +329,7 @@ def cmd_check(args):
     hot = [e for e in entries if e["status"] == "hot"]
     if len(hot) > args.max_hot:
         errors.append(f"hot index has {len(hot)} entries (max {args.max_hot})")
+        errors.append(f"修复：python3 .harness/scripts/memory_index.py cool --days 60 --max-hot {args.max_hot} --apply 后再 check")
     if problems:
         errors.append("修复：python3 .harness/scripts/memory_index.py encode（Windows 用 PowerShell Add-Content/重定向写的文件通常不是 UTF-8）")
     if errors:
