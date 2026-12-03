@@ -1152,6 +1152,7 @@ async function hkArchive({ agent, rawInput, ctx }) {
       '- **每条新条目必须遵循 `.harness/memory/templates/entry.md`**：文件名 `YYYY-MM-DD_<scope>_<slug>.md`，frontmatter 含 id/date/scope/tags（建议补 areas/symptoms/pinned），正文含症状/根因/修复/防复发/复发检测；tooling/infra/shared 类必须含「流程优化排除」节',
       '- 不再手写 `memory/index.md`：新增/修改 entry 后运行 `python3 .harness/scripts/memory_index.py sync` 重建 hot/cold 索引；默认 hot 只读，cold 仅在 hot 无匹配时搜索',
       '- 归档时执行一次自动降温：`python3 .harness/scripts/memory_index.py cool --days 60 --max-hot 30 --apply`，再运行 `check`；cold 只移出默认上下文，不删除条目',
+      '- `check` 报「非 UTF-8 编码 / 无法解码」时，先跑 `python3 .harness/scripts/memory_index.py encode` 转成 UTF-8 再重跑 `check`（Windows 上用 PowerShell 重定向/Add-Content 写的文件默认不是 UTF-8）；不要手工改索引',
       '- 本轮实际读取并起作用的 memory，运行 `python3 .harness/scripts/memory_index.py touch <id>` 提升/保活；高风险条目在 frontmatter 标 `pinned: true`',
       '- 流程优先决策门：若经验属于 tooling/infra/shared 级，应改 harness 资产本身（模板/角色/流程定义），而不是只写记忆',
       '',
@@ -1222,6 +1223,19 @@ function hkTe({ agent, rawInput }) {
  * 不能先把整段输出 trim 再逐行 slice(3)：工作区已改未暂存的首行以空格开头，
  * trim 会吃掉这个状态位空格，slice(3) 就再咬掉路径首字母（实测把 tasks/… 显示成 asks/…）。
  */
+// Python 的结论在 traceback 末尾：保留头 3 行 + 尾若干净几行，别让 12 行上限截掉真正原因。
+function pythonFailureDetail(r, limit = 12) {
+  const raw = (r.stderr || '').trim() || (r.stdout || '').trim();
+  const lines = raw.split('\n').map((l) => l.trimEnd()).filter((l) => l.trim());
+  const detail = lines.length <= limit
+    ? lines.join('\n')
+    : [...lines.slice(0, 3), `…（省略 ${lines.length - limit} 行）`, ...lines.slice(-(limit - 4))].join('\n');
+  if (/非 UTF-8|无法解码|cannot decode|UnicodeDecodeError/.test(detail)) {
+    return `${detail}\n- 提示：memory 文件不是 UTF-8（Windows 上用 PowerShell 重定向/Add-Content 写的默认不是），运行 \`python3 .harness/scripts/memory_index.py encode\` 转码后再试`;
+  }
+  return detail;
+}
+
 function porcelainPaths(stdout) {
   return String(stdout ?? '')
     .split('\n')
@@ -1269,7 +1283,7 @@ async function finalizeArchivedTask(ws, task) {
   if (hasSpecs && fs.existsSync(lint)) {
     const r = await runPython([lint], { cwd: ws, timeoutMs: 120_000 });
     if (r.code !== 0) {
-      return err(`Spec 门禁未通过，归档收尾未确认：\n${(r.stdout || r.stderr).trim().split('\n').slice(0, 12).join('\n')}`);
+      return err(`Spec 门禁未通过，归档收尾未确认：\n${pythonFailureDetail(r)}`);
     }
     checks.push('spec_lint PASS');
   }
@@ -1277,7 +1291,7 @@ async function finalizeArchivedTask(ws, task) {
   if (fs.existsSync(mem)) {
     const r = await runPython([mem, 'check'], { cwd: ws, timeoutMs: 120_000 });
     if (r.code !== 0) {
-      return err(`Memory 索引检查未通过，归档收尾未确认：\n${(r.stdout || r.stderr).trim().split('\n').slice(0, 12).join('\n')}`);
+      return err(`Memory 索引检查未通过，归档收尾未确认：\n${pythonFailureDetail(r)}`);
     }
     checks.push('memory_index check PASS');
   }

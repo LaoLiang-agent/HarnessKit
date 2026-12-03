@@ -11,6 +11,7 @@ Usage:
   memory_index.py promote <id> [--root PATH]
   memory_index.py touch <id> [--root PATH]
   memory_index.py check [--root PATH]
+  memory_index.py encode [--root PATH]
 """
 from __future__ import annotations
 
@@ -28,6 +29,34 @@ def memory_root(args) -> Path:
     if getattr(args, "root", None):
         return Path(args.root).resolve()
     return Path(__file__).resolve().parents[1] / "memory"
+
+
+def _decode(raw: bytes):
+    """Decode bytes written by Windows tools (UTF-8 / GBK / UTF-16), reporting the encoding used."""
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16"), "utf-16"
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8"), "utf-8 (BOM)"
+    for enc in ("utf-8", "gb18030"):
+        try:
+            return raw.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return None, None
+
+
+def read_text_any(path: Path, normalize: bool = False):
+    """Read a memory file tolerating non-UTF-8 saves; optionally rewrite it as UTF-8 in place."""
+    raw = path.read_bytes()
+    text, encoding = _decode(raw)
+    if text is None:
+        return None, None
+    if normalize and encoding != "utf-8":
+        data = text.encode("utf-8")
+        if data != raw:
+            path.write_bytes(data)
+            print(f"normalized: {path.name} ({encoding} -> utf-8)")
+    return text, encoding
 
 
 def split_frontmatter(text: str):
@@ -66,7 +95,9 @@ def parse_date(value: str):
 
 
 def set_frontmatter(path: Path, updates: dict) -> None:
-    text = path.read_text(encoding="utf-8")
+    text, _encoding = read_text_any(path, normalize=True)
+    if text is None:
+        raise SystemExit(f"不是 UTF-8/GBK 可解码的文本，请用 UTF-8 重新保存：{path}")
     if not text.startswith("---"):
         text = "---\n---\n" + text
     m = re.match(r"^---\s*\n(.*?)\n---\s*\n?", text, re.S)
@@ -97,10 +128,17 @@ def set_frontmatter(path: Path, updates: dict) -> None:
     path.write_text("---\n" + "\n".join(out) + "\n---\n" + body, encoding="utf-8")
 
 
-def load_entries(root: Path):
+def load_entries(root: Path, normalize: bool = False):
+    """Return (entries, problems). problems lists files that are not readable UTF-8."""
     entries = []
+    problems = []
     for path in sorted((root / "entries").glob("*.md")):
-        text = path.read_text(encoding="utf-8")
+        text, encoding = read_text_any(path, normalize=normalize)
+        if text is None:
+            problems.append(f"无法解码：entries/{path.name}（不是 UTF-8/GBK/UTF-16，请用 UTF-8 重新保存）")
+            continue
+        if encoding != "utf-8" and not normalize:
+            problems.append(f"非 UTF-8 编码：entries/{path.name}（{encoding}）")
         fm, body = split_frontmatter(text)
         title = ""
         for line in body.splitlines():
@@ -125,7 +163,7 @@ def load_entries(root: Path):
             "status": status,
             "title": title or (fm.get("id") or path.stem),
         })
-    return entries
+    return entries, problems
 
 
 def cell(value: str, limit: int = 220) -> str:
@@ -150,7 +188,7 @@ def render_table(entries):
 
 
 def write_indexes(root: Path):
-    entries = load_entries(root)
+    entries, _problems = load_entries(root, normalize=True)
     hot = [e for e in entries if e["status"] == "hot"]
     cold = [e for e in entries if e["status"] == "cold"]
     retired = [e for e in entries if e["status"] == "retired"]
@@ -202,7 +240,7 @@ def cmd_sync(args):
 def cmd_cool(args):
     root = memory_root(args)
     cutoff = _dt.date.today() - _dt.timedelta(days=max(1, args.days))
-    entries = load_entries(root)
+    entries, _problems = load_entries(root, normalize=True)
     candidates = []
     for e in entries:
         if e["status"] != "hot" or e["pinned"]:
@@ -236,7 +274,7 @@ def cmd_cool(args):
 
 def cmd_promote(args):
     root = memory_root(args)
-    entries = load_entries(root)
+    entries, _problems = load_entries(root, normalize=True)
     e = find_entry(entries, args.id)
     set_frontmatter(e["path"], {"status": "hot", "last_used": _dt.date.today().isoformat()})
     write_indexes(root)
@@ -246,7 +284,7 @@ def cmd_promote(args):
 
 def cmd_touch(args):
     root = memory_root(args)
-    entries = load_entries(root)
+    entries, _problems = load_entries(root, normalize=True)
     e = find_entry(entries, args.id)
     set_frontmatter(e["path"], {
         "status": "hot",
@@ -260,8 +298,8 @@ def cmd_touch(args):
 
 def cmd_check(args):
     root = memory_root(args)
-    entries = load_entries(root)
-    errors = []
+    entries, problems = load_entries(root)
+    errors = list(problems)
     ids = {}
     for e in entries:
         if e["id"] in ids:
@@ -273,7 +311,12 @@ def cmd_check(args):
         if not path.exists():
             errors.append(f"missing index: {name}")
             continue
-        text = path.read_text(encoding="utf-8")
+        text, encoding = read_text_any(path)
+        if text is None:
+            errors.append(f"无法解码：{name}（不是 UTF-8/GBK/UTF-16，请用 UTF-8 重新保存）")
+            continue
+        if encoding != "utf-8":
+            errors.append(f"非 UTF-8 编码：{name}（{encoding}）")
         for rel in re.findall(r"\(entries/([^)]+\.md)\)", text):
             if not (root / "entries" / rel).is_file():
                 errors.append(f"broken link in {name}: {rel}")
@@ -286,12 +329,30 @@ def cmd_check(args):
     hot = [e for e in entries if e["status"] == "hot"]
     if len(hot) > args.max_hot:
         errors.append(f"hot index has {len(hot)} entries (max {args.max_hot})")
+    if problems:
+        errors.append("修复：python3 .harness/scripts/memory_index.py encode（Windows 用 PowerShell Add-Content/重定向写的文件通常不是 UTF-8）")
     if errors:
         print("memory index check FAILED")
         for item in errors:
             print(" -", item)
         return 1
     print(f"memory index check PASS (hot={len(hot)} cold={len([e for e in entries if e['status'] == 'cold'])} entries={len(entries)})")
+    return 0
+
+
+def cmd_encode(args):
+    root = memory_root(args)
+    entries, problems = load_entries(root, normalize=True)
+    for name in ("index.md", "cold.md"):
+        path = root / name
+        if path.is_file():
+            read_text_any(path, normalize=True)
+    if problems:
+        print("memory encode FAILED")
+        for item in problems:
+            print(" -", item)
+        return 1
+    print(f"memory files normalized to utf-8: entries={len(entries)}")
     return 0
 
 
@@ -315,9 +376,18 @@ def main(argv=None):
     p = sub.add_parser("check", help="validate entries and indexes")
     p.add_argument("--max-hot", type=int, default=30)
     p.set_defaults(func=cmd_check)
+    p = sub.add_parser("encode", help="rewrite entries/indexes saved as GBK/UTF-16 into UTF-8")
+    p.set_defaults(func=cmd_encode)
     args = parser.parse_args(argv)
     return args.func(args)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        code = main()
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - CLI 只输出一行原因，不把 traceback 抛给人
+        print(f"memory_index: {type(exc).__name__}: {exc}", file=sys.stderr)
+        code = 1
+    raise SystemExit(code)

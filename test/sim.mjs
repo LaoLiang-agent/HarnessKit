@@ -576,6 +576,39 @@ section('memory hot/cold 索引与自动降温');
   const hot3 = fs.readFileSync(path.join(memory, 'index.md'), 'utf8');
   ok('touch：cold 条目提升回 hot', touch.includes('touched') && hot3.includes('entries/2026-08-01_backend_old.md'));
   ok('memory check 通过', py('check').includes('PASS'));
+
+  // Windows 上 PowerShell 重定向/Add-Content 写出的 markdown 不是 UTF-8：check 必须点名文件，而不是抛 traceback
+  const pyStdin = (code) => execSync('python3 -', { input: code, cwd: ws, encoding: 'utf8' });
+  const checkFail = (args) => {
+    try {
+      return { code: 0, out: execSync(`python3 ${script} ${args}`, { cwd: ws, encoding: 'utf8' }) };
+    } catch (e) {
+      return { code: e.status, out: `${e.stdout || ''}${e.stderr || ''}` };
+    }
+  };
+  pyStdin([
+    'from pathlib import Path',
+    "p = Path('.harness/memory/entries/2026-12-03_backend_gbk.md')",
+    "p.write_bytes(('---\\nid: M-20261203-backend-gbk\\ndate: 2026-12-03\\nscope: backend\\ntags: [gbk]\\n---\\n\\n# 中文条目\\n').encode('gbk'))",
+    '',
+  ].join('\n'));
+  const gbkCheck = checkFail('check');
+  ok('非 UTF-8 entry → check 失败并点名文件', gbkCheck.code === 1 && gbkCheck.out.includes('非 UTF-8 编码') && gbkCheck.out.includes('gbk.md'));
+  ok('check 失败不抛 traceback（给结论 + 修复命令）', !gbkCheck.out.includes('Traceback') && gbkCheck.out.includes('memory_index.py encode'));
+  const enc = py('encode');
+  ok('encode：GBK entry 转成 UTF-8', enc.includes('normalized:') && enc.includes('gbk.md') && fs.readFileSync(path.join(memory, 'entries/2026-12-03_backend_gbk.md'), 'utf8').includes('中文条目'));
+  py('sync');
+  ok('转码后 check 通过', py('check').includes('PASS'));
+  pyStdin([
+    'from pathlib import Path',
+    "Path('.harness/memory/entries/2026-12-03_backend_binary.md').write_bytes(b'\\xff\\xff\\xff\\xff')",
+    '',
+  ].join('\n'));
+  const binCheck = checkFail('check');
+  ok('无法解码的文件 → 指出文件且提示用 UTF-8 保存', binCheck.code === 1 && binCheck.out.includes('无法解码') && binCheck.out.includes('binary.md') && !binCheck.out.includes('Traceback'));
+  fs.rmSync(path.join(memory, 'entries/2026-12-03_backend_binary.md'));
+  py('sync');
+  ok('删除坏文件后 check 恢复 PASS', py('check').includes('PASS'));
 }
 
 // ---------------------------------------------------------------- 任务名：ASCII / --auto

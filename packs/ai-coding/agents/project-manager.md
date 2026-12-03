@@ -168,6 +168,7 @@ LOG_FILE=<仓库根绝对路径>/.harness/.logs/<TASK_NAME>/worker-<role>.log
 - 单任务最多读 3 条 memory；超过时由 PM 选最相关，记录到 `handoff.md` 的「使用的资产」。
 - 实际读取并起作用的条目，归档时用 `python3 .harness/scripts/memory_index.py touch <id>` 保活/提升回 hot。
 - 高风险但低频的条目在 frontmatter 标 `pinned: true`，不参与自动降温。
+- `memory_index.py check` 点名「非 UTF-8 编码」时，跑 `memory_index.py encode` 转码后重跑（Windows 的 PowerShell 重定向/`Add-Content` 会写出 GBK/UTF-16）。
 
 ## 子代理等待纪律（2026-11-19 定）
 

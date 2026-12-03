@@ -8,6 +8,12 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ### Fixed
 
+- **记忆文件编码兼容**：Windows 上用 PowerShell 重定向/`Add-Content` 写出的 memory 条目默认是
+  GBK 或 UTF-16，归档收尾的 `memory_index.py check` 会抛 `UnicodeDecodeError`，而面板只显示
+  traceback 前 12 行、真正原因被截掉。现在 `check` 会点名具体文件并提示运行新增的
+  `memory_index.py encode` 一键转成 UTF-8（`sync`/`cool`/`touch` 读取时也会自动转码），
+  任何无法解码的文件都只输出一行原因、不再打印 traceback；归档门禁的报错改为保留 traceback
+  末尾（原因行）而不是开头。
 - **rebase 状态不完整时的恢复**：Windows 端索引被 Windows 非法路径搞坏后，`.git/rebase-merge`
   可能只剩空壳（缺 `head-name`），`git rebase --abort` 永远失败——0.3.7 的自愈因此报
   「自动修复失败」。现在 abort 失败会回落 `git rebase --quit`（只清状态、不动工作区文件），
