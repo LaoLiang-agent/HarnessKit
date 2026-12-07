@@ -4,7 +4,7 @@ All notable changes to Harness Kit are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.9] - 2026-12-07
 
 ### Changed
 
@@ -737,7 +737,8 @@ First public release.
 - Screenshots of the war-room panel, the new-workspace wizard and the task dialog, rendered from a
   sample workspace; declared in `screenshots.json` for marketplace storefronts.
 
-[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.8...HEAD
+[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.9...HEAD
+[0.3.9]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.9
 [0.3.8]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.8
 [0.3.7]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.7
 [0.3.6]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.6
