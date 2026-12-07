@@ -25,8 +25,9 @@ import { dispatchSection, describeWorkerModel } from './models.js';
 import { readLocalModels } from './local-models.js';
 import { collectTaskMetrics, writeTaskMetrics } from './metrics.js';
 import { copyMaterials, cleanupStages } from './materials.js';
-import { writeBoardTarget, requireMember, readMember } from './members.js';
+import { writeBoardTarget, requireMember, readMember, readBoardSources } from './members.js';
 import { latestCompactionAttempt, readCompactionTick, readContextSettings, readContextBudget, autoCompactEnabled } from './compact.js';
+import { readDupStats, mergeReadDup, formatReadDup } from './readwatch.js';
 
 const ok = (text) => ({ kind: 'success', text });
 const err = (text) => ({ kind: 'error', text });
@@ -81,7 +82,11 @@ async function claimCurrentUser(ws, task) {
 
 /** 归档台账对账失败不阻断命令；下一次命令/doctor 会再试。 */
 async function reconcileArchivedQuiet(ws, kit) {
-  try { return await reconcileArchivedWorktrees(ws, kit); } catch { return null; }
+  try {
+    // 待 finish 的任务跳过：解绑只由 finish 做，避免收尾记录还挂着时工作树已被切走。
+    const pending = new Set(Object.keys(readArchiveFinalizes(ws).tasks));
+    return await reconcileArchivedWorktrees(ws, kit, { skipTasks: pending });
+  } catch { return null; }
 }
 
 /** Only treat a quote as a delimiter at token start and when it is paired. */
@@ -383,7 +388,7 @@ async function hkFix({ agent, rawInput }) {
   const desc = (flags.auto ? words : descParts).join(' ') || '（未提供描述，PM 须先向人反问澄清）';
   const autoNamed = !!flags.auto;
   if (autoNamed) task = autoTaskName(ws, desc);
-  if (!task || !TASK_NAME_RE.test(task)) return err('用法：/hk-fix [任务名] <一句话描述> [--file <文件或目录>]... [--full|--light] [--auto]（任务名限英文/数字/-_；留空或 --auto 按描述自动生成；可重复 --file 引用多个文件/原型目录）');
+  if (!task || !TASK_NAME_RE.test(task)) return err('用法：/hk-fix [任务名] <一句话描述> [--file <文件或目录>]... [--base <仓:分支,…>] [--full|--light] [--auto]（任务名限英文/数字/-_；留空或 --auto 按描述自动生成；可重复 --file 引用多个文件/原型目录；--base 指定本次开发/分析基线，如 backend:release/1.2）');
   const fileFlags = flags.file === undefined
     ? []
     : (Array.isArray(flags.file) ? flags.file : [flags.file]);
@@ -392,18 +397,27 @@ async function hkFix({ agent, rawInput }) {
     return err('--file 需要一个文件或目录路径；引用多个材料时重复写 --file（目录会递归拷入任务 inputs/）。');
   }
   // 先清旧决策，避免本次命令在更早的校验处失败时，面板误用上次的决策点。
+  const prevDecision = readDecisions(ws)[task];
   clearDecision(ws, task);
 
   const membership = requireMember(ws);
   if (membership.error) return err(membership.error);
 
   const taskDir = path.join(harnessDir(ws), 'deliverables', task);
-  if (fs.existsSync(taskDir)) {
-    // 空目录（上次执行中断/手动清理后的残留）直接复用；有内容才判撞名
-    if (fs.readdirSync(taskDir).length > 0) return err(`任务 ${task} 的活目录已存在：换任务名，或先归档/清理。`);
-  } else {
-    fs.mkdirSync(taskDir, { recursive: true });
+  if (fs.existsSync(taskDir) && fs.readdirSync(taskDir).length > 0) {
+    // 上次卡在工作区裁决（没有开工、看板也没登记）：清掉旧脚手架重来，
+    // 否则两个选项重跑都会撞「活目录已存在」，变成死胡同（2026-12-07 实测）。
+    const retryRefusal = prevDecision?.code === 'workspace-foreign'
+      && !readBoardSources(ws).some((src) => {
+        try {
+          return fs.readFileSync(src.file, 'utf8').split('\n')
+            .some((line) => line.startsWith('|') && line.split('|')[1]?.trim() === task);
+        } catch { return false; }
+      });
+    if (!retryRefusal) return err(`任务 ${task} 的活目录已存在：换任务名，或先归档/清理。`);
+    fs.rmSync(taskDir, { recursive: true, force: true });
   }
+  fs.mkdirSync(taskDir, { recursive: true });
 
   // Reference materials: fix 与需求共用同一套 inputs/ 拷贝与索引逻辑。
   cleanupStages(ws);
@@ -442,26 +456,38 @@ async function hkFix({ agent, rawInput }) {
   // 并行开发：fix 也会改源码——清同名残留 + 分配工作区（fix/harness-<task>）
   await clearTaskWorkspaces(ws, kit, task);
   await removeTaskAnalysisWorktrees(ws, kit, task);
+  // --base 先落盘任务基线（并建专属分析区），再分配工作区：分配要读 analysis-base.json
+  // 决定开发基点，顺序反了本次会按 kit 基线判定主树占用，--base 要到下次重跑才生效（与 /hk-new 对齐）。
+  const taskAnalysis = await ensureTaskAnalysisWorktrees(ws, kit, task, parseBaseSpec(flags.base));
   const wt = await ensureTaskWorkspaces(ws, kit, task, { branchPrefix: 'fix', forceSlot: flags.slot === true });
   if (wt.refused.length > 0) {
     const details = [];
     for (const f of wt.refused) {
       const source = (kit.sources ?? []).find((s) => s.name === f.source);
-      if (source) details.push(await describeMainWorktree(ws, source));
+      if (source) details.push(await describeMainWorktree(ws, source, { base: f.base }));
     }
-    const text = `工作区分配需要人工裁决（不开发工）：\n${wt.refused.map((f) => `- ${f.source}：${f.reason}`).join('\n')}` +
+    // 这次没开工：把本命令刚物化的任务目录回滚，否则重跑会撞「活目录已存在」，
+    // 两个选项都变成死胡同（2026-12-07 实测）。
+    fs.rmSync(taskDir, { recursive: true, force: true });
+    const keep = [
+      ...materialRefs.map((f) => `--file ${f}`),
+      flags.full ? '--full' : '',
+      flags.light ? '--light' : '',
+      typeof flags.base === 'string' ? `--base ${flags.base}` : '',
+    ].filter(Boolean).join(' ');
+    const rerun = keep ? ` ${keep}` : '';
+    const text = `工作区分配需要人工裁决（不自动开工）：\n${wt.refused.map((f) => `- ${f.source}：${f.reason}`).join('\n')}` +
       (details.length > 0 ? `\n\n主工作树现场：\n${details.join('\n\n')}` : '');
     const options = [
-      { label: '在隔离 slot 开发', line: `/hk-fix ${task} --slot`, primary: true },
-      { label: '已处理主树，按原样重跑', line: `/hk-fix ${task}` },
+      { label: '在隔离 slot 开发', line: `/hk-fix ${task} --slot${rerun}`, primary: true },
+      { label: '已处理主树，按原样重跑', line: `/hk-fix ${task}${rerun}` },
     ];
     recordDecision(ws, task, { code: 'workspace-foreign', text, options });
     return decision(text, 'workspace-foreign', options);
   }
   const wtNotice = renderWorkspaceNotice(wt, task);
-  // 质量门评估可能读源码：同样给只读基线镜像 + --base 任务专属分析区
+  // 质量门评估可能读源码：同样给只读基线镜像（--base 专属分析区已在分配前建好）
   const mirrors = await ensureBaselineMirrors(ws, kit);
-  const taskAnalysis = await ensureTaskAnalysisWorktrees(ws, kit, task, parseBaseSpec(flags.base));
   const mirrorNotice = renderAnalysisNotice(mirrors, taskAnalysis);
 
   const prompt = compileFlowPrompt(loaded.flow, {
@@ -535,12 +561,9 @@ async function hkNew({ agent, rawInput }) {
   }
 
   const taskDir = path.join(harnessDir(ws), 'deliverables', task);
-  if (fs.existsSync(taskDir)) {
-    // 空目录（上次执行中断/手动清理后的残留）直接复用；有内容才判撞名
-    if (fs.readdirSync(taskDir).length > 0) return err(`任务 ${task} 的活目录已存在：换任务名，或先归档/清理。`);
-  } else {
-    fs.mkdirSync(taskDir, { recursive: true });
-  }
+  const taskDirWasEmpty = !fs.existsSync(taskDir) || fs.readdirSync(taskDir).length === 0;
+  if (!taskDirWasEmpty) return err(`任务 ${task} 的活目录已存在：换任务名，或先归档/清理。`);
+  fs.mkdirSync(taskDir, { recursive: true });
   // 任务重建：先清上一化身的自动续接标记与同名工作区/分析区残留（须在 --base 建分析区之前，否则刚建的会被当残留回收）
   clearAdvanceMarks(ws, task);
   clearDecision(ws, task);
@@ -745,9 +768,9 @@ async function hkApply({ agent, rawInput }) {
     const details = [];
     for (const f of wt.refused) {
       const source = (kit.sources ?? []).find((s) => s.name === f.source);
-      if (source) details.push(await describeMainWorktree(ws, source));
+      if (source) details.push(await describeMainWorktree(ws, source, { base: f.base }));
     }
-    const text = `工作区分配需要人工裁决（不开发工）：\n${wt.refused.map((f) => `- ${f.source}：${f.reason}`).join('\n')}` +
+    const text = `工作区分配需要人工裁决（不自动开工）：\n${wt.refused.map((f) => `- ${f.source}：${f.reason}`).join('\n')}` +
       (details.length > 0 ? `\n\n主工作树现场：\n${details.join('\n\n')}` : '');
     const options = [
       { label: '在隔离 slot 开发', line: `/hk-apply ${task}${feedback ? ` ${feedback}` : ''} --slot`, primary: true },
@@ -801,10 +824,6 @@ function pushedLines(pushed) {
 }
 
 /** 已确认推送到远端的仓名集合：释放工作区时跳过"是否已合入"判定。 */
-function trustedOf(pushed) {
-  return new Set((pushed?.pushed ?? []).filter((x) => !x.planned).map((x) => x.repo));
-}
-
 /**
  * 归档/收尾前的代码集成（三种模式）：
  *   push  → 推送任务分支（失败即中止归档）；无 origin 的仓退回本地合入
@@ -858,7 +877,7 @@ async function hkArchive({ agent, rawInput, ctx }) {
   if (!kit) return err('尚未初始化：请先运行 `/hk-init`。');
   const { flags, positional } = parseArgs(rawInput);
   const task = positional[0];
-  if (!task) return err('用法：/hk-archive <任务名> [--merge [仓:分支,…]] [--no-merge] [--dry-run] [--resolve recommended|ours|theirs|manual|--continue|--abort|--finalize]');
+  if (!task) return err('用法：/hk-archive <任务名> [--merge [仓:分支,…]] [--no-merge] [--dry-run] [--resolve recommended|ours|theirs|manual|--continue|--abort|--finish]');
   // 集成模式：默认按 kit.worktree.integration——push 推任务分支、合入由人开 MR；
   // --merge 只影响本次，强制执行"本地合入目标基线（不推送）"；--no-merge 只归档文档。
   // --merge 可带 repo:branch 覆盖目标（不带则用任务创建时指定的基线）。
@@ -868,16 +887,17 @@ async function hkArchive({ agent, rawInput, ctx }) {
   const resolveMode = typeof flags.resolve === 'string' ? flags.resolve.trim() : null;
   const continueConflict = flags.continue === true;
   const abortConflict = flags.abort === true;
-  const finalizeTask = flags.finalize === true;
+  // --finish（旧名 --finalize）：一次完成资产推送、工作树解绑、spec/memory 门禁。
+  const finishTask = flags.finish === true || flags.finalize === true;
   if (mergeAsked && noMerge) return err('`--merge` 与 `--no-merge` 不能同时使用。');
-  if ([resolveMode, continueConflict, abortConflict, finalizeTask].filter(Boolean).length > 1) {
-    return err('`--resolve`、`--continue`、`--abort`、`--finalize` 一次只能用一个。');
+  if ([resolveMode, continueConflict, abortConflict, finishTask].filter(Boolean).length > 1) {
+    return err('`--resolve`、`--continue`、`--abort`、`--finish` 一次只能用一个。');
   }
-  if ((resolveMode || continueConflict || finalizeTask) && noMerge) {
-    return err('`--resolve` / `--continue` / `--finalize` 不能与 `--no-merge` 同时使用。');
+  if ((resolveMode || continueConflict || finishTask) && noMerge) {
+    return err('`--resolve` / `--continue` / `--finish` 不能与 `--no-merge` 同时使用。');
   }
-  if (finalizeTask && (mergeAsked || resolveMode || continueConflict || abortConflict || dryRun)) {
-    return err('`--finalize` 只能单独使用。');
+  if (finishTask && (mergeAsked || resolveMode || continueConflict || abortConflict || dryRun)) {
+    return err('`--finish` 只能单独使用。');
   }
   const mergeOverrides = mergeAsked && typeof flags.merge === 'string' ? parseBaseSpec(flags.merge) : {};
   // 集成模式三选一（kit.worktree.integration，默认 push）。--merge / --no-merge 只影响本次。
@@ -886,7 +906,7 @@ async function hkArchive({ agent, rawInput, ctx }) {
   const mergeOpts = { syncTarget: targetSync, dryRun };
 
   const taskDir = path.join(harnessDir(ws), 'deliverables', task);
-  if (finalizeTask) return finalizeArchivedTask(ws, task);
+  if (finishTask) return finishArchivedTask(ws, task);
   // 归档冲突恢复：冲突现场是本机临时工作树，文档尚未归档，任务保持活跃。
   // 选项由 buildConflictDecision 生成，面板读 decisions.json 渲染为按钮。
   let pendingConflict = readTaskArchiveConflict(ws, task);
@@ -935,41 +955,30 @@ async function hkArchive({ agent, rawInput, ctx }) {
   // 否则 releaseTaskWorkspaces 的 ledger 入口会被提前删掉。
   if (fs.existsSync(taskDir)) await reconcileArchivedQuiet(ws, kit);
   if (!fs.existsSync(taskDir)) {
-    // 已归档任务的残留收尾（2026-11-17 新增）：文档已归档但工作区 slot 因分支未合入而保留
-    // （stale-unmerged），注意力条提示「远端 MR 合入后重跑 /hk-archive 释放槽位」——
-    // 此时活目录已清，正常预检必然失败；这里识别为「只做工作区释放」的收尾模式。
+    // 已归档任务的残留收尾：文档已归档、台账仍绑定（多为旧版本留下）。
+    // 释放现在只是解绑、保留本地任务分支，所以不再需要先推分支或先等合入。
+    if (readTaskArchiveFinalize(ws, task)) {
+      return err(`任务 **${task}** 还有待完成的收尾记录；运行 \`/hk-archive ${task} --finish\` 完成资产推送、工作树解绑与门禁。`);
+    }
     const wl = readWorkspaces(ws);
     if (wl.tasks?.[task]) {
-      const pre = await integrateBeforeArchive(ws, kit, task, { mode, mergeOverrides, mergeOpts });
-      if (!pre.ok) return pre.result;
-      const planLines = [...pushedLines(pre.pushed), ...(pre.mg ? mergeLines(pre.mg) : [])];
       if (dryRun) {
-        return ok(`/hk-archive ${task} 收尾预演（dry-run，未改动任何 ref）：\n${(planLines.length ? planLines : ['（无待集成的改动）']).join('\n')}`);
+        const repos = Object.keys(wl.tasks[task].repos ?? {});
+        return ok(`/hk-archive ${task} 收尾预演（dry-run）：将解绑 ${repos.join('、') || '（无仓）'} 的工作树/台账，本地任务分支保留。`);
       }
-      const rel = await releaseTaskWorkspaces(ws, kit, task, { trusted: trustedOf(pre.pushed) });
+      const rel = await releaseTaskWorkspaces(ws, kit, task);
       const ta = await removeTaskAnalysisWorktrees(ws, kit, task);
       clearDecision(ws, task);
       const lines = [
-        ...planLines,
-        ...rel.released.map((r) => `${r.placement === 'main' ? '主工作树' : `slot ${r.placement}`} 已释放（${r.source}）`),
+        ...rel.released.map((r) => `${r.placement === 'main' ? '主工作树' : `slot ${r.placement}`}：${r.note}（${r.source}）`),
         ...rel.stale.map((s) => `⚠️ ${s.source}：${s.reason}`),
         ...(ta.removed > 0 ? [`任务分析工作区已回收 ×${ta.removed}`] : []),
         ...ta.notes,
       ];
       if (rel.stale.length > 0) {
-        const targets = [...new Set([...rel.stale.map((x) => x.source)])]
-          .map((src) => `${src}→${(wl.tasks?.[task]?.repos?.[src]?.base) ?? '?'}`).join('、');
-        const hint = noMerge
-          ? `已按 \`--no-merge\` 跳过代码收尾；确认后重跑不带该旗标：`
-          : mode === 'off'
-            ? `已按 \`worktree.integration=off\` 跳过代码收尾；确认要本地合入目标基线（${targets}）后运行：`
-            : mode === 'local'
-              ? `确认要本地合入目标基线（${targets}）后运行：`
-              : `处理工作树里的未提交改动后重跑：`;
-        const command = mode === 'off' && !noMerge ? `/hk-archive ${task} --merge` : `/hk-archive ${task}`;
-        return err(`任务 **${task}** 已归档，但工作区仍未释放：\n${lines.join('\n')}\n\n${hint}\n\`${command}\``);
+        return err(`任务 **${task}** 已归档，但工作树仍未解绑：\n${lines.join('\n')}\n\n按上面的原因处理（提交/暂存或修复切分支），然后重跑：\n\`/hk-archive ${task}\``);
       }
-      return ok(`任务 **${task}** 已归档，残留工作区已收尾：\n${lines.join('\n') || '（无残留）'}`);
+      return ok(`任务 **${task}** 已归档，残留工作树已解绑：\n${lines.join('\n') || '（无残留）'}`);
     }
     return err(`活目录 .harness/deliverables/${task}/ 不存在。`);
   }
@@ -1099,39 +1108,26 @@ async function hkArchive({ agent, rawInput, ctx }) {
   try { assetCommit = await commitArchiveAssets(ws, task, tag); } catch (cause) {
     assetCommit = { error: String(cause?.message || cause).replace(/\s+/g, ' ').slice(0, 160) };
   }
-  const hasAssetGit = fs.existsSync(path.join(harnessDir(ws), '.git'));
-  setTaskArchiveFinalize(ws, task, {
-    tag,
-    docs: assetCommit?.error ? 'pending' : 'committed',
-    assetSync: hasAssetGit ? 'pending' : 'synced',
-    specMemory: 'pending',
-  });
+  // 收尾记录只表示「这个任务还没 finish」：资产推送、工作树解绑、spec/memory 门禁
+  // 全部由 finish 一次完成。归档阶段不写快照字段，避免面板拿过期快照误判。
+  setTaskArchiveFinalize(ws, task, { tag, waiting: null, waitingDetail: null });
+  // fix 直通没有后续 Spec/Memory Merge：归档即留收尾信号，引擎随即跑 --finish；
+  // 全流程任务由 PM 合并完再留信号（见 mergePrompt）。
+  if (!isFullFlow) {
+    const readyDir = path.join(harnessDir(ws), 'local', 'finish-ready');
+    fs.mkdirSync(readyDir, { recursive: true });
+    fs.writeFileSync(path.join(readyDir, task), '', 'utf8');
+  }
 
-  // worktree 收尾：push 模式下分支已在远端，release 按"已推送"跳过合入判定；
-  // local 模式合入已在前置阶段完成；这里只释放槽位/切回基线并删除本地任务分支。
-  const wtResult = await releaseTaskWorkspaces(ws, kit, task, { trusted: trustedOf(pushed) });
+  // 分析镜像不是任务开发资源，归档即回收；工作树留到 PM 合并完由 finish 统一解绑——
+  // 这样归档瞬间不会冒出「已归档但台账仍绑定」，也不会因为 MR 未合入卡住收尾。
   const taCleanup = await removeTaskAnalysisWorktrees(ws, kit, task);
-  const staleLines = wtResult.stale.map((s) => `⚠️ ${s.source}：${s.reason}`);
-  const confirmHint = wtResult.stale.length > 0
-    ? [noMerge
-        ? `已按 \`--no-merge\` 跳过代码收尾；确认合入目标基线后重跑不带该旗标：\`/hk-archive ${task}\``
-        : mode === 'off'
-          ? `已按 \`worktree.integration=off\` 跳过代码收尾；确认合入目标基线后运行：\`/hk-archive ${task} --merge\``
-          : mode === 'local'
-            ? `收尾后仍有槽位未释放；确认合入目标基线后运行：\`/hk-archive ${task} --merge\`（可用 \`--merge 仓:分支\` 覆盖目标；只本地合并，不推送）`
-            : `收尾后仍有槽位未释放（工作树有未提交改动或切回基线失败）；处理后重跑：\`/hk-archive ${task}\``]
-    : [];
-  const wtNote = wtResult.missing && taCleanup.removed === 0 && taCleanup.notes.length === 0 && !mgBefore && !pushed?.pushed?.length
-    ? ''
-    : [
-        ...pushedLines(pushed),
-        ...(mgBefore ? mergeLines(mgBefore) : []),
-        ...wtResult.released.map((r) => `${r.placement === 'main' ? '主工作树无需处理' : `slot ${r.placement} 已释放（切回基线，目录保留）`}（${r.source}）`),
-        ...staleLines,
-        ...confirmHint,
-        ...(taCleanup.removed > 0 ? [`任务分析工作区已回收 ×${taCleanup.removed}`] : []),
-        ...taCleanup.notes,
-      ].join('\n');
+  const archiveNote = [
+    ...pushedLines(pushed),
+    ...(mgBefore ? mergeLines(mgBefore) : []),
+    ...(taCleanup.removed > 0 ? [`任务分析工作区已回收 ×${taCleanup.removed}`] : []),
+    ...taCleanup.notes,
+  ].join('\n');
 
   // full flow: steer PM to do Spec Merge + Memory Merge from the archived R<N> docs
   let mergeNote = '提示：Memory/Spec Merge 由 PM 在归档前完成；';
@@ -1157,44 +1153,25 @@ async function hkArchive({ agent, rawInput, ctx }) {
       '- 流程优先决策门：若经验属于 tooling/infra/shared 级，应改 harness 资产本身（模板/角色/流程定义），而不是只写记忆',
       '',
       '完成后向人汇报两个合并的结果清单（含 hot/cold 数量）。',
-      '- **先把看板续接提示改为实际结果**（必须写在提交之前，否则提交后又留下未提交变更）：`python3 .harness/scripts/update_board.py <任务> --hint "已归档 <R0>；Spec/Memory Merge 完成，资产待同步"`（轮次按实际 R 号）。',
-      '- **最后把本轮资产落成本地提交**（仅 `.harness` 是独立资产仓库时，即存在 `.harness/.git`）：`git -C .harness add -A`，`git -C .harness commit -m "harness: archive <任务> spec/memory"`。提交后**不要再写看板/索引/文档**——人的收尾确认（`/hk-archive <任务> --finalize`）要求资产干净且与远端一致，多写一次就得先 `/hk-sync`。不要 push：运行 `/hk-sync` 或提示人同步。embedded 布局不要执行，交给根仓库提交。',
+      '- **先把看板续接提示改为实际结果**（必须写在提交之前，否则提交后又留下未提交变更）：`python3 .harness/scripts/update_board.py <任务> --hint "已归档 <R0>；Spec/Memory Merge 完成，待收尾"`（轮次按实际 R 号）。',
+      '- **再把本轮资产落成本地提交**（仅 `.harness` 是独立资产仓库时，即存在 `.harness/.git`）：`git -C .harness add -A`，`git -C .harness commit -m "harness: archive <任务> spec/memory"`。提交后不要再写看板/索引/文档。不要手工 push，也不要跑 `/hk-sync`。',
+      '- **最后一步：留收尾信号**（必须在资产提交之后）：`mkdir -p .harness/local/finish-ready && touch .harness/local/finish-ready/<任务>`。自动续接引擎看到信号会立即运行 `/hk-archive <任务> --finish`（资产提交/推送、工作树解绑、`spec_lint` 与 memory 门禁）；自动续接被关闭时，面板会出现一条 `--finish` 提醒。',
     ].join('\n');
     steer(agent, mergePrompt);
     mergeNote = 'Spec/Memory Merge 收尾剧本已提交 PM（基于归档段执行）；';
   }
 
-  let syncHint;
   const commitNote = assetCommit?.message
     ? `本地资产提交：\`${assetCommit.message}\``
     : assetCommit?.error
       ? `⚠️ 归档资产本地提交失败：${assetCommit.error}`
       : '';
-  if (kit.assets?.autoSync === true && fs.existsSync(path.join(harnessDir(ws), '.git'))) {
-    const r = await syncAssets(ws, kit);
-    if (r.kind === 'success') {
-      syncHint = `资产已自动同步（assets.autoSync）：${r.text}`;
-      updateTaskArchiveFinalize(ws, task, { assetSync: 'synced' });
-    } else {
-      syncHint = `资产自动同步失败（assets.autoSync）：${r.text}`;
-      // 归档已成功，但资产同步失败不能静默：留下可重试的决策点（任务 DONE 不参与自动续接）。
-      recordDecision(ws, task, {
-        kind: 'asset-sync-failed',
-        code: 'asset-sync-failed',
-        text: `任务 ${task} 已归档，但资产自动同步失败：${r.text}`,
-        options: [{ label: '重试资产同步', line: '/hk-sync', primary: true }],
-      });
-    }
-  } else if (kit.assets && kit.assets.mode !== 'local') {
-    syncHint = `资产仓库已绑定${kit.assets.url ? `（${kit.assets.url}）` : ''}，请运行 \`/hk-sync\` 同步（或在 kit.json 设 \`assets.autoSync=true\` 让归档后自动同步）`;
-  } else {
-    const lay = await assetsLayout(ws);
-    syncHint =
-      lay.layout === 'embedded'
-        ? `资产随工作区根仓库管理（\`${lay.repoRoot}\`），随根仓库 commit/push 即共享，无需 \`/hk-sync\``
-        : '资产仓库为本地模式；如需团队共享，绑定远端后用 `/hk-sync` 同步';
-  }
-  return ok(`任务 **${task}** 已归档为 ${tag}：\n- 追加归档：${appended.map((f) => `\`_archive/${task}/${f}\``).join('、') || '（无）'}\n- 轮次摘要追加到 \`_archive/${task}/rounds.md\`\n- 活目录已清空${commitNote ? `\n- ${commitNote}` : ''}${wtNote ? `\n- ${wtNote}` : ''}${metricsNote}\n\n${mergeNote}${syncHint}。`);
+  const syncHint = !isFullFlow
+    ? `收尾：已留收尾信号，自动续接引擎会运行 \`/hk-archive ${task} --finish\`（资产推送、工作树解绑与门禁一次完成；自动续接关闭时面板会提醒一次）`
+    : fs.existsSync(path.join(harnessDir(ws), '.git'))
+      ? `收尾：PM 合并完 Spec/Memory 会留信号，自动续接引擎随即运行 \`/hk-archive ${task} --finish\`（不再需要 \`/hk-sync\` 和 \`--finalize\`）`
+      : `收尾：PM 合并完 Spec/Memory 会留信号，自动续接引擎随即运行 \`/hk-archive ${task} --finish\`（embedded/本地布局不推资产，只解绑工作树与跑门禁）`;
+  return ok(`任务 **${task}** 已归档为 ${tag}：\n- 追加归档：${appended.map((f) => `\`_archive/${task}/${f}\``).join('、') || '（无）'}\n- 轮次摘要追加到 \`_archive/${task}/rounds.md\`\n- 活目录已清空${commitNote ? `\n- ${commitNote}` : ''}${archiveNote ? `\n- ${archiveNote}` : ''}${metricsNote}\n\n${mergeNote}${syncHint}。`);
 }
 
 // ---------------------------------------------------------------- /hk-te
@@ -1219,71 +1196,32 @@ function hkTe({ agent, rawInput }) {
 }
 
 /**
- * git status --porcelain 脱壳：XY 两列 + 一个空格 + 路径（重命名取新路径）。
- * 不能先把整段输出 trim 再逐行 slice(3)：工作区已改未暂存的首行以空格开头，
- * trim 会吃掉这个状态位空格，slice(3) 就再咬掉路径首字母（实测把 tasks/… 显示成 asks/…）。
+ * 归档收尾（`--finish`，旧名 `--finalize`）：一次做完
+ *   1) spec_lint / memory_index 门禁（先跑，不把没通过的 specs 推给团队）
+ *   2) 资产：提交剩余改动 → rebase 远端 → push（与 /hk-sync 共用防误删/编码/Windows 路径门禁）
+ *   3) 工作树解绑（**保留本地任务分支**，不做合入判定）
+ * 幂等；失败时把停在哪一步写回收尾记录，面板据此提醒重试。
  */
-// Python 的结论在 traceback 末尾：保留头 3 行 + 尾若干净几行，别让 12 行上限截掉真正原因。
-function pythonFailureDetail(r, limit = 12) {
-  const raw = (r.stderr || '').trim() || (r.stdout || '').trim();
-  const lines = raw.split('\n').map((l) => l.trimEnd()).filter((l) => l.trim());
-  const detail = lines.length <= limit
-    ? lines.join('\n')
-    : [...lines.slice(0, 3), `…（省略 ${lines.length - limit} 行）`, ...lines.slice(-(limit - 4))].join('\n');
-  if (/非 UTF-8|无法解码|cannot decode|UnicodeDecodeError/.test(detail)) {
-    return `${detail}\n- 提示：memory 文件不是 UTF-8（Windows 上用 PowerShell 重定向/Add-Content 写的默认不是），运行 \`python3 .harness/scripts/memory_index.py encode\` 转码后再试`;
-  }
-  return detail;
-}
-
-function porcelainPaths(stdout) {
-  return String(stdout ?? '')
-    .split('\n')
-    .filter((line) => line.trim())
-    .map((line) => {
-      const p = line.slice(3);
-      return p.includes(' -> ') ? p.split(' -> ').pop() : p;
-    });
-}
-
-/** 确认归档收尾：资产干净/同步到位 + spec/memory 门禁；语义合并由人确认。 */
-async function finalizeArchivedTask(ws, task) {
+async function finishArchivedTask(ws, task) {
   const rec = readTaskArchiveFinalize(ws, task);
-  if (!rec) return err(`任务 ${task} 没有待收尾的归档记录；可能已确认或未归档。`);
-  if (rec.docs === 'pending') {
-    return err(`任务 ${task} 的归档文档尚未本地提交；先运行 \`/hk-sync\` 或检查资产仓库后重试。`);
-  }
+  if (!rec) return err(`任务 ${task} 没有待收尾的归档记录；可能已收尾或未归档。`);
+  let kit = null;
+  try { kit = readKit(ws); } catch { kit = null; }
   const hd = harnessDir(ws);
   const checks = [];
-  if (fs.existsSync(path.join(hd, '.git'))) {
-    const status = await runGit(['status', '--porcelain'], { cwd: hd, timeoutMs: 30_000 });
-    if (status.code !== 0) return err(`读取资产状态失败：${(status.stderr || status.stdout).trim().split('\n')[0]}`);
-    if (status.stdout.trim()) {
-      const dirty = porcelainPaths(status.stdout);
-      return err(`资产仓库仍有未提交变更，先运行 \`/hk-sync\`（收尾确认要求资产干净且已推送）：\n${dirty.slice(0, 8).map((p) => `- \`${p}\``).join('\n')}${dirty.length > 8 ? `\n- …共 ${dirty.length} 个文件未提交` : ''}`);
-    }
-    checks.push('资产工作区干净');
-    const upstream = await runGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], { cwd: hd, timeoutMs: 15_000 });
-    if (upstream.code === 0) {
-      const [ahead, behind] = await Promise.all([
-        runGit(['rev-list', '--count', '@{u}..HEAD'], { cwd: hd, timeoutMs: 15_000 }),
-        runGit(['rev-list', '--count', 'HEAD..@{u}'], { cwd: hd, timeoutMs: 15_000 }),
-      ]);
-      const a = Number(ahead.stdout.trim() || 0);
-      const b = Number(behind.stdout.trim() || 0);
-      if (a > 0 || b > 0) {
-        return err(`资产仓库尚未同步（领先 ${a} / 落后 ${b}），先运行 \`/hk-sync\` 后重试。`);
-      }
-      checks.push('资产已同步远端');
-    }
-  }
+  const fail = (waiting, waitingDetail, text) => {
+    updateTaskArchiveFinalize(ws, task, { waiting, waitingDetail });
+    return err(text);
+  };
+
+  // 1. 门禁
   const specsDir = path.join(hd, 'specs');
   const hasSpecs = fs.existsSync(specsDir) && fs.readdirSync(specsDir).some((f) => f.endsWith('.md') && !f.startsWith('_') && f !== 'spec-template.md');
   const lint = path.join(hd, 'scripts', 'spec_lint.py');
   if (hasSpecs && fs.existsSync(lint)) {
     const r = await runPython([lint], { cwd: ws, timeoutMs: 120_000 });
     if (r.code !== 0) {
-      return err(`Spec 门禁未通过，归档收尾未确认：\n${pythonFailureDetail(r)}`);
+      return fail('gates', 'spec_lint 未通过', `Spec 门禁未通过，收尾未完成：\n${pythonFailureDetail(r)}\n\n修复后重跑 \`/hk-archive ${task} --finish\`。`);
     }
     checks.push('spec_lint PASS');
   }
@@ -1291,13 +1229,56 @@ async function finalizeArchivedTask(ws, task) {
   if (fs.existsSync(mem)) {
     const r = await runPython([mem, 'check'], { cwd: ws, timeoutMs: 120_000 });
     if (r.code !== 0) {
-      return err(`Memory 索引检查未通过，归档收尾未确认：\n${pythonFailureDetail(r)}`);
+      return fail('gates', 'memory_index check 未通过', `Memory 索引检查未通过，收尾未完成：\n${pythonFailureDetail(r)}\n\n修复后重跑 \`/hk-archive ${task} --finish\`。`);
     }
     checks.push('memory_index check PASS');
   }
+
+  // 2. 资产（embedded 布局不推，交给根仓库）
+  if (fs.existsSync(path.join(hd, '.git'))) {
+    const remotes = await runGit(['remote'], { cwd: hd, timeoutMs: 15_000 });
+    if (remotes.code !== 0 || !remotes.stdout.trim()) {
+      checks.push('资产仓库无远端（本地模式，跳过推送）');
+    } else if (kit?.assets?.autoSync === false) {
+      // 显式关过自动推送：不替人 push，但已经干净且与远端一致时直接放行。
+      const status = await runGit(['status', '--porcelain'], { cwd: hd, timeoutMs: 30_000 });
+      if (status.code !== 0) return fail('assets', '读取资产状态失败', `收尾未完成：读取资产状态失败：${(status.stderr || status.stdout).trim().split('\n')[0]}`);
+      let ahead = 0;
+      let behind = 0;
+      const up = await runGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], { cwd: hd, timeoutMs: 15_000 });
+      if (up.code === 0) {
+        const counts = (await runGit(['rev-list', '--left-right', '--count', 'HEAD...@{u}'], { cwd: hd, timeoutMs: 15_000 })).stdout.trim().split(/\s+/);
+        ahead = Number(counts[0]) || 0;
+        behind = Number(counts[1]) || 0;
+      }
+      if (status.stdout.trim() || ahead > 0 || behind > 0) {
+        return fail('assets', '资产待同步（assets.autoSync=false）', `收尾未完成：assets.autoSync=false，不替人推送资产。\n当前：未提交 ${status.stdout.trim() ? '有' : '无'}、领先 ${ahead}、落后 ${behind}。\n运行 \`/hk-sync\` 后重跑 \`/hk-archive ${task} --finish\`，或在设置页打开自动推送。`);
+      }
+      checks.push('资产已同步（autoSync 关闭，跳过自动推送）');
+    } else {
+      const r = await syncAssets(ws, kit ?? {}, {});
+      if (r.kind !== 'success') {
+        const line = String(r.text ?? '').split('\n').filter(Boolean)[0] || '资产同步失败';
+        return fail('assets', line.slice(0, 120), `收尾未完成：资产同步失败。\n${r.text}\n\n修复后重跑 \`/hk-archive ${task} --finish\`。`);
+      }
+      checks.push('资产已提交并推送');
+    }
+  } else {
+    checks.push('资产随工作区根仓库管理（无需单独推送）');
+  }
+
+  // 3. 工作树解绑（保留本地任务分支；只有工作树脏/切基线失败才会停）
+  const rel = await releaseTaskWorkspaces(ws, kit ?? {}, task);
+  if (rel.stale.length > 0) {
+    const detail = rel.stale.map((s) => `${s.source}：${s.reason}`).join('；');
+    return fail('worktree', detail.slice(0, 160), `收尾未完成：工作树没解绑。\n${rel.stale.map((s) => `- ${s.source}：${s.reason}`).join('\n')}\n\n处理后重跑 \`/hk-archive ${task} --finish\`（本地任务分支会保留，不会丢）。`);
+  }
+  checks.push(...rel.released.map((r) => `${r.source}：${r.note}`));
+
   clearTaskArchiveFinalize(ws, task);
+  fs.rmSync(path.join(harnessDir(ws), 'local', 'finish-ready', task), { force: true });
   clearDecision(ws, task);
-  return ok(`归档收尾已确认：${task}${rec.tag ? ` ${rec.tag}` : ''}\n- ${checks.join('\n- ')}`);
+  return ok(`归档收尾完成：${task}${rec.tag ? ` ${rec.tag}` : ''}\n- ${checks.join('\n- ')}\n\n本地任务分支已保留（合入后自行清理）。`);
 }
 
 /** 归档文档/看板落成本地提交：独立资产仓库才做，消息带任务名与轮次。 */
@@ -1419,9 +1400,6 @@ async function hkSync({ agent, rawInput }) {
   if (r.kind === 'success') {
     for (const [task, d] of Object.entries(readDecisions(ws))) {
       if (d?.code === 'asset-sync-failed') clearDecision(ws, task);
-    }
-    for (const task of Object.keys(readArchiveFinalizes(ws).tasks)) {
-      updateTaskArchiveFinalize(ws, task, { assetSync: 'synced' });
     }
   }
   return r;
@@ -1654,6 +1632,9 @@ async function hkDoctor({ agent, rawInput, ctx }) {
     lines.push(`- 交付文档缺「阅读索引」（>300 行）：${noIndex.slice(0, 4).join('、')}${noIndex.length > 4 ? ' 等' : ''}（用 \`.harness/scripts/doc_index.py <文件>\` 生成章节表）`);
   }
   lines.push(`- kit.json：✅（pack: ${kit.pack ?? 'ai-coding'}，sources: ${kit.sources.length} 个）`);
+  if (kit.worktree?.integration === 'local') {
+    lines.push('- 收尾策略：⚠️ `worktree.integration=local` 已移除（只在本机合并不推送），现在按 `push` 处理；把 kit.json 改成 `push`/`off`，或每次归档用 `--merge`');
+  }
   for (const s of kit.sources) {
     lines.push(`  - ${s.name} → \`${s.path}\` ${fs.existsSync(path.join(ws, s.path)) ? '✅' : '❌ 路径缺失'}`);
   }
@@ -1668,7 +1649,7 @@ async function hkDoctor({ agent, rawInput, ctx }) {
           : a.mode === 'clone'
             ? `🔗 clone 自 \`${a.url}\`（分支 \`${a.branch ?? '?'}\`）`
             : `📦 本地 git（分支 \`${a.branch ?? '?'}\`${a.url ? `，远端 \`${a.url}\`` : '，无远端'}）`
-    }${a?.autoSync === true ? '，归档后自动同步（autoSync）' : ''}`,
+    }${a?.autoSync === true ? '，收尾时自动推送（autoSync）' : ''}`,
   );
 
   // Windows 非法路径：Mac/Linux 上能提交，但 Windows 队友拉取时 git 索引重建会中断，
@@ -1737,6 +1718,28 @@ async function hkDoctor({ agent, rawInput, ctx }) {
         ? `自动开（预算 ${budgetText}，轮首压缩${settings.turnStartCompact === true ? '开' : '关'}）`
         : '自动关'}${tail}${tickText}`,
     );
+  }
+  // 读重复体检（只观测，不拦截）：读的成本占回放 35%，其中重复读在实测里占 27%。
+  // 先看数字是否稳定复现，再决定要不要对「同一段反复读」做软拒绝。
+  {
+    const sessions = ctx?.get?.('sessions');
+    const list = typeof sessions?.list === 'function' ? sessions.list() : null;
+    if (!list) {
+      lines.push('- 读重复：⚠️ sessions 服务不可用，本机无法统计');
+    } else {
+      let merged = null;
+      let live = 0;
+      for (const s of list) {
+        if (s?.header?.cwd !== ws) continue;
+        live += 1;
+        try {
+          const st = readDupStats(typeof s.ownEvents === 'function' ? s.ownEvents() : []);
+          merged = merged ? mergeReadDup(merged, st) : st;
+        } catch { /* 单个会话读不到就跳过 */ }
+      }
+      const line = formatReadDup(merged);
+      lines.push(line || (live > 0 ? '- 读重复：暂无读取记录' : '- 读重复：本工作区没有在线会话（只统计在线会话）'));
+    }
   }
   {
     const selfMember = (() => { try { return readMember(ws)?.slug ?? null; } catch { return null; } })();
@@ -1905,7 +1908,7 @@ export function registerCommands(ctx) {
     { name: 'hk-new', description: '启动全流程任务（Bootstrap）：proposal 脚手架 + 需求澄清/profile 判定/定稿编排', hint: '[任务名] <需求描述> [--file <文件或目录>]... [--base <仓:分支,…>] [--auto]', handler: hkNew },
     { name: 'hk-propose', description: '执行 propose 方案阶段（BA→SA→RR→审批1，按 proposal profile）', hint: '[任务名] [--base <仓:分支,…>]', handler: hkPropose },
     { name: 'hk-apply', description: '执行 apply 实施阶段（Dev→CR→TE→审批2；含就绪预检与续接）', hint: '[任务名] [反馈]', handler: hkApply },
-    { name: 'hk-archive', description: '归档本轮产物并推送任务分支（默认推分支由人开 MR；--merge 本地合入、--no-merge 只归档文档）', hint: '<任务名>', handler: hkArchive },
+    { name: 'hk-archive', description: '归档本轮产物并推送任务分支（默认由人开 MR；--merge 本地合入、--no-merge 只归档文档；--finish 完成资产推送/工作树解绑/门禁）', hint: '<任务名> [--finish|--merge|--no-merge]', handler: hkArchive },
     { name: 'hk-te', description: 'TE 环境串行租约（测试环境全局唯一）：acquire 授权/排队、release 释放/退队、status 查看', hint: '[acquire|release <任务名> | status]', handler: hkTe },
     { name: 'hk-local', description: '本机开发配置发现/确认：首次确认后新工作区自动补齐', hint: '[scan|status|approve all|path... | skip path... | mode copy|symlink | apply] [--repo <仓库>]', handler: hkLocal },
     { name: 'hk-sync', description: '资产仓库 git 同步：自动提交 → pull --rebase → 纯追加文件自动三路合并 → push（其余冲突中止回滚转人工；--allow-deletions 放行批量删除）', hint: '[--allow-deletions]', handler: hkSync },

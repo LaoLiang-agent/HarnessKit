@@ -357,7 +357,7 @@ equivalent. Four daily entries:
 |---|---|
 | `/hk init [--assets <url\|init\|local>]` | Initialize or repair `.harness/`, bind the asset repository |
 | `/hk task [<task>] <description> [--file <path>]... [--base <repo:branch,...>] [--fix]` | Start a full-flow task; repeat `--file` for materials; `--base` pins the analysis/merge base per repo; `--fix` starts the quick fix path |
-| `/hk close <task> [--merge\|--no-merge] [--dry-run] [--continue\|--abort\|--finalize]` | Archive a round and push the task branch (default; merging is a human MR), release the workspace, write run metrics; `--merge` merges locally, `--no-merge` archives documents only |
+| `/hk close <task> [--merge\|--no-merge] [--dry-run] [--continue\|--abort\|--finish]` | Archive a round, push the task branch (default; merging is a human MR) and write run metrics; after the Spec/Memory merge, `--finish` pushes assets, unbinds the workspace and runs the gates in one shot (local task branches are kept) |
 | `/hk doctor [--fix]` | Health check; `--fix` repairs deterministic gaps |
 
 Advanced aliases remain available:

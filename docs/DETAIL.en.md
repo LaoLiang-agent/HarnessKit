@@ -96,17 +96,27 @@ Four daily entries cover the workflow: `/hk init`, `/hk task`, `/hk close`, `/hk
 `/hk close` integrates code according to `worktree.integration` (default `push`): it
 **pushes the clean task branch to origin** and leaves merging to a human-opened MR/PR, so the local
 base branch gains no merge commit; a failed push aborts the archive (task stays active, documents
-stay). `local` mode instead aligns the local target with `origin` per `targetSync` (default `safe`,
-local only), merges the task branch locally without pushing, and releases the slot; conflicts are
-kept in a local detached worktree with "keep target / keep task / resolve manually / defer archive"
-options, and `--continue` / `--abort` resume or clean up. A dirty or diverged target still stops
-before archiving. `off` archives documents only. `--merge` forces `local` for one run, `--no-merge`
-behaves as `off`, `--dry-run` previews. After archiving, a local
-finalization record prompts `/hk-sync`, then `/hk-archive <task> --finalize` to confirm
-Spec/Memory closeout; finalize checks the asset tree is clean, synced, and spec/memory gates pass.
-The prompt follows live git state, not the archive-time snapshot: new local commits or edits after
-the spec/memory merge send it back to `/hk-sync`, and the archive commit itself includes the
-member board shard.
+stay). The persistent `local` mode was removed (2026-12-04): merging only on one machine hides the
+result from the team and nothing reminds anyone to push it, so legacy configs are treated as `push`
+and `/hk-doctor` names them. Use `--merge` for a one-off local merge: it first aligns the local target
+with `origin` per `targetSync` (default `safe`), merges without pushing (worktree unbinding belongs to
+`--finish`); conflicts are kept in a local detached worktree with "keep target / keep task / resolve
+manually / defer archive" options, and `--continue` / `--abort` resume or clean up. A dirty or
+diverged target still stops before archiving. `off` archives documents only. `--no-merge` behaves as
+`off`, `--dry-run` previews. The archive keeps a single local finalization record (`local/archive-finalize.json`) meaning
+"this task has not been finished". After the PM merges Spec/Memory it leaves a marker at
+`local/finish-ready/<task>`; the auto-advance engine sees it and runs
+`/hk-archive <task> --finish` once (with `autoAdvance: false` this degrades to a clickable
+panel reminder): spec_lint and the memory index gate run first (so rejected
+specs are never pushed), then the asset repo is committed/rebased/pushed with the same guards as
+`/hk-sync`, then the main worktree/slot is unbound and the record is cleared. Release only
+unbinds; it never deletes local task branches and never checks whether the branch was merged
+(squash merges break ancestry checks, and tying cleanup to them leaves reminders stuck forever).
+Only two things can block finish: a failed asset push (`assets.autoSync=false` asks for `/hk-sync`
+first) and a dirty worktree; both are recorded with a reason so the panel can offer one retry.
+The archive step no longer releases worktrees or syncs assets early, so the old "archived again"
+prompt is gone; `--finalize` is kept as an alias. The archive commit still includes the member
+board shard.
 
 Each archive writes `.harness/deliverables/_archive/<task>/metrics/R<N>.json` with the actual
 provider/model/reasoning effort, turns, token components, active duration, tool failures and

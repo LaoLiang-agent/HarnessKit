@@ -6,6 +6,7 @@ import path from 'node:path';
 import { harnessDir } from './paths.js';
 import { readTaskSessions } from './bindings.js';
 import { readCompactionRecord, readContextSettings, readContextBudget, autoCompactEnabled } from './compact.js';
+import { readDupStats } from './readwatch.js';
 
 const USAGE_KEYS = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens'];
 
@@ -318,6 +319,23 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
       // 超过本工作区预算（窗口 20% / kit / 本机设置）的步数：与设置联动，口径随预算变
       contextBudgetTokens: budgetTokens > 0 ? budgetTokens : null,
       contextOverBudgetSteps: budgetTokens > 0 ? overBudgetSteps : null,
+      // 读重复（只收数字，不落路径/内容）：判断「同一段反复读」是否稳定复现
+      readDup: (() => {
+        try {
+          const r = readDupStats(events);
+          if (!r.calls) return null;
+          return {
+            calls: r.calls,
+            chars: r.chars,
+            dupCalls: r.dupCalls,
+            dupChars: r.dupChars,
+            rate: Number(r.dupRate.toFixed(3)),
+            byKind: Object.fromEntries(Object.entries(r.byKind).map(([k, v]) => [k, {
+              calls: v.calls, chars: v.chars, dupCalls: v.dupCalls, dupChars: v.dupChars,
+            }])),
+          };
+        } catch { return null; }
+      })(),
     });
   }
 

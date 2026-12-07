@@ -479,10 +479,16 @@ window.__ModuleLoader__.load({
     }
 
     // 资产同步预览：默认只勾选已跟踪修改/删除，新增文件默认不选，避免临时文件被提交。
+    // 本地提交尚未推送时，工作区可能是干净的（三个列表全空）；此时允许「只推送」，
+    // 否则按钮恒为禁用，面板无法把已提交的资产推到远端。
     function SyncPreviewModal({ state, busy, onToggle, onSelectSafe, onClose, onApply }) {
       if (!state) return null;
       const { data, selected } = state;
       const count = Object.values(selected).filter(Boolean).length;
+      const ahead = data.ahead ?? 0;
+      const behind = data.behind ?? 0;
+      const pushOnly = count === 0 && ahead > 0;
+      const inSync = count === 0 && ahead === 0;
       const row = (item) => h('label', {
         key: item.path,
         style: { display: 'flex', gap: 6, alignItems: 'flex-start', fontSize: 12, padding: '2px 0', cursor: 'pointer' },
@@ -507,21 +513,24 @@ window.__ModuleLoader__.load({
         },
           h('div', { style: { ...S.hTitle, marginBottom: 4 } }, '提交并同步'),
           h('div', { style: { fontSize: 12, color: V.sub, marginBottom: 8 } },
-            `分支 ${data.branch} · 已跟踪修改 ${data.tracked.length} · 新增 ${data.untracked.length} · 删除 ${data.deleted.length}`),
-          h('div', { style: { fontSize: 12, color: V.sub } },
-            '默认不勾选新增文件；请确认没有日志、密钥、临时草稿后再提交。'),
+            `分支 ${data.branch} · 已跟踪修改 ${data.tracked.length} · 新增 ${data.untracked.length} · 删除 ${data.deleted.length}` +
+            (ahead > 0 ? ` · 本地领先 ${ahead} 个提交` : '') + (behind > 0 ? ` · 落后 ${behind} 个提交` : '')),
+          h('div', { style: { fontSize: 12, color: pushOnly ? V.warn : V.sub } },
+            pushOnly
+              ? `工作区没有待提交文件，但有 ${ahead} 个本地提交还没推送；点下方按钮直接推送（不会再提交任何文件）。${behind > 0 ? ' 会先变基到远端最新再推送。' : ''}`
+              : '默认不勾选新增文件；请确认没有日志、密钥、临时草稿后再提交。'),
           section('已跟踪修改', data.tracked, '无'),
           section('新增文件', data.untracked, '无'),
           section('删除', data.deleted, '无'),
           h('div', { style: { display: 'flex', gap: 8, justifyContent: 'space-between', alignItems: 'center', marginTop: 14 } },
-            h('button', { style: S.btn(false), onClick: onSelectSafe }, '只选安全项'),
+            pushOnly ? h('span', null) : h('button', { style: S.btn(false), onClick: onSelectSafe }, '只选安全项'),
             h('div', { style: { display: 'flex', gap: 8 } },
               h('button', { style: S.btn(false), onClick: onClose }, '取消'),
               h('button', {
-                style: S.btn(busy || count === 0, true),
-                disabled: busy || count === 0,
+                style: S.btn(busy || inSync, true),
+                disabled: busy || inSync,
                 onClick: onApply,
-              }, busy ? '提交中…' : `提交所选并同步（${count}）`)))));
+              }, busy ? '同步中…' : pushOnly ? `推送 ${ahead} 个本地提交` : `提交所选并同步（${count}）`)))));
     }
 
     function Panel({ uiWorkspace }) {
@@ -814,7 +823,9 @@ window.__ModuleLoader__.load({
       const applySync = useCallback(async () => {
         if (!ws || !syncPreview) return;
         const paths = Object.entries(syncPreview.selected).filter(([, v]) => v).map(([p]) => p);
-        if (paths.length === 0) { toast('请选择至少一个文件', false); return; }
+        // 没有勾选文件但本地领先远端：只推送（宿主传空数组 → 跳过提交，直接 pull+push）。
+        const ahead = syncPreview.data?.ahead ?? 0;
+        if (paths.length === 0 && ahead === 0) { toast('请选择至少一个文件', false); return; }
         setBusy(true);
         try {
           const r = await fetch('/harness-kit/sync/apply', {
@@ -1655,9 +1666,10 @@ window.__ModuleLoader__.load({
       });
       const [branches, setBranches] = useState(() => Object.fromEntries((k.sources ?? []).map((s) => [s.name, s.branch ?? ''])));
       const [autoSync, setAutoSync] = useState(k.assets?.autoSync === true);
-      // 集成模式：kit.worktree.integration（push 默认）；老配置 autoClose:false 视为 off
-      const [integration, setIntegration] = useState(k.worktree?.integration ?? (k.worktree?.autoClose === false ? 'off' : 'push'));
-      const [targetSync, setTargetSync] = useState(k.worktree?.targetSync ?? 'safe');
+      // 集成模式：kit.worktree.integration（push 默认）；老配置 autoClose:false 视为 off。
+      // local（只在本机合并不推送）已移除，老配置按 push 显示并提示一次。
+      const [integration, setIntegration] = useState(
+        k.worktree?.integration === 'off' || k.worktree?.autoClose === false ? 'off' : 'push');
       const [local, setLocal] = useState(null);
       const [localSel, setLocalSel] = useState({});
       const [localBusy, setLocalBusy] = useState(false);
@@ -1681,8 +1693,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         setBranches(Object.fromEntries((k.sources ?? []).map((s) => [s.name, s.branch ?? ''])));
         setAutoSync(k.assets?.autoSync === true);
-        setIntegration(k.worktree?.integration ?? (k.worktree?.autoClose === false ? 'off' : 'push'));
-        setTargetSync(k.worktree?.targetSync ?? 'safe');
+        setIntegration(k.worktree?.integration === 'off' || k.worktree?.autoClose === false ? 'off' : 'push');
         setTeamModels(Object.entries(k.models ?? {}).map(([name, m]) => toModelRow(name, m)));
         setLocalModels(Object.entries(k.localModels ?? {}).map(([name, m]) => toModelRow(name, m)));
         setApplyMode(k.applyMode ?? 'auto');
@@ -2038,36 +2049,25 @@ window.__ModuleLoader__.load({
           h('div', { style: S.section },
             h('div', { style: S.secTitle }, '任务收尾'),
             h('div', { style: { fontSize: 12, color: V.sub, marginBottom: 8 } },
-              '归档时如何集成代码。推送任务分支只推任务分支、不推基线，合入由你在 forge 上开 MR/PR 完成；本地合入只改本机，不推送。'),
-            ['push', 'local', 'off'].map((m) => h('label', { key: m, style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, marginBottom: 6, cursor: 'pointer' } },
+              '归档时如何集成代码。推送任务分支只推任务分支、不推基线，合入由你在 forge 上开 MR/PR 完成。收尾（资产推送、工作树解绑、spec/memory 门禁）由 PM 合并后运行 `/hk-archive <任务> --finish` 一次完成。'),
+            ['push', 'off'].map((m) => h('label', { key: m, style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, marginBottom: 6, cursor: 'pointer' } },
               h('input', { type: 'radio', name: 'hk-integration', checked: integration === m, onChange: () => setIntegration(m) }),
               h('span', null, m === 'push'
                 ? '推送任务分支（推荐）：推到远端后由你开 MR/PR 合入'
-                : m === 'local'
-                  ? '本地合入基线：只在本机合并，不推送'
-                  : '只归档文档：不动代码'))),
-            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, fontSize: 12, opacity: integration === 'local' ? 1 : 0.5 } },
-              h('span', { style: { minWidth: 96, color: V.sub } }, '目标同步'),
-              h('select', {
-                style: { ...S.select, width: 150 },
-                value: targetSync,
-                disabled: integration !== 'local',
-                onChange: (e) => setTargetSync(e.target.value),
-              },
-                h('option', { value: 'safe' }, 'safe（推荐）'),
-                h('option', { value: 'ff-only' }, 'ff-only（严格）'),
-                h('option', { value: 'off' }, 'off（不同步）'))),
-            h('div', { style: { fontSize: 11, color: V.sub, marginBottom: 8 } },
-              '目标同步只在"本地合入基线"模式生效。'),
+                : '只归档文档：不动代码'))),
+            k.worktree?.integration === 'local' && h('div', { style: { ...S.attn('warn'), marginBottom: 8 } },
+              h('span', null, '🟠'),
+              h('span', { style: { flex: 1 } },
+                '旧配置 worktree.integration=local 已移除：只在本机合并不推送，团队看不到、也没人记得推。保存后改为 push；需要一次性本地合入用 `/hk-archive <任务> --merge`。')),
             h('button', {
               style: S.btn(busy, true), disabled: busy,
-              onClick: () => saveConfig({ worktree: { integration, targetSync } }, '任务收尾配置已保存'),
+              onClick: () => saveConfig({ worktree: { integration } }, '任务收尾配置已保存'),
             }, '保存')),
           h('div', { style: S.section },
             h('div', { style: S.secTitle }, '自动同步'),
             h('label', { style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, marginBottom: 8, cursor: 'pointer' } },
               h('input', { type: 'checkbox', checked: autoSync, onChange: (e) => setAutoSync(e.target.checked) }),
-              '归档后自动执行资产同步（/hk-sync）'),
+              '收尾（--finish）时自动提交并推送资产'),
             h('button', { style: S.btn(busy, true), disabled: busy, onClick: () => saveConfig({ autoSync }, autoSync ? '已开启自动同步' : '已关闭自动同步') }, '保存')),
           h('div', { style: S.section },
             h('div', { style: S.secTitle }, '上下文自动压缩'),

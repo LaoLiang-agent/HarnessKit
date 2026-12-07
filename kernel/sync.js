@@ -562,7 +562,11 @@ export async function assetsLayout(ws) {
   return { layout: 'embedded', repoRoot, rel };
 }
 
-/** 同步预览：只读 git status，供 UI 让用户勾选要提交的文件。 */
+/** 同步预览：只读 git status，供 UI 让用户勾选要提交的文件。
+ *
+ * 同时返回本地领先/落后远端的提交数：改动已经 commit 但还没 push 时，
+ * `git status` 是干净的（三个列表都为空），只报「待提交 0 个文件」会让面板
+ * 弹出空白对话框、按钮还不可点（2026-12-04 实测）。前端据此提供「直接推送」。 */
 export async function previewSync(ws) {
   const hd = path.join(ws, '.harness');
   if (!fs.existsSync(path.join(hd, '.git'))) {
@@ -573,8 +577,24 @@ export async function previewSync(ws) {
   const raw = await g(['status', '--porcelain=v1', '-z']);
   if (raw.code !== 0) return fail(`读取 git status 失败：${raw.stderr || raw.stdout}`);
   const files = parseAssetStatus(raw.stdout, hd);
-  return ok(`待提交 ${files.tracked.length + files.untracked.length + files.deleted.length} 个文件`, {
-    preview: { branch, ...files },
+  // 只读本地远端引用（不做 fetch，避免预览等待网络）；面板健康检查会定时 fetch。
+  const upstream = await g(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
+  const hasUpstream = upstream.code === 0 && !!upstream.stdout.trim();
+  let ahead = 0;
+  let behind = 0;
+  if (hasUpstream) {
+    const counts = (await g(['rev-list', '--left-right', '--count', 'HEAD...@{u}'])).stdout.trim().split(/\s+/);
+    ahead = Number(counts[0]) || 0;
+    behind = Number(counts[1]) || 0;
+  }
+  const pending = files.tracked.length + files.untracked.length + files.deleted.length;
+  const text = pending > 0
+    ? `待提交 ${pending} 个文件${ahead > 0 ? `；本地另有 ${ahead} 个提交待推送` : ''}`
+    : ahead > 0
+      ? `没有待提交文件；本地领先 ${ahead} 个提交，可直接推送`
+      : '没有待提交文件，也没有待推送提交';
+  return ok(text, {
+    preview: { branch, ...files, ahead, behind, hasUpstream, upstream: hasUpstream ? upstream.stdout.trim() : null },
   });
 }
 
@@ -811,9 +831,22 @@ export async function syncAssets(ws, kit, { allowDeletions = false, paths = null
 
   const steps = [...(Array.isArray(notes) ? notes : []), ...repaired.actions];
 
-  // 1. 提交本地变更（显式选择时只提交所选路径；旧调用仍可 commit-all）
+  // 1. 提交本地变更（显式选择时只提交所选路径；旧调用仍可 commit-all）。
+  //    显式传空数组 = 只推送：改动已经在本地提交里，不勾选任何文件时绝不 `add -A`，
+  //    否则会把用户没勾的脏文件一并提交（面板「提交并同步」的空勾选场景）。
   let stageArgs;
-  if (Array.isArray(paths)) {
+  if (Array.isArray(paths) && paths.length === 0) {
+    const dirty = (await g(['status', '--porcelain'])).stdout.trim();
+    if (dirty) {
+      return fail(
+        `还有未提交的改动，但本次没有勾选任何文件；为避免误提交已停止。\n` +
+          dirty.split('\n').slice(0, 8).map((l) => `- \`${l.slice(3)}\``).join('\n') +
+          (dirty.split('\n').length > 8 ? '\n- …' : '') +
+          '\n请重新预览并勾选要提交的文件，或先手工提交后再同步。',
+      );
+    }
+    stageArgs = null; // 无可提交内容，直接走 pull + push
+  } else if (Array.isArray(paths)) {
     const safe = safePaths(hd, paths);
     if (safe.error) return fail(safe.error);
     const scoped = await g(['status', '--porcelain', '--', ...safe.paths]);
@@ -822,7 +855,7 @@ export async function syncAssets(ws, kit, { allowDeletions = false, paths = null
   } else {
     stageArgs = ['add', '-A'];
   }
-  if ((await g(['status', '--porcelain'])).stdout.trim()) {
+  if (stageArgs && (await g(['status', '--porcelain'])).stdout.trim()) {
     await g(stageArgs);
     const msg = `harness: sync ${localStamp()}`;
     const c = await g(['commit', '-m', msg]);

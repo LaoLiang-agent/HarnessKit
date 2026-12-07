@@ -36,15 +36,17 @@ const worktreeRoot = (ws, repo) => path.join(ws, '.worktrees', repo);
 
 /**
  * 归档时如何集成代码（kit.json worktree.integration）：
- *   push  —— 推送任务分支到 origin，合入由人在 forge 上开 MR/PR 完成（默认）
- *   local —— 本地合入基线、不推送（0.2 ~ 0.3 的默认）
- *   off   —— 只归档文档，不动代码（等价 --no-merge）
+ *   push —— 推送任务分支到 origin，合入由人在 forge 上开 MR/PR 完成（默认）
+ *   off  —— 只归档文档，不动代码（等价 --no-merge）
+ *   local 已移除（2026-12-04）：只在本机合并、不推送，合并结果只存在于一台机器上，
+ *   团队看不到、工具也不记得要推。老配置按 push 处理（`/hk-doctor` 会点名）；
+ *   需要一次性本地合入用 `/hk-archive <任务> --merge`。
  * 迁移：显式关过自动收尾（autoClose:false）的老工作区按 off 处理——不替人推送；
  * autoClose:true 不再有约束力，新版本默认 push。
  */
 export function resolveIntegration(kit) {
   const raw = kit?.worktree?.integration;
-  if (raw === 'push' || raw === 'local' || raw === 'off') return raw;
+  if (raw === 'push' || raw === 'off') return raw;
   if (kit?.worktree?.autoClose === false) return 'off';
   return 'push';
 }
@@ -221,6 +223,13 @@ async function isDirty(dir) {
   return r.code !== 0 || r.stdout.trim() !== '';
 }
 
+/** 脏工作树的文件名样本（写进 release/finish 的报错，让人知道该处理什么）。 */
+async function dirtySample(dir, limit = 6) {
+  const r = await runGit(['status', '--porcelain'], { cwd: dir, timeoutMs: 15_000 });
+  if (r.code !== 0) return [];
+  return r.stdout.split('\n').filter(Boolean).map((l) => l.slice(3).trim()).filter(Boolean).slice(0, limit);
+}
+
 /** 本地合入判定。 */
 async function mergedLocally(repoDir, branch, base) {
   const r = await runGit(['branch', '--merged', base, '--list', branch], { cwd: repoDir });
@@ -256,32 +265,6 @@ async function branchAheadCount(repoDir, branch, base) {
 }
 
 /** 归档对账的候选基线：任务创建时基线、当前注册基线、当前分支和常见主线。 */
-function candidateBases(info, source, current) {
-  const seen = new Set();
-  for (const base of [info?.base, source?.branch, current, 'dev', 'test', 'main', 'master']) {
-    if (typeof base === 'string' && base.trim() && base !== 'HEAD') seen.add(base.trim());
-  }
-  return [...seen];
-}
-
-/**
- * 任务分支是否已合入任一候选基线。先查本地（快），再对真正可能是远端的
- * 基线做一次 fetch 复查（合入常发生在 GitLab MR，本地主线可能滞后）。
- * 返回命中的基线名，未合入返回 null。
- */
-async function mergedIntoAny(repoDir, branch, bases) {
-  for (const base of bases) {
-    if (await mergedLocally(repoDir, branch, base)) return base;
-  }
-  // 本地主线可能滞后：一次 fetch 后复查 origin/<base>，避免每个候选基线各 fetch 一次。
-  await runGit(['fetch', 'origin'], { cwd: repoDir, timeoutMs: 30_000 });
-  for (const base of bases) {
-    const target = base.startsWith('origin/') ? base : `origin/${base}`;
-    if (await refExists(repoDir, target) && await mergedLocally(repoDir, branch, target)) return base;
-  }
-  return null;
-}
-
 /**
  * 合入判定（归档释放用）：先看本地基线；未合入则 fetch 远端基线再判一次
  * （iot-harness 的合入发生在 GitLab MR，本地 dev 常滞后——不 fetch 会把
@@ -331,15 +314,18 @@ export function clearDecision(ws, task) {
   writeDecisions(ws, decisions);
 }
 
-/** 主工作树现场详情（决策点报错的信息增强：分支 + git status，帮助人裁决）。 */
-export async function describeMainWorktree(ws, source, { maxLines = 10 } = {}) {
+/** 主工作树现场详情（决策点报错的信息增强：基线 + 分支 + git status，帮助人裁决）。
+ *  base 传判定时实际使用的基线（任务 --base 可能与 kit 基线不同）；不传则回退解析 kit 基线。 */
+export async function describeMainWorktree(ws, source, { maxLines = 10, base } = {}) {
   const repoDir = path.join(ws, source.path);
   if (!fs.existsSync(repoDir) || !(await isGitRepo(repoDir))) return `${source.name}：仓不可用`;
   const branch = await currentBranch(repoDir);
+  const shownBase = base ?? (await resolveBase(repoDir, source)) ?? 'HEAD';
   const st = await runGit(['status', '--short'], { cwd: repoDir });
   const lines = st.code === 0 ? st.stdout.trim().split('\n').filter(Boolean) : [];
   return [
     `${source.name}（\`${repoDir}\`）`,
+    `　基线：\`${shownBase}\``,
     `　当前分支：\`${branch || '(detached)'}\``,
     lines.length === 0 ? '　工作区干净' : `　未提交改动（前 ${Math.min(lines.length, maxLines)} 行/共 ${lines.length}）：\n${lines.slice(0, maxLines).map((l) => `　　${l}`).join('\n')}`,
   ].join('\n');
@@ -857,47 +843,6 @@ async function acquireSlot(ws, repoDir, repoName, task, branch, base, slots) {
   return { placement: name, path: dir, notes };
 }
 
-/** 释放 slot：分支已合入 → 切回基线、删分支、解绑（目录保留）；未合入 → 标 stale。 */
-async function releaseSlot(repoDir, dir, binding, base, slots, repoName, candidates = null) {
-  const branch = binding.branch;
-  if (!fs.existsSync(dir)) { delete slots[repoName][binding.slot]; return { released: true }; }
-  // 未改动仓：任务分支没有独立提交，无需合入；直接切回基线/当前提交并解绑，
-  // 避免“后端任务被前端空分支卡住归档”。有改动时仍走下面的合入判定。
-  const ahead = await branchAheadCount(repoDir, branch, base);
-  if (ahead === 0) {
-    if (await isDirty(dir)) {
-      return { released: false, reason: `slot ${binding.slot} 有未提交改动，请人工处理后再释放` };
-    }
-    const parked = base === 'HEAD' ? 'HEAD' : base;
-    const co = await runGit(['checkout', '--detach', parked], { cwd: dir });
-    if (co.code !== 0) return { released: false, reason: `slot ${binding.slot} 切回 ${parked} 失败：${(co.stderr || '').trim().split('\n')[0]}` };
-    await runGit(['branch', '-d', branch], { cwd: repoDir });
-    delete slots[repoName][binding.slot];
-    return { released: true, matchedBase: base, noChanges: true };
-  }
-  // 合入判定：台账基线（任务创建时指定）与当前 kit 基线任一命中都算已合入——
-  // 人可能在开发期间改基线（如 phm 合入 feat_phm_261022，2026-11-17 真实事故）
-  const targets = [...new Set((candidates && candidates.length ? candidates : [base]).filter(Boolean))];
-  let hit = null;
-  for (const t of targets) {
-    if (await mergedStatus(repoDir, branch, t)) { hit = t; break; }
-  }
-  if (hit) {
-    if (await isDirty(dir)) {
-      return { released: false, reason: `slot ${binding.slot} 有未提交改动，请人工处理后再释放` };
-    }
-    // 注意：基线分支在主工作树 checkout 着，git 不允许第二个 worktree 再 checkout 它——
-    // 释放用 detached HEAD 停在基线提交上（复用时从 detached 直接拉新分支，零冲突）
-    const co = await runGit(['checkout', '--detach', hit], { cwd: dir });
-    if (co.code !== 0) return { released: false, reason: `slot ${binding.slot} 切回基线失败：${(co.stderr || '').trim().split('\n')[0]}` };
-    await runGit(['branch', '-d', branch], { cwd: repoDir });
-    delete slots[repoName][binding.slot];
-    return { released: true, matchedBase: hit };
-  }
-  slots[repoName][binding.slot] = { ...binding, state: 'stale-unmerged' };
-  return { released: false, reason: `分支 ${branch} 未合入 ${targets.join(' / ')}：slot ${binding.slot} 保留并标记 stale（后续任务不会使用）；人确认合入后重跑 /hk-archive 释放` };
-}
-
 // --------------------------------------------------------------- 主入口
 
 /**
@@ -946,7 +891,7 @@ export async function ensureTaskWorkspaces(ws, kit, task, { branchPrefix = 'feat
     // fetch 失败降级用本地并告警（不阻断）。台账里记的 base 仍是本地分支名。
     const prep = await prepareTaskBase(repoDir, base);
     if (prep.error) {
-      result.refused.push({ source: source.name, reason: prep.error });
+      result.refused.push({ source: source.name, reason: prep.error, base });
       continue;
     }
     const baseRef = prep.ref;
@@ -994,7 +939,7 @@ export async function ensureTaskWorkspaces(ws, kit, task, { branchPrefix = 'feat
     if (canAdoptSelectedBase && !mainOnAcceptedBranch) {
       const co = await checkoutTaskBranch(repoDir, branch, baseRef);
       if (co.error) {
-        result.refused.push({ source: source.name, reason: co.error });
+        result.refused.push({ source: source.name, reason: co.error, base });
         continue;
       }
       result.notes.push(`${source.name}：主工作树已从 \`${main.branch}\` 切到任务分支 \`${branch}\`（基点 \`${prep.ref}\`）`);
@@ -1008,7 +953,7 @@ export async function ensureTaskWorkspaces(ws, kit, task, { branchPrefix = 'feat
       if (selectedBase && main.branch !== branch) {
         const co = await checkoutTaskBranch(repoDir, branch, baseRef);
         if (co.error) {
-          result.refused.push({ source: source.name, reason: co.error });
+          result.refused.push({ source: source.name, reason: co.error, base });
           continue;
         }
         switched = true;
@@ -1042,6 +987,7 @@ export async function ensureTaskWorkspaces(ws, kit, task, { branchPrefix = 'feat
         const dirtyOnBase = main.branch === base;
         result.refused.push({
           source: source.name,
+          base,
           reason: dirtyOnBase
             ? '主工作树基线上有未提交改动（可能是手工修改）：请先提交/暂存/丢弃后重跑（主工作树模式）；或确认要在隔离 slot 开发：重跑时加 `--slot`'
             : `${main.reason}，且非本工作区台账任务（可能是手工操作残留）：请先人工处理；或确认要在隔离 slot 开发：重跑时加 \`--slot\``,
@@ -1053,7 +999,7 @@ export async function ensureTaskWorkspaces(ws, kit, task, { branchPrefix = 'feat
     ledger.slots[source.name] ??= {};
     const acq = await acquireSlot(ws, repoDir, source.name, task, branch, baseRef, ledger.slots);
     if (acq.error) {
-      result.refused.push({ source: source.name, reason: acq.error });
+      result.refused.push({ source: source.name, reason: acq.error, base });
       continue;
     }
     result.notes.push(...(acq.notes ?? []));
@@ -1069,19 +1015,33 @@ export async function ensureTaskWorkspaces(ws, kit, task, { branchPrefix = 'feat
   return result;
 }
 
+/** 释放时切回的目标 ref：台账基线 → 当前 kit 基线（本地或 origin 均认），都没有则 null。 */
+async function releaseBaseRef(repoDir, info, source) {
+  for (const b of [info.base, source?.branch]) {
+    if (!b || b === 'HEAD') continue;
+    if (await refExists(repoDir, b)) return b;
+    if (await refExists(repoDir, `origin/${b}`)) return `origin/${b}`;
+  }
+  return 'HEAD';
+}
+
 /**
  * 释放一个任务台账条目（不写盘，由调用方统一写）。
- * 关键：主工作树不在任务分支时，也要检查任务分支是否已合入候选基线——
- * 人合并后切到 dev/test 是常态，不能因此把台账永久留在“占用”状态。
- * trusted：已确认推送到远端的仓，跳过"是否已合入"判定直接释放（push 模式）。
+ *
+ * 2026-12-04 起：释放 = 解绑（主工作树切回基线 / slot 切回基线并回收登记），
+ * **不再删除本地任务分支**。删分支需要"已合入"判定，而 squash merge 之后祖先
+ * 关系不成立、各团队远端分支策略也不同，把判定绑进收尾只会让提醒永远挂住。
+ * 本地分支保留（懒回收），代价只是 `git branch` 多几条。
+ * 唯一保留台账的情况：工作树有未提交改动（不能替人丢改动）或切回基线失败。
  */
-async function releaseEntry(ws, kit, task, entry, ledger, { trusted = null } = {}) {
+async function releaseEntry(ws, kit, task, entry, ledger, _opts = {}) {
   const out = { released: [], stale: [] };
   const remaining = {};
   for (const [name, info] of Object.entries(entry.repos ?? {})) {
     const source = (kit?.sources ?? []).find((s) => s.name === name);
     const repoDir = source ? path.join(ws, source.path) : null;
-    const pushed = trusted?.has(name) === true;
+    const base = info.base && info.base !== 'HEAD' ? info.base : (source?.branch ?? 'HEAD');
+
     if (info.placement === 'main') {
       if (!info.branch) {
         out.released.push({ source: name, placement: 'main', note: '无 git 分支记录，释放台账' });
@@ -1092,127 +1052,67 @@ async function releaseEntry(ws, kit, task, entry, ledger, { trusted = null } = {
         continue;
       }
       const cur = await currentBranch(repoDir);
-      if (!(await localBranchExists(repoDir, info.branch))) {
-        out.released.push({ source: name, placement: 'main', note: `任务分支 ${info.branch} 已不存在，释放台账` });
+      if (cur !== info.branch) {
+        out.released.push({ source: name, placement: 'main', note: `主工作树当前在 ${cur || '(detached)'}；已解绑（本地任务分支 ${info.branch} 保留）` });
         continue;
       }
-      if (pushed) {
-        // 内容已在远端：本地分支不会被 -d 认作"已合入"，按已集成释放并强删本地分支。
-        const base = info.base && info.base !== 'HEAD' ? info.base : (source?.branch ?? cur ?? 'dev');
-        if (cur === info.branch) {
-          if (await isDirty(repoDir)) {
-            out.stale.push({ source: name, reason: `任务分支 ${info.branch} 已推送，但主工作树有未提交改动，未切回 ${base}（处理后再跑 /hk-archive）` });
-            remaining[name] = info;
-            continue;
-          }
-          const co = await checkoutBaseBranch(repoDir, base);
-          if (co.code !== 0) {
-            out.stale.push({ source: name, reason: `主工作树切回基线失败：${(co.stderr || '').trim().split('\n')[0]}` });
-            remaining[name] = info;
-            continue;
-          }
-        }
-        const del = await runGit(['branch', '-D', info.branch], { cwd: repoDir });
-        out.released.push({
-          source: name,
-          placement: 'main',
-          note: del.code === 0
-            ? `已推送；本地任务分支已删除，主工作树在 ${cur === info.branch ? base : cur || '(detached)'}`
-            : `已推送；本地任务分支删除失败，可手工 \`git branch -D ${info.branch}\``,
-        });
-        continue;
-      }
-      const bases = candidateBases(info, source, cur).filter((b) => b !== info.branch);
-      const mergedBase = await mergedIntoAny(repoDir, info.branch, bases);
-      if (!mergedBase) {
-        out.stale.push({
-          source: name,
-          reason: cur === info.branch
-            ? `分支 ${info.branch} 未合入 ${info.base ?? '候选基线'}：主工作树保持占用（保护性），人确认合入后重跑 /hk-archive 释放`
-            : `主工作树当前在 ${cur || '(detached)'}，任务分支 ${info.branch} 未合入候选基线：台账保留，合入后重跑 /hk-archive 释放`,
-        });
+      if (await isDirty(repoDir)) {
+        const files = await dirtySample(repoDir);
+        out.stale.push({ source: name, reason: `主工作树有未提交改动${files.length ? `（${files.join('、')}）` : ''}，未切回 ${base}（提交/暂存后重试收尾；任务分支 ${info.branch} 保留）` });
         remaining[name] = info;
         continue;
       }
-      if (cur === info.branch) {
-        if (await isDirty(repoDir)) {
-          out.stale.push({ source: name, reason: `主工作树分支 ${info.branch} 已合入但有未提交改动，未切回基线（请人工处理）` });
-          remaining[name] = info;
-          continue;
-        }
-        const co = await checkoutBaseBranch(repoDir, mergedBase);
-        if (co.code !== 0) {
-          out.stale.push({ source: name, reason: `主工作树切回基线失败：${(co.stderr || '').trim().split('\n')[0]}` });
-          remaining[name] = info;
-          continue;
-        }
-        await runGit(['branch', '-d', info.branch], { cwd: repoDir });
-        out.released.push({ source: name, placement: 'main', note: `主工作树已切回 ${mergedBase} 并删已合入分支` });
-      } else {
-        // 当前在别的分支：不改用户当前分支，但已确认合入的任务分支可以安全删除（-d 会拒绝未合入）。
-        const del = await runGit(['branch', '-d', info.branch], { cwd: repoDir });
-        out.released.push({
-          source: name,
-          placement: 'main',
-          note: del.code === 0
-            ? `主工作树当前在 ${cur || '(detached)'}；任务分支已合入 ${mergedBase}，已删除任务分支`
-            : `主工作树当前在 ${cur || '(detached)'}；任务分支已合入 ${mergedBase}，但分支仍被其他工作树使用，保留`,
-        });
+      const baseRef = await releaseBaseRef(repoDir, info, source);
+      if (baseRef === 'HEAD') {
+        out.stale.push({ source: name, reason: `找不到可切回的基线分支（台账基线 ${info.base ?? '-'} / kit 基线 ${source?.branch ?? '-'} 都不存在）` });
+        remaining[name] = info;
+        continue;
       }
+      const co = await checkoutBaseBranch(repoDir, baseRef);
+      if (co.code !== 0) {
+        out.stale.push({ source: name, reason: `主工作树切回 ${base} 失败：${(co.stderr || '').trim().split('\n')[0]}` });
+        remaining[name] = info;
+        continue;
+      }
+      out.released.push({ source: name, placement: 'main', note: `主工作树已切回 ${base}（本地任务分支 ${info.branch} 保留）` });
       continue;
     }
 
+    // slot：目录在则切回基线后回收登记；目录不在则直接解绑。
     const dir = path.join(worktreeRoot(ws, name), info.placement);
-    ledger.slots[name] ??= {};
     if (!repoDir || !fs.existsSync(repoDir) || !(await isGitRepo(repoDir))) {
-      ledger.slots[name][info.placement] = { task, branch: info.branch, since: entry.assignedAt, state: 'stale-unmerged', slot: info.placement };
-      out.stale.push({ source: name, reason: '仓不可用，slot 标记 stale' });
-      remaining[name] = info;
+      ledger.slots[name] ??= {};
+      delete ledger.slots[name][info.placement];
+      out.released.push({ source: name, placement: info.placement, note: '仓不可用，释放台账' });
       continue;
     }
-    // 候选基线：台账记录的创建时基线 + 当前 kit 基线 + 当前 checkout 分支
-    // （base=HEAD 时合入目标可能回退到当前分支；人可能中途改基线，见 2026-11-17 phm 事故）
-    const kitBase = source?.branch ?? null;
-    const cur = await currentBranch(repoDir);
-    if (pushed) {
-      // 已推送：不要求"已合入基线"，slot 切回基线提交、强删本地任务分支（远端保留）。
-      if (!fs.existsSync(dir)) { delete ledger.slots[name][info.placement]; out.released.push({ source: name, placement: info.placement, note: 'slot 目录已不存在，释放台账' }); continue; }
+    ledger.slots[name] ??= {};
+    if (fs.existsSync(dir)) {
       if (await isDirty(dir)) {
+        const files = await dirtySample(dir);
         ledger.slots[name][info.placement] = { task, branch: info.branch, since: entry.assignedAt, state: 'stale-unmerged', slot: info.placement };
-        out.stale.push({ source: name, reason: `slot ${info.placement} 已推送但有未提交改动，先人工处理（提交/丢弃）后重跑 /hk-archive 释放` });
+        out.stale.push({ source: name, reason: `slot ${info.placement} 有未提交改动${files.length ? `（${files.join('、')}）` : ''}，先提交/丢弃后重试收尾` });
         remaining[name] = info;
         continue;
       }
-      const parked = info.base && info.base !== 'HEAD' ? info.base : (kitBase ?? 'HEAD');
-      const co = await runGit(['checkout', '--detach', parked], { cwd: dir });
+      const baseRef = await releaseBaseRef(repoDir, info, source);
+      const co = await runGit(['checkout', '--detach', baseRef], { cwd: dir });
       if (co.code !== 0) {
         ledger.slots[name][info.placement] = { task, branch: info.branch, since: entry.assignedAt, state: 'stale-unmerged', slot: info.placement };
         out.stale.push({ source: name, reason: `slot ${info.placement} 切回基线失败：${(co.stderr || '').trim().split('\n')[0]}` });
         remaining[name] = info;
         continue;
       }
-      await runGit(['branch', '-D', info.branch], { cwd: repoDir });
-      delete ledger.slots[name][info.placement];
-      out.released.push({ source: name, placement: info.placement, note: '已推送；slot 切回基线并释放（本地任务分支已删除，远端保留）' });
-      continue;
     }
-    const candidates = candidateBases(info, source, cur).filter((b) => b !== info.branch);
-    const r = await releaseSlot(repoDir, dir, { slot: info.placement, task, branch: info.branch }, info.base, ledger.slots, name, candidates.length ? candidates : [info.base, kitBase].filter(Boolean));
-    if (r.released) {
-      const via = r.matchedBase && r.matchedBase !== info.base ? `（按当前基线 ${r.matchedBase} 判定已合入）` : '';
-      out.released.push({ source: name, placement: info.placement, note: `slot 已切回基线并释放（目录保留复用）${via}` });
-    } else {
-      out.stale.push({ source: name, reason: r.reason });
-      remaining[name] = info;
-    }
+    delete ledger.slots[name][info.placement];
+    out.released.push({ source: name, placement: info.placement, note: 'slot 已切回基线并释放（本地任务分支保留）' });
   }
   return { ...out, remaining };
 }
 
 /**
- * 归档释放：main 不在任务分支时也检查合入；slot 已合入 → 切回基线释放；
- * 未合入 → stale 标记保留。返回 { released, stale: [{source, reason}], missing }。
- * opts.trusted：已经推送到远端的仓名集合（push 模式），跳过合入判定直接释放。
+ * 归档释放：解绑主工作树/槽位并回收登记，**不删除本地任务分支**、不做合入判定。
+ * 返回 { released, stale: [{source, reason}], missing }；只有工作树脏/切基线失败才 stale。
  */
 export async function releaseTaskWorkspaces(ws, kit, task, opts = {}) {
   const ledger = readWorkspaces(ws);
@@ -1229,20 +1129,20 @@ export async function releaseTaskWorkspaces(ws, kit, task, opts = {}) {
  * 已归档任务的工作区台账对账（幂等，可反复执行）。
  *
  * 台账是缓存、git 是事实源：任务文档已进入 `_archive` 且活目录不存在时，
- * 若任务分支已合入（本地或 origin）或分支已删除，就释放台账；未合入则保留
- * 并标记 stale，等下一次命令/归档再对账。这样合并在归档之后发生也不会留下
- * 永久占用。
+ * 解绑台账（切回基线，**保留本地任务分支**）；工作树脏/切基线失败则标记 stale 等人处理。
+ * 有收尾记录的任务由调用方通过 `skipTasks` 跳过——解绑只归 `--finish`。
  *
- * 返回 { tasks, released, stale }。只改本机 worktrees.json：不合并代码、不推送；
- * 当前不在任务分支时不切换分支、不删分支；任务分支被检出时按既有释放逻辑切回基线。
+ * 返回 { tasks, released, stale }。只改本机 worktrees.json：不合并代码、不推送、不删分支。
  */
-export async function reconcileArchivedWorktrees(ws, kit) {
+export async function reconcileArchivedWorktrees(ws, kit, { skipTasks = null } = {}) {
   const ledger = readWorkspaces(ws);
   const deliverables = path.join(harnessDir(ws), 'deliverables');
   const archiveRoot = path.join(deliverables, '_archive');
   const out = { tasks: [], released: [], stale: [] };
   let changed = false;
   for (const [task, entry] of Object.entries(ledger.tasks ?? {})) {
+    // 收尾记录还在 = 解绑归 --finish；这里跳过，保证只有 finish 一个释放入口。
+    if (skipTasks?.has(task)) continue;
     // 活目录还在：任务可能已重开，不能按“已归档”清理。
     if (fs.existsSync(path.join(deliverables, task))) continue;
     // 没有归档记录：可能是手工删除，保留台账让人判断，不静默清理。

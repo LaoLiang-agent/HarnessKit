@@ -235,6 +235,49 @@ section('hk-fix 参考材料与 hk-new 一致');
   ok('fix 材料缺失 → FAIL 且不残留目录', bad.kind === 'error' && !fs.existsSync(path.join(ws, '.harness/deliverables/fix-bad')));
 }
 
+// ---------------------------------------------------------------- hk-fix --base 与工作区分配
+section('hk-fix 显式基线参与本次工作区分配');
+{
+  const ws = mkws();
+  cleanups.push(ws);
+  const repo = path.join(ws, 'services/backend');
+  fs.mkdirSync(repo, { recursive: true });
+  git('init -b dev', repo);
+  fake(ws, 'services/backend/app.txt', 'v1');
+  git('add .', repo);
+  git('commit -m init', repo);
+  await run('hk-init', '', ws);
+  await setMember(ws);
+  // 主树停在普通分支 test：既不是 kit 基线 dev，也不是 feat/fix/harness-* 任务分支
+  git('checkout -b test', repo);
+  const blocked = await run('hk-fix', 'fix-base-block 描述', ws);
+  ok('无 --base 时普通分支主树 → 人工裁决', blocked.kind === 'error' && blocked.code === 'workspace-foreign');
+  ok('裁决文案改为「不自动开工」', blocked.text.includes('不自动开工') && !blocked.text.includes('不开发工'));
+  ok('主树现场补充基线与当前分支', blocked.text.includes('基线：`dev`') && blocked.text.includes('当前分支：`test`'));
+  ok('裁决后任务目录回滚（重跑不撞已存在目录）', !fs.existsSync(path.join(ws, '.harness/deliverables/fix-base-block')));
+  ok('选项行可直接重跑', blocked.options?.[0]?.line === '/hk-fix fix-base-block --slot');
+  const retried = await run('hk-fix', 'fix-base-block 描述 --slot', ws);
+  ok('裁决后按 --slot 重跑成功', retried.kind === 'success' && retried.text.includes('slot-1'));
+  // 旧版本遗留现场：目录与决策都在（本次改动前卡住的任务）→ 重跑自动清脚手架
+  fake(ws, '.harness/deliverables/fix-base-legacy/bugfix.md', '# Bugfix：fix-base-legacy\n');
+  const { recordDecision } = await import(path.join(bundleRoot, 'kernel/worktree.js'));
+  recordDecision(ws, 'fix-base-legacy', { code: 'workspace-foreign', text: 'x', options: [] });
+  const legacy = await run('hk-fix', 'fix-base-legacy 描述 --slot', ws);
+  ok('旧遗留现场：重跑自动清脚手架并成功', legacy.kind === 'success');
+  // 显式 --base：先落盘基线再分配，本次就生效（不再裁决，主树切到任务分支）
+  const adopted = await run('hk-fix', 'fix-base-adopt 描述 --base backend:test', ws);
+  ok('--base 首次运行即参与分配', adopted.kind === 'success');
+  ok('主树切到 fix 任务分支', git('branch --show-current', repo).trim() === 'fix/harness-fix-base-adopt');
+  ok('分配摘要标注 test 基点', adopted.text.includes('`fix/harness-fix-base-adopt` ← `test`'));
+  ok('分析基线一并落盘', (() => {
+    const spec = JSON.parse(fs.readFileSync(path.join(ws, '.harness/deliverables/fix-base-adopt/analysis-base.json'), 'utf8'));
+    return spec.backend === 'test';
+  })());
+  const { describeMainWorktree } = await import(path.join(bundleRoot, 'kernel/worktree.js'));
+  const detail = await describeMainWorktree(ws, { name: 'backend', path: 'services/backend' }, { base: 'test' });
+  ok('现场详情按判定基线展示（--base 与 kit 不同时）', detail.includes('基线：`test`'));
+}
+
 // ---------------------------------------------------------------- hk-archive
 section('成员名门禁与分片写入');
 {
@@ -315,13 +358,15 @@ section('hk-archive 归档与预检');
   fs.appendFileSync(path.join(ws, '.harness/deliverables/t1/bugfix.md'), '\n\n裁决：轻量\n');
   const done = await run('hk-archive', 't1', ws);
   ok('有裁决 → 归档成功', done.kind === 'success');
+  ok('fix 归档即留收尾信号（引擎随即 --finish）', fs.existsSync(path.join(ws, '.harness/local/finish-ready/t1')));
   ok('_archive 追加 + rounds.md + 活目录清空',
     fs.existsSync(path.join(ws, '.harness/deliverables/_archive/t1/bugfix.md')) &&
     fs.readFileSync(path.join(ws, '.harness/deliverables/_archive/t1/rounds.md'), 'utf8').includes('| R0 |') &&
     !fs.existsSync(path.join(ws, '.harness/deliverables/t1')));
   ok('归档后看板续接提示更新为已归档', /^\| t1 \| DONE \|.*已归档 R0/m.test(fs.readFileSync(path.join(ws, '.harness/tasks/tester/board.md'), 'utf8')));
-  const finalized = await run('hk-archive', 't1 --finalize', ws);
-  ok('归档收尾可确认并清除本机状态', finalized.kind === 'success' && finalized.text.includes('归档收尾已确认'));
+  const finalized = await run('hk-archive', 't1 --finish', ws);
+  ok('归档收尾可一次完成并清除本机状态', finalized.kind === 'success' && finalized.text.includes('归档收尾完成'));
+  ok('finish 清掉 finish-ready 信号', !fs.existsSync(path.join(ws, '.harness/local/finish-ready/t1')));
   // 归档命令自己的会话是最后采集点：即使任务创建/归档前没有绑定，也要写真实 token，而不是 0 stub。
   await run('hk-fix', 't-metrics 统计采集', ws);
   fs.appendFileSync(path.join(ws, '.harness/deliverables/t-metrics/bugfix.md'), '\n\n裁决：轻量\n');
@@ -1154,49 +1199,43 @@ section('池化工作区（主树优先 + slot 池）');
   ok('冲突前置检测：C 检出 B 的改动文件', c.overlaps.some((o) => o.task === 'task-b' && o.files.includes('app.txt')));
   ok('notice 含 slot 红线与重叠警告', renderWorkspaceNotice(c, 'task-c').includes('slot-2') && renderWorkspaceNotice(c, 'task-c').includes('task-b'));
 
-  // 场景4：B 归档未合入 → stale；合入后释放（切回基线、目录保留、解绑）
+  // 场景4：B 归档（未合入但树干净）→ 解绑台账、本地分支保留
   const relB1 = await releaseTaskWorkspaces(ws, kit, 'task-b');
-  ok('未合入 → slot-1 标 stale 保留', relB1.stale.some((s) => s.reason.includes('未合入')) && fs.existsSync(slotDir(1)) && readWorkspaces(ws).slots.backend['slot-1'].state === 'stale-unmerged');
+  ok('未合入也解绑：slot-1 释放、本地分支保留', relB1.released.some((r) => r.placement === 'slot-1')
+    && !readWorkspaces(ws).slots.backend['slot-1']
+    && git('branch --list feat/harness-task-b', repo).includes('feat/harness-task-b'));
   const d = await ensureTaskWorkspaces(ws, kit, 'task-d');
-  ok('stale slot 不被新任务占用（D 落 slot-3）', d.assigned[0].placement === 'slot-3');
-  git('merge feat/harness-task-b', repo);
-  const relB2 = await releaseTaskWorkspaces(ws, kit, 'task-b');
-  const parkedAtBase = git('rev-parse HEAD', slotDir(1)).trim() === git('rev-parse dev', repo).trim();
-  ok('合入后释放：slot 停在基线提交（detached，目录保留、解绑）', relB2.released.some((r) => r.placement === 'slot-1') && fs.existsSync(slotDir(1)) && parkedAtBase && !readWorkspaces(ws).slots.backend['slot-1']);
+  ok('释放后的 slot-1 可复用（D 落 slot-1）', d.assigned[0].placement === 'slot-1');
 
-  // 场景5：新任务 E → 复用空闲 slot-1（不新建）
-  const e = await ensureTaskWorkspaces(ws, kit, 'task-e');
-  ok('空闲 slot 复用（E 落 slot-1，不建 slot-4）', e.assigned.some((w) => w.placement === 'slot-1') && !fs.existsSync(slotDir(4)));
-
-  // 场景6a：主树任务 A 未合入 → 保护性保留占用
+  // 场景5：主工作树任务（未合入但树干净）→ 切回基线、解绑、分支保留
   git('checkout -b feat/harness-task-a', repo);
   fake(ws, 'services/backend/feat-a.txt', 'a-work');
   git('add .', repo);
   git('commit -m a-work', repo);
   const relA1 = await releaseTaskWorkspaces(ws, kit, 'task-a');
-  ok('主树任务未合入 → 保护性保留占用', relA1.stale.some((s) => s.reason.includes('主工作树保持占用')) && !!readWorkspaces(ws).tasks['task-a']);
+  ok('主工作树任务未合入也解绑（切回基线、分支保留）',
+    relA1.released.some((r) => r.placement === 'main') && currentBranchOf(repo) === 'dev'
+    && !readWorkspaces(ws).tasks['task-a']
+    && git('branch --list feat/harness-task-a', repo).includes('feat/harness-task-a'));
 
-  // 场景7：脏 slot 跳过并提示（不阻塞任务）
-  fake(ws, '.worktrees/backend/slot-1/e-work.txt', 'e-work');
-  git('add .', slotDir(1));
-  git('commit -m e-work', slotDir(1));
-  git('checkout dev', repo);
-  git('merge feat/harness-task-e', repo);
-  const relE = await releaseTaskWorkspaces(ws, kit, 'task-e');
-  ok('E 合入 → slot-1 释放', relE.released.some((r) => r.placement === 'slot-1') && !readWorkspaces(ws).slots.backend['slot-1']);
+  // 场景6：脏 slot 不替人丢改动 → 保留并标 stale；清理后释放
   fake(ws, '.worktrees/backend/slot-1/junk.txt', 'leftover');
-  const f = await ensureTaskWorkspaces(ws, kit, 'task-f');
-  ok('脏 slot 跳过并提示（不阻塞，F 落新 slot）', f.notes.some((n) => n.includes('未提交改动')) && f.assigned.length > 0 && f.assigned[0].placement !== 'slot-1');
+  const relD1 = await releaseTaskWorkspaces(ws, kit, 'task-d');
+  ok('脏 slot → 保留台账并标 stale', relD1.stale.some((s) => s.reason.includes('未提交改动')) && !!readWorkspaces(ws).slots.backend['slot-1']);
+  fs.rmSync(path.join(slotDir(1), 'junk.txt'));
+  const relD2 = await releaseTaskWorkspaces(ws, kit, 'task-d');
+  ok('清理脏改动后释放 slot-1，分支保留', relD2.released.some((r) => r.placement === 'slot-1')
+    && !readWorkspaces(ws).slots.backend['slot-1']
+    && git('branch --list feat/harness-task-d', repo).includes('feat/harness-task-d'));
 
-  // 场景8：主树未知占用（非台账任务的开发分支 checkout 着）→ 拒绝
-  await clearTaskWorkspaces(ws, kit, 'task-a');
+  // 场景7：主树未知占用（非台账任务的开发分支 checkout 着）→ 拒绝
   git('checkout -b random-branch', repo);
   const h = await ensureTaskWorkspaces(ws, kit, 'task-h');
   ok('主树未知占用 → 拒绝给人工指引', h.refused.some((r) => r.reason.includes('非本工作区台账任务')));
   git('checkout dev', repo);
   git('branch -D random-branch', repo);
 
-  // 场景9：主树任务合入后释放 → 切回基线、删分支、台账清
+  // 场景8：主树任务（已合入）→ 同样解绑、分支保留；不再删分支
   const m = await ensureTaskWorkspaces(ws, kit, 'task-m');
   ok('主树空闲 → M 回主工作树', m.assigned[0].placement === 'main');
   git('checkout -b feat/harness-task-m', repo);
@@ -1207,63 +1246,32 @@ section('池化工作区（主树优先 + slot 池）');
   git('merge feat/harness-task-m', repo);
   git('checkout feat/harness-task-m', repo);
   const relM = await releaseTaskWorkspaces(ws, kit, 'task-m');
-  ok('主树任务合入后释放：切回基线并删分支', relM.released.some((r) => r.placement === 'main') && currentBranchOf(repo) === 'dev' && !git('branch --list feat/harness-task-m', repo).includes('feat/harness-task-m') && !readWorkspaces(ws).tasks['task-m']);
+  ok('主树任务释放：切回基线，本地分支保留',
+    relM.released.some((r) => r.placement === 'main') && currentBranchOf(repo) === 'dev'
+    && git('branch --list feat/harness-task-m', repo).includes('feat/harness-task-m')
+    && !readWorkspaces(ws).tasks['task-m']);
 
-  // 场景9b：归档时未合入、之后才合并并切到 test → 对账释放台账
+  // 场景9：对账：归档任务的主树脏 → 保留；清理后解绑（不看是否合入）
   git('checkout dev', repo);
   await ensureTaskWorkspaces(ws, kit, 'task-r');
   git('checkout -b feat/harness-task-r', repo);
   fake(ws, 'services/backend/r-work.txt', 'r-work');
   git('add .', repo);
   git('commit -m r-work', repo);
-  const relR1 = await releaseTaskWorkspaces(ws, kit, 'task-r');
-  ok('归档时未合入 → 主树台账保留', relR1.stale.some((s) => s.reason.includes('主工作树保持占用')) && !!readWorkspaces(ws).tasks['task-r']);
   fs.mkdirSync(path.join(ws, '.harness/deliverables/_archive/task-r'), { recursive: true });
-  git('checkout dev', repo);
-  git('merge feat/harness-task-r', repo);
-  git('checkout -b test dev', repo);
-  const recR = await reconcileArchivedWorktrees(ws, kit);
-  ok('归档后合入并切 test → 对账释放台账、不改当前分支', recR.released.some((r) => r.task === 'task-r') && !readWorkspaces(ws).tasks['task-r'] && currentBranchOf(repo) === 'test');
-
-  // 场景9c：归档任务分支一直未合入 → 台账保留；合入后下一次对账释放
-  git('checkout dev', repo);
-  await ensureTaskWorkspaces(ws, kit, 'task-u');
-  git('checkout -b feat/harness-task-u', repo);
-  fake(ws, 'services/backend/u-work.txt', 'u-work');
-  git('add .', repo);
-  git('commit -m u-work', repo);
-  await releaseTaskWorkspaces(ws, kit, 'task-u');
-  git('checkout dev', repo);
-  fs.mkdirSync(path.join(ws, '.harness/deliverables/_archive/task-u'), { recursive: true });
-  const recU1 = await reconcileArchivedWorktrees(ws, kit);
-  ok('归档后仍未合入 → 台账保留并标 stale', recU1.stale.some((r) => r.task === 'task-u') && !!readWorkspaces(ws).tasks['task-u']);
-  git('merge feat/harness-task-u', repo);
-  const recU2 = await reconcileArchivedWorktrees(ws, kit);
-  ok('合入后对账 → 释放台账', recU2.released.some((r) => r.task === 'task-u') && !readWorkspaces(ws).tasks['task-u']);
-
-  // 场景9d：任务分支已合入但主树脏 → 不释放，避免把未提交改动切走
-  git('checkout dev', repo);
-  await ensureTaskWorkspaces(ws, kit, 'task-dirty');
-  git('checkout -b feat/harness-task-dirty', repo);
-  fake(ws, 'services/backend/dirty-work.txt', 'dirty-work');
-  git('add .', repo);
-  git('commit -m dirty-work', repo);
-  git('checkout dev', repo);
-  git('merge feat/harness-task-dirty', repo);
-  git('checkout feat/harness-task-dirty', repo);
   fake(ws, 'services/backend/uncommitted.txt', 'keep-me');
-  fs.mkdirSync(path.join(ws, '.harness/deliverables/_archive/task-dirty'), { recursive: true });
-  const recD = await reconcileArchivedWorktrees(ws, kit);
-  ok('已合入但主树脏 → 保留台账并标 stale', recD.stale.some((r) => r.task === 'task-dirty' && r.reason.includes('未提交改动')) && !!readWorkspaces(ws).tasks['task-dirty']);
-  fs.unlinkSync(path.join(repo, 'uncommitted.txt'));
-  git('checkout dev', repo);
-  const recD2 = await reconcileArchivedWorktrees(ws, kit);
-  ok('清理脏改动后对账 → 释放', recD2.released.some((r) => r.task === 'task-dirty') && !readWorkspaces(ws).tasks['task-dirty']);
+  const recR1 = await reconcileArchivedWorktrees(ws, kit);
+  ok('归档任务主树脏 → 对账保留台账', recR1.stale.some((r) => r.task === 'task-r') && !!readWorkspaces(ws).tasks['task-r']);
+  fs.rmSync(path.join(repo, 'uncommitted.txt'));
+  const recR2 = await reconcileArchivedWorktrees(ws, kit);
+  ok('清理后对账解绑（未合入也解绑、分支保留）', recR2.released.some((r) => r.task === 'task-r')
+    && !readWorkspaces(ws).tasks['task-r']
+    && git('branch --list feat/harness-task-r', repo).includes('feat/harness-task-r'));
 
   // 场景10：clearTaskWorkspaces 清残留（不阻塞）
   ok('clearTaskWorkspaces 幂等（无绑定）', (await clearTaskWorkspaces(ws, kit, 'task-none')).cleared === 0);
-  const clrF = await clearTaskWorkspaces(ws, kit, 'task-f');
-  ok('clearTaskWorkspaces 释放绑定', clrF.cleared >= 1 && !readWorkspaces(ws).tasks['task-f']);
+  const clrC = await clearTaskWorkspaces(ws, kit, 'task-c');
+  ok('clearTaskWorkspaces 释放绑定', clrC.cleared >= 1 && !readWorkspaces(ws).tasks['task-c']);
 
   // 场景11：非 git 仓 → 退回主工作树原模式
   const ws2 = mkws();
@@ -1337,7 +1345,7 @@ section('归档：后端任务不被未改动的前端仓阻断');
     && mg.unchanged.some((u) => u.repo === 'frontend'));
   const rel = await releaseTaskWorkspaces(ws, kit, 'task-p');
   ok('未改动 slot 直接释放（不标 stale）', rel.stale.length === 0 && rel.released.length === 2 && !readWorkspaces(ws).tasks['task-p']);
-  ok('未改动前端任务分支已删除', git('branch --list feat/harness-task-p', frontend).trim() === '');
+  ok('未改动前端任务分支保留（释放不删分支）', git('branch --list feat/harness-task-p', frontend).trim() !== '');
   // 反向：只改前端、后端未改动；前端基线仍是 HEAD（本地无 dev），合入目标回退当前分支 test。
   const q = await ensureTaskWorkspaces(ws, kit, 'task-q', { forceSlot: true });
   const fslot = q.assigned.find((x) => x.source === 'frontend')?.path;
@@ -1763,7 +1771,7 @@ section('台账前在途任务占用：自动 slot + 台账回填');
   git('merge feat/harness-legacy', repo);
   git('checkout feat/harness-legacy', repo);
   const rel = await releaseTaskWorkspaces(ws, kit, 'legacy');
-  ok('回填任务归档 → 主树切回基线、删分支、清台账', rel.released.some((x) => x.placement === 'main') && currentBranchOf(repo) === 'dev' && !git('branch --list feat/harness-legacy', repo).includes('feat/harness-legacy') && !readWorkspaces(ws).tasks['legacy']);
+  ok('回填任务归档 → 主树切回基线、清台账、分支保留', rel.released.some((x) => x.placement === 'main') && currentBranchOf(repo) === 'dev' && git('branch --list feat/harness-legacy', repo).includes('feat/harness-legacy') && !readWorkspaces(ws).tasks['legacy']);
   // 外来分支 → 仍拒绝（决策点保留）
   git('checkout -b some-random-branch', repo);
   const r2 = await ensureTaskWorkspaces(ws, kit, 'another-task');
@@ -1814,7 +1822,7 @@ section('结构化决策点（外来占用 → 可点选项 + 引擎停重试）
   git('commit -m mystery', repo);
   const r = await run('hk-apply', 'dec-task', ws, steered);
   ok('外来分支 → error（DSH 只接受 success/error，不能返回 decision）', r.kind === 'error' && r.code === 'workspace-foreign');
-  ok('决策文本含主树现场（分支+工作区状态）', r.text.includes('foreign-branch') && r.text.includes('工作区干净'));
+  ok('决策文本含主树现场（分支+工作区状态）', r.text.includes('foreign-branch') && r.text.includes('工作区干净') && r.text.includes('不自动开工'));
   ok('错误文本携带可执行选项', r.text.includes('可选操作') && r.text.includes('/hk-apply dec-task --slot'));
   ok('选项含 --slot 重跑行', r.options?.some((o) => o.line === '/hk-apply dec-task --slot'));
   ok('决策点落盘（注意力/引擎可见）', readDecisions(ws)['dec-task']?.code === 'workspace-foreign');
@@ -1823,7 +1831,7 @@ section('结构化决策点（外来占用 → 可点选项 + 引擎停重试）
   ok('决策点入注意力（block+options+jump）', items.some((i) => i.kind === 'workspace-decision' && i.level === 'block' && i.options.length === 2 && i.jump === true));
   // describeMainWorktree 详情
   const detail = await describeMainWorktree(ws, { name: 'backend', path: 'services/backend' });
-  ok('主树现场详情含分支与状态行', detail.includes('foreign-branch'));
+  ok('主树现场详情含基线与分支状态行', detail.includes('foreign-branch') && detail.includes('基线：`dev`'));
   // 裁决后重跑成功 → 决策点清除
   git('checkout dev', repo);
   git('branch -D foreign-branch', repo);
@@ -1831,9 +1839,9 @@ section('结构化决策点（外来占用 → 可点选项 + 引擎停重试）
   ok('裁决后重跑成功并清决策点', r2.kind === 'success' && readDecisions(ws)['dec-task'] === undefined);
 }
 {
-  // 已归档任务的槽位收尾（2026-11-17）：文档已归档、活目录已清，但 slot 因分支未合入保留——
-  // 注意力条提示「MR 合入后重跑 /hk-archive 释放槽位」，重跑必须能走"只释放工作区"的收尾模式
+  // 收尾链：归档只归档文档；工作树由 --finish 统一解绑，本地任务分支保留（2026-12-04）
   const { ensureTaskWorkspaces, readWorkspaces } = await import(path.join(bundleRoot, 'kernel/worktree.js'));
+  const { readTaskArchiveFinalize } = await import(path.join(bundleRoot, 'kernel/archive-finalize.js'));
   const ws = mkws();
   cleanups.push(ws);
   const repo = path.join(ws, 'services/backend');
@@ -1843,29 +1851,64 @@ section('结构化决策点（外来占用 → 可点选项 + 引擎停重试）
   git('add .', repo);
   git('commit -m init', repo);
   await run('hk-init', '', ws);
-  // 造两个任务：A 占主树 → B 落 slot-1（模拟 phm 场景）；只归档 B 的文档（stale 槽位保留）
+  // 造两个任务：A 占主树 → B 落 slot-1（模拟 phm 场景）
   const kit = JSON.parse(fs.readFileSync(path.join(ws, '.harness/kit.json'), 'utf8'));
   kit.worktree = { autoClose: false };
   fs.writeFileSync(path.join(ws, '.harness/kit.json'), JSON.stringify(kit, null, 2) + '\n');
   await ensureTaskWorkspaces(ws, kit, 'task-a');
   await ensureTaskWorkspaces(ws, kit, 'task-b');
   ok('前置：B 落 slot-1', readWorkspaces(ws).tasks['task-b']?.repos?.backend?.placement === 'slot-1');
-  // slot 分支上先有未合入的提交（真实场景：分支已开发完、MR 未合）
   fake(ws, '.worktrees/backend/slot-1/work.txt', 'b-work');
   git('add .', path.join(ws, '.worktrees/backend/slot-1'));
   git('commit -m b-work', path.join(ws, '.worktrees/backend/slot-1'));
   fake(ws, '.harness/deliverables/task-b/proposal.md', '# p\n\n审批 1：通过\n');
   fake(ws, '.harness/deliverables/task-b/test-report.md', '# t\n\n## 结论\nPASS\n');
   const arch1 = await run('hk-archive', 'task-b', ws);
-  ok('归档后槽位未合入 → stale 保留', arch1.kind === 'success' && !!readWorkspaces(ws).tasks['task-b']);
+  ok('归档后工作树仍绑定（收尾等 --finish）', arch1.kind === 'success' && !!readWorkspaces(ws).tasks['task-b'] && arch1.text.includes('--finish'));
   ok('活目录已清（文档归档完成）', !fs.existsSync(path.join(ws, '.harness/deliverables/task-b')));
-  // 重跑 = 收尾模式：分支未合入 → 报错提示，不因"活目录不存在"崩
   const again1 = await run('hk-archive', 'task-b', ws);
-  ok('已归档任务重跑 → 收尾模式（未合入给提示）', again1.kind === 'error' && again1.text.includes('已归档') && again1.text.includes('未合入'));
-  // MR 合入后重跑 → 释放 slot，台账清空
-  git('merge feat/harness-task-b', repo);
-  const again2 = await run('hk-archive', 'task-b', ws);
-  ok('合入后重跑 → 槽位释放并清台账', again2.kind === 'success' && again2.text.includes('已收尾') && !readWorkspaces(ws).tasks['task-b']);
+  ok('重跑归档 → 指向 --finish，不再"再归档一次"', again1.kind === 'error' && again1.text.includes('--finish'));
+  const fin = await run('hk-archive', 'task-b --finish', ws);
+  ok('--finish：解绑槽位、清收尾记录、本地分支保留', fin.kind === 'success'
+    && !readWorkspaces(ws).tasks['task-b']
+    && git('branch --list feat/harness-task-b', repo).includes('feat/harness-task-b')
+    && !readTaskArchiveFinalize(ws, 'task-b'));
+}
+{
+  // --finish 的唯一阻塞态：工作树有未提交改动；清理后重跑成功（分支保留）
+  const { ensureTaskWorkspaces, readWorkspaces } = await import(path.join(bundleRoot, 'kernel/worktree.js'));
+  const { readTaskArchiveFinalize } = await import(path.join(bundleRoot, 'kernel/archive-finalize.js'));
+  const ws = mkws();
+  cleanups.push(ws);
+  const repo = path.join(ws, 'services/backend');
+  fs.mkdirSync(repo, { recursive: true });
+  git('init -b dev', repo);
+  fake(ws, 'services/backend/app.txt', 'v1');
+  git('add .', repo);
+  git('commit -m init', repo);
+  await run('hk-init', '', ws);
+  const kit = JSON.parse(fs.readFileSync(path.join(ws, '.harness/kit.json'), 'utf8'));
+  kit.worktree = { autoClose: false };
+  fs.writeFileSync(path.join(ws, '.harness/kit.json'), JSON.stringify(kit, null, 2) + '\n');
+  await ensureTaskWorkspaces(ws, kit, 'task-w');
+  git('checkout -b feat/harness-task-w', repo);
+  fake(ws, 'services/backend/w.txt', 'w-work');
+  git('add .', repo);
+  git('commit -m w-work', repo);
+  fake(ws, '.harness/deliverables/task-w/proposal.md', '# p\n\n审批 1：通过\n');
+  fake(ws, '.harness/deliverables/task-w/test-report.md', '# t\n\n## 结论\nPASS\n');
+  const a = await run('hk-archive', 'task-w', ws);
+  ok('归档成功但台账仍未释放（等 finish）', a.kind === 'success' && !!readWorkspaces(ws).tasks['task-w'] && !!readTaskArchiveFinalize(ws, 'task-w'));
+  fake(ws, '.harness/local/finish-ready/task-w', '');
+  fake(ws, 'services/backend/junk.txt', 'keep');
+  const f1 = await run('hk-archive', 'task-w --finish', ws);
+  ok('finish 被脏工作树挡住并点名文件', f1.kind === 'error' && f1.text.includes('未提交改动') && f1.text.includes('junk.txt')
+    && readTaskArchiveFinalize(ws, 'task-w')?.waiting === 'worktree');
+  fs.rmSync(path.join(repo, 'junk.txt'));
+  const f2 = await run('hk-archive', 'task-w --finish', ws);
+  ok('清理后 finish 成功、记录清除、分支保留', f2.kind === 'success' && !readTaskArchiveFinalize(ws, 'task-w')
+    && !readWorkspaces(ws).tasks['task-w'] && git('branch --list feat/harness-task-w', repo).includes('feat/harness-task-w'));
+  ok('finish 清掉 finish-ready 信号（不重复接力）', !fs.existsSync(path.join(ws, '.harness/local/finish-ready/task-w')));
 }
 {
   // 目标基线 = 创建时指定的基线（--base），不是默认基线（2026-11-17）
@@ -1897,12 +1940,9 @@ section('结构化决策点（外来占用 → 可点选项 + 引擎停重试）
   git('add .', wt);
   git('commit -m work', wt);
   const rel1 = await releaseTaskWorkspaces(ws, kit, 'task-r');
-  ok('未合入任何基线 → 保留并提示', rel1.stale.some((s) => s.reason.includes('未合入')) && rel1.released.length === 0);
-  git('checkout release/1.2', repo);
-  git('merge feat/harness-task-r', repo);
-  git('checkout dev', repo);
-  const rel2 = await releaseTaskWorkspaces(ws, kit, 'task-r');
-  ok('合入指定基线 release/1.2 → 正常释放', rel2.released.some((x) => x.placement === 'slot-1') && !readWorkspaces(ws).tasks['task-r']);
+  ok('未合入也解绑：slot 释放、分支保留', rel1.released.some((x) => x.placement === 'slot-1')
+    && !readWorkspaces(ws).tasks['task-r']
+    && git('branch --list feat/harness-task-r', repo).includes('feat/harness-task-r'));
 }
 {
   // 基线中途变更（2026-11-17 phm 事故）：任务按 dev 分配，人把 kit 基线改成新分支且代码已推到那里
@@ -1926,7 +1966,7 @@ section('结构化决策点（外来占用 → 可点选项 + 引擎停重试）
   const kitNew = { sources: [{ name: 'backend', path: 'services/backend', branch: 'feat_phm' }] };
   git('branch feat_phm feat/harness-task-x', repo);
   const rel = await releaseTaskWorkspaces(ws, kitNew, 'task-x');
-  ok('基线中途变更 → 按当前基线判定已合入并释放', rel.released.some((x) => x.source === 'backend' && x.note.includes('feat_phm')) && !readWorkspaces(ws).tasks['task-x']);
+  ok('释放不再做合入判定，基线中途变更也照常解绑', rel.released.some((x) => x.source === 'backend') && !readWorkspaces(ws).tasks['task-x']);
   ok('槽位目录保留（可复用）', fs.existsSync(path.join(ws, '.worktrees/backend/slot-1')));
 }
 {
@@ -1952,15 +1992,12 @@ section('结构化决策点（外来占用 → 可点选项 + 引擎停重试）
   git('commit -m m2', path.join(ws, '.worktrees/backend/slot-1'));
   fake(ws, '.harness/deliverables/task-m2/proposal.md', '# p\n\n审批 1：通过\n');
   fake(ws, '.harness/deliverables/task-m2/test-report.md', '# t\n\n## 结论\nPASS\n');
-  // 不带 --merge：归档成功但槽位保留，给确认指令
-  const a1 = await run('hk-archive', 'task-m2', ws);
-  ok('未确认合入 → 槽位保留并提示 --merge', a1.kind === 'success' && a1.text.includes('--merge') && !!readWorkspaces(ws).tasks['task-m2']);
-  // --merge 确认：本地合入 dev → 释放槽位
-  const a2 = await run('hk-archive', 'task-m2', ws);
-  ok('收尾模式未确认 → 报错并给 --merge 指引', a2.kind === 'error' && a2.text.includes('--merge'));
-  const a3 = await run('hk-archive', 'task-m2 --merge', ws);
-  ok('--merge 本地合入并释放槽位', a3.kind === 'success' && a3.text.includes('已本地合入') && a3.text.includes('未推送') && !readWorkspaces(ws).tasks['task-m2']);
+  // --merge：归档时本地合入基线（不推送）；工作树由 --finish 解绑
+  const a1 = await run('hk-archive', 'task-m2 --merge', ws);
+  ok('--merge 本地合入基线（不推送）', a1.kind === 'success' && a1.text.includes('已本地合入') && a1.text.includes('未推送'));
   ok('目标基线 dev 已含合入内容（本地）', fs.existsSync(path.join(repo, 'feat.txt')));
+  const a2 = await run('hk-archive', 'task-m2 --finish', ws);
+  ok('--finish 收尾：解绑槽位并清记录', a2.kind === 'success' && !readWorkspaces(ws).tasks['task-m2']);
   // 冲突场景：dev 与任务分支改同一文件 → 中止回滚，不污染基线
   const ws2 = mkws();
   cleanups.push(ws2);
@@ -1984,10 +2021,8 @@ section('结构化决策点（外来占用 → 可点选项 + 引擎停重试）
   git('commit -m dev-change', repo2);
   fake(ws2, '.harness/deliverables/task-c2/proposal.md', '# p\n\n审批 1：通过\n');
   fake(ws2, '.harness/deliverables/task-c2/test-report.md', '# t\n\n## 结论\nPASS\n');
-  const c1 = await run('hk-archive', 'task-c2', ws2);
-  ok('前置：归档后槽位保留', !!readWorkspaces(ws2).tasks['task-c2']);
   const c2 = await run('hk-archive', 'task-c2 --merge', ws2);
-  ok('冲突 → 中止回滚并报冲突文件', c2.kind === 'error' && c2.text.includes('same.txt') && (c2.text.includes('归档被') || c2.text.includes('合并冲突')));
+  ok('冲突 → 归档前置失败并报冲突文件', c2.kind === 'error' && c2.text.includes('same.txt') && (c2.text.includes('归档被') || c2.text.includes('合并冲突')));
   const c2abort = await run('hk-archive', 'task-c2 --abort', ws2);
   ok('残留收尾冲突也可中止清理', c2abort.kind === 'success');
   ok('冲突后基线未污染（dev 保持原提交）', git('log --oneline -1', repo2).includes('dev-change') && fs.readFileSync(path.join(repo2, 'same.txt'), 'utf8').trim() === 'from-dev');
@@ -2010,7 +2045,7 @@ section('归档冲突：add/add 建议与手动恢复');
   await run('hk-init', '', ws);
   const kitPath = path.join(ws, '.harness/kit.json');
   const kit = JSON.parse(fs.readFileSync(kitPath, 'utf8'));
-  kit.worktree = { integration: 'local', targetSync: 'off' };
+  kit.worktree = { integration: 'push', targetSync: 'off' };
   fs.writeFileSync(kitPath, JSON.stringify(kit, null, 2) + '\n');
   // 任务分支先从“还没有该文件”的 feat_phm 切出
   git('branch feat_phm', repo);
@@ -2029,16 +2064,19 @@ section('归档冲突：add/add 建议与手动恢复');
   git(`worktree remove "${targetWt}"`, repo);
   fake(ws, '.harness/deliverables/task-r/proposal.md', '# p\n\n审批 1：通过\n');
   fake(ws, '.harness/deliverables/task-r/test-report.md', '# t\n\n## 结论\nPASS\n');
-  const conflict = await run('hk-archive', 'task-r', ws);
+  const conflict = await run('hk-archive', 'task-r --merge', ws);
   const held = readTaskArchiveConflict(ws, 'task-r');
   ok('add/add 冲突被识别并保留现场', conflict.kind === 'error' && !!held);
   ok('基线编译补丁给出保留目标版本建议', conflict.text.includes('建议：保留目标版本'));
   ok('决策提供按建议继续选项', conflict.text.includes('--resolve recommended'));
   const resolved = await run('hk-archive', 'task-r --resolve recommended', ws);
   ok('按建议继续后归档成功', resolved.kind === 'success' && !readTaskArchiveConflict(ws, 'task-r'));
+  const finR = await run('hk-archive', 'task-r --finish', ws);
+  ok('按建议继续后 finish 完成收尾', finR.kind === 'success');
   ok('按建议继续后目标文件仍是目标版本', fs.readFileSync(path.join(repo, 'Type.java'), 'utf8').includes('labelOrCode'));
   ok('按建议继续后目标分支有合并提交', git('log --oneline -1', repo).includes('harness: 合入'));
-  ok('按建议继续后槽位释放', !readWorkspaces(ws).tasks['task-r']);
+  ok('按建议继续后槽位释放、分支保留', !readWorkspaces(ws).tasks['task-r']
+    && git('branch --list feat/harness-task-r', repo).includes('feat/harness-task-r'));
 }
 {
   // --abort 清理现场；--resolve ours 一键保留目标版本并继续
@@ -2055,7 +2093,7 @@ section('归档冲突：add/add 建议与手动恢复');
   await run('hk-init', '', ws);
   const kitPath = path.join(ws, '.harness/kit.json');
   const kit = JSON.parse(fs.readFileSync(kitPath, 'utf8'));
-  kit.worktree = { integration: 'local', targetSync: 'off' };
+  kit.worktree = { integration: 'push', targetSync: 'off' };
   fs.writeFileSync(kitPath, JSON.stringify(kit, null, 2) + '\n');
   await ensureTaskWorkspaces(ws, kit, 'task-o1');
   await ensureTaskWorkspaces(ws, kit, 'task-o2');
@@ -2068,19 +2106,20 @@ section('归档冲突：add/add 建议与手动恢复');
   git('commit -m dev-change', repo);
   fake(ws, '.harness/deliverables/task-o2/proposal.md', '# p\n\n审批 1：通过\n');
   fake(ws, '.harness/deliverables/task-o2/test-report.md', '# t\n\n## 结论\nPASS\n');
-  const c = await run('hk-archive', 'task-o2', ws);
+  const c = await run('hk-archive', 'task-o2 --merge', ws);
   ok('冲突决策：保留现场并给出恢复命令', c.kind === 'error' && c.text.includes('--resolve') && c.text.includes('--abort'));
   const held = readTaskArchiveConflict(ws, 'task-o2');
   ok('冲突决策：状态文件含冲突文件与建议字段', !!held && held.repos[0].files[0].path === 'same.txt' && 'recommendation' in held.repos[0].files[0]);
   const aborted = await run('hk-archive', 'task-o2 --abort', ws);
   ok('--abort：清理现场且目标不变', aborted.kind === 'success' && !readTaskArchiveConflict(ws, 'task-o2') && git('log --oneline -1', repo).includes('dev-change') && fs.readFileSync(path.join(repo, 'same.txt'), 'utf8').trim() === 'from-dev');
-  const c2 = await run('hk-archive', 'task-o2', ws);
+  const c2 = await run('hk-archive', 'task-o2 --merge', ws);
   ok('--abort 后可重新进入冲突处理', c2.kind === 'error' && !!readTaskArchiveConflict(ws, 'task-o2'));
   const resolved = await run('hk-archive', 'task-o2 --resolve ours', ws);
   ok('--resolve ours：保留目标版本并继续归档', resolved.kind === 'success' && !readTaskArchiveConflict(ws, 'task-o2'));
   ok('--resolve ours：目标文件为目标版本', fs.readFileSync(path.join(repo, 'same.txt'), 'utf8').trim() === 'from-dev');
   ok('--resolve ours：目标分支有合并提交', git('log --oneline -1', repo).includes('harness: 合入'));
-  ok('--resolve ours：槽位已释放', !readWorkspaces(ws).tasks['task-o2']);
+  const finO = await run('hk-archive', 'task-o2 --finish', ws);
+  ok('--resolve ours：finish 后槽位释放', finO.kind === 'success' && !readWorkspaces(ws).tasks['task-o2']);
 }
 
 {
@@ -2098,7 +2137,7 @@ section('归档冲突：add/add 建议与手动恢复');
   await run('hk-init', '', ws);
   const kitPath = path.join(ws, '.harness/kit.json');
   const kit = JSON.parse(fs.readFileSync(kitPath, 'utf8'));
-  kit.worktree = { integration: 'local', targetSync: 'off' };
+  kit.worktree = { integration: 'push', targetSync: 'off' };
   fs.writeFileSync(kitPath, JSON.stringify(kit, null, 2) + '\n');
   await ensureTaskWorkspaces(ws, kit, 'task-m1');
   await ensureTaskWorkspaces(ws, kit, 'task-m2');
@@ -2111,7 +2150,7 @@ section('归档冲突：add/add 建议与手动恢复');
   git('commit -m dev-change', repo);
   fake(ws, '.harness/deliverables/task-m2/proposal.md', '# p\n\n审批 1：通过\n');
   fake(ws, '.harness/deliverables/task-m2/test-report.md', '# t\n\n## 结论\nPASS\n');
-  const conflict = await run('hk-archive', 'task-m2', ws);
+  const conflict = await run('hk-archive', 'task-m2 --merge', ws);
   ok('手动场景：冲突先保留现场', conflict.kind === 'error' && !!readTaskArchiveConflict(ws, 'task-m2'));
   const manual = await run('hk-archive', 'task-m2 --resolve manual', ws);
   ok('手动场景：--resolve manual 返回继续/中止选项', manual.kind === 'error' && manual.text.includes('--continue') && manual.text.includes('--abort'));
@@ -2121,7 +2160,8 @@ section('归档冲突：add/add 建议与手动恢复');
   const continued = await run('hk-archive', 'task-m2 --continue', ws);
   ok('手动场景：--continue 提交合并并继续归档', continued.kind === 'success' && !readTaskArchiveConflict(ws, 'task-m2'));
   ok('手动场景：目标分支包含人工解决内容', fs.readFileSync(path.join(repo, 'same.txt'), 'utf8').includes('from-dev + from-task'));
-  ok('手动场景：槽位已释放', !readWorkspaces(ws).tasks['task-m2']);
+  const finM = await run('hk-archive', 'task-m2 --finish', ws);
+  ok('手动场景：finish 后槽位释放', finM.kind === 'success' && !readWorkspaces(ws).tasks['task-m2']);
 }
 // ---------------------------------------------------------------- 零人工收尾（0.2.0）
 section('零人工收尾：目标快进、重复收尾、失败前置、dry-run/--no-merge');
@@ -2148,7 +2188,7 @@ section('零人工收尾：目标快进、重复收尾、失败前置、dry-run/
   const repo = path.join(ws, 'services/backend');
   const kitPath = path.join(ws, '.harness/kit.json');
   const kit = JSON.parse(fs.readFileSync(kitPath, 'utf8'));
-  kit.worktree = { integration: 'local', targetSync: 'safe' };
+  kit.worktree = { integration: 'push', targetSync: 'safe' };
   fs.writeFileSync(kitPath, JSON.stringify(kit, null, 2) + '\n');
 
   await ensureTaskWorkspaces(ws, kit, 'task-a');
@@ -2166,17 +2206,21 @@ section('零人工收尾：目标快进、重复收尾、失败前置、dry-run/
   git('add -A && git commit -qm remote && git push -q origin dev', seed);
   const remoteBefore = git('rev-list --count refs/heads/dev', bare).trim();
 
-  const dry = await run('hk-archive', 'task-b --dry-run', ws);
+  const dry = await run('hk-archive', 'task-b --merge --dry-run', ws);
   ok('dry-run 只出预演，不归档不合入', dry.kind === 'success' && dry.text.includes('预演') && fs.existsSync(path.join(ws, '.harness/deliverables/task-b/proposal.md')) && !!readWorkspaces(ws).tasks['task-b']);
 
-  const r = await run('hk-archive', 'task-b', ws);
+  const r = await run('hk-archive', 'task-b --merge', ws);
   ok('autoClose 自动快进目标并本地合入', r.kind === 'success' && r.text.includes('已快进') && r.text.includes('已本地合入'));
-  ok('autoClose 释放槽位并删除任务分支', !readWorkspaces(ws).tasks['task-b'] && !git('branch --list feat/harness-task-b', repo).includes('feat/harness-task-b'));
+  ok('归档不再自动释放槽位、本地分支保留', !!readWorkspaces(ws).tasks['task-b'] && git('branch --list feat/harness-task-b', repo).includes('feat/harness-task-b'));
   ok('autoClose 不推送远端', git('rev-list --count refs/heads/dev', bare).trim() === remoteBefore);
   ok('本地 dev 同时含远端提交与任务提交', git('show dev:remote.txt', repo).trim() === 'remote' && git('show dev:work.txt', repo).trim() === 'task-work');
+  const finB = await run('hk-archive', 'task-b --finish', ws);
+  ok('--finish 释放槽位（本地分支保留）', finB.kind === 'success' && !readWorkspaces(ws).tasks['task-b']
+    && git('branch --list feat/harness-task-b', repo).includes('feat/harness-task-b'));
 
   // 本地 dev 现在领先 origin（未推送的收尾提交）；远端再次前进 → 下一次收尾必须仍可自动进行
-  await ensureTaskWorkspaces(ws, kit, 'task-c');
+  const cAssign = await ensureTaskWorkspaces(ws, kit, 'task-c');
+  ok('finish 后 slot-1 可复用', cAssign.assigned[0]?.placement === 'slot-1');
   const slot2 = path.join(ws, '.worktrees/backend/slot-1');
   fake(ws, '.worktrees/backend/slot-1/work2.txt', 'task-work-2');
   git('add .', slot2);
@@ -2187,10 +2231,11 @@ section('零人工收尾：目标快进、重复收尾、失败前置、dry-run/
   fake(remote, 'seed/remote2.txt', 'remote-2');
   git('add -A && git commit -qm remote-2 && git push -q origin dev', seed);
   const remote2Before = git('rev-list --count refs/heads/dev', bare).trim();
-  const r2 = await run('hk-archive', 'task-c', ws);
+  const r2 = await run('hk-archive', 'task-c --merge', ws);
   ok('本地领先 + 远端再前进仍可 safe 收尾', r2.kind === 'success' && r2.text.includes('已并入 origin') && r2.text.includes('已本地合入'));
   ok('重复收尾仍不推送远端', git('rev-list --count refs/heads/dev', bare).trim() === remote2Before);
   ok('重复收尾保留两轮远端提交与任务提交', git('show dev:remote2.txt', repo).trim() === 'remote-2' && git('show dev:work2.txt', repo).trim() === 'task-work-2');
+  await run('hk-archive', 'task-c --finish', ws);
 }
 {
   // 冲突：归档前置失败，任务保持活跃、文档仍在；--no-merge 可退化为只归档
@@ -2206,7 +2251,7 @@ section('零人工收尾：目标快进、重复收尾、失败前置、dry-run/
   await run('hk-init', '', ws);
   const kitPath = path.join(ws, '.harness/kit.json');
   const kit = JSON.parse(fs.readFileSync(kitPath, 'utf8'));
-  kit.worktree = { integration: 'local', targetSync: 'safe' };
+  kit.worktree = { integration: 'push', targetSync: 'safe' };
   fs.writeFileSync(kitPath, JSON.stringify(kit, null, 2) + '\n');
   await ensureTaskWorkspaces(ws, kit, 'task-a');
   await ensureTaskWorkspaces(ws, kit, 'task-b');
@@ -2220,7 +2265,7 @@ section('零人工收尾：目标快进、重复收尾、失败前置、dry-run/
   git('commit -m dev-change', repo);
   fake(ws, '.harness/deliverables/task-b/proposal.md', '# p\n\n审批 1：通过\n');
   fake(ws, '.harness/deliverables/task-b/test-report.md', '# t\n\n## 结论\nPASS\n');
-  const c = await run('hk-archive', 'task-b', ws);
+  const c = await run('hk-archive', 'task-b --merge', ws);
   ok('冲突 → 归档前置失败并报冲突文件', c.kind === 'error' && c.text.includes('same.txt') && (c.text.includes('归档被') || c.text.includes('归档未执行')));
   ok('冲突后任务仍活跃、文档未归档', fs.existsSync(path.join(ws, '.harness/deliverables/task-b/proposal.md')) && !!readWorkspaces(ws).tasks['task-b']);
   const nm = await run('hk-archive', 'task-b --no-merge', ws);
@@ -2233,7 +2278,7 @@ section('归档：push 模式推任务分支（默认）');
   // 模式解析与迁移：autoClose 不再有约束力，显式关过的人按 off 处理
   ok('集成模式默认 push', resolveIntegration({}) === 'push' && resolveIntegration({ worktree: { autoClose: true } }) === 'push');
   ok('老配置 autoClose:false 迁移为 off（不替人推送）', resolveIntegration({ worktree: { autoClose: false } }) === 'off');
-  ok('显式 integration 优先', resolveIntegration({ worktree: { integration: 'local', autoClose: true } }) === 'local');
+  ok('旧 local 已移除 → 按 push 处理', resolveIntegration({ worktree: { integration: 'push', autoClose: true } }) === 'push');
   // MR 链接兜底
   ok('github 远端拼 compare 链接', guessMrUrl('git@github.com:o/r.git', 'dev', 'feat/x') === 'https://github.com/o/r/compare/dev...feat/x?expand=1');
   ok('自建 git 服务（scp 形态）拼 compare 链接', guessMrUrl('git@192.168.1.5:g/r.git', 'dev', 'feat/x') === 'https://192.168.1.5/g/r/compare/dev...feat/x');
@@ -2271,8 +2316,10 @@ section('归档：push 模式推任务分支（默认）');
   ok('默认 push：归档成功并提示已推送', r.kind === 'success' && r.text.includes('已推送') && r.text.includes('feat/harness-task-p1'));
   ok('默认 push：远端有任务分支', git('branch --list feat/harness-task-p1', bare).trim() !== '');
   ok('默认 push：本地基线没被合入', !git('log --oneline dev', repo).includes('task-work'));
-  ok('默认 push：本地任务分支已删除', git('branch --list feat/harness-task-p1', repo).trim() === '');
-  ok('默认 push：台账已释放', !readWorkspaces(ws).tasks['task-p1']);
+  ok('默认 push：本地任务分支保留', git('branch --list feat/harness-task-p1', repo).trim() !== '');
+  const finP = await run('hk-archive', 'task-p1 --finish', ws);
+  ok('--finish 后台账释放、本地分支保留', finP.kind === 'success' && !readWorkspaces(ws).tasks['task-p1']
+    && git('branch --list feat/harness-task-p1', repo).trim() !== '');
   ok('默认 push：文档照常归档', !fs.existsSync(path.join(ws, '.harness/deliverables/task-p1')) && fs.existsSync(path.join(ws, '.harness/deliverables/_archive/task-p1/proposal.md')));
 }
 {
@@ -2327,8 +2374,11 @@ section('归档：push 模式推任务分支（默认）');
   fake(ws, '.harness/deliverables/task-p3/proposal.md', '# p\n\n审批 1：通过\n');
   fake(ws, '.harness/deliverables/task-p3/test-report.md', '# t\n\n## 结论\nPASS\n');
   const r = await run('hk-archive', 'task-p3', ws);
-  ok('无远端仓退回本地合入并释放', r.kind === 'success' && r.text.includes('已本地合入') && !readWorkspaces(ws).tasks['task-p3']);
+  ok('无远端仓退回本地合入', r.kind === 'success' && r.text.includes('已本地合入') && !!readWorkspaces(ws).tasks['task-p3']);
   ok('无远端仓合并进基线', fs.existsSync(path.join(repo, 'feat.txt')));
+  const finP3 = await run('hk-archive', 'task-p3 --finish', ws);
+  ok('无远端仓 finish 后解绑、分支保留', finP3.kind === 'success' && !readWorkspaces(ws).tasks['task-p3']
+    && git('branch --list feat/harness-task-p3', repo).includes('feat/harness-task-p3'));
 }
 
 // ---------------------------------------------------------------- 分析/开发基点（fetch 基线）
@@ -2466,7 +2516,7 @@ section('hk-sync 资产同步');
   const { isMemberBoard, isAppendOnly } = await import(path.join(bundleRoot, 'kernel/sync.js'));
   ok('成员分片识别为看板合并对象', isMemberBoard('tasks/leo/board.md') && !isAppendOnly('tasks/leo/board.md'));
 }
-const { pullAssets, syncAssets } = await import(path.join(bundleRoot, 'kernel/sync.js'));
+const { pullAssets, syncAssets, previewSync } = await import(path.join(bundleRoot, 'kernel/sync.js'));
 {
   // 未绑定 git → 指引
   const ws = mkws();
@@ -2564,6 +2614,52 @@ const { pullAssets, syncAssets } = await import(path.join(bundleRoot, 'kernel/sy
   ok('部分勾选同步：未勾选脏文件不阻断 pull', r.kind === 'success' && r.text.includes('push'));
   ok('部分勾选同步：只推送勾选文件', git('show main:a.md', bare) === 'a-local\n' && git('show main:b.md', bare) === 'b-base\n');
   ok('部分勾选同步：未勾选改动仍在工作区', fs.readFileSync(path.join(ws, '.harness/b.md'), 'utf8') === 'b-local\n');
+}
+{
+  // 本地已提交、未推送（工作区干净）→ 预览要报告领先数，空勾选也能只推送。
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(path.join(seed, 'memory'), { recursive: true });
+  fs.writeFileSync(path.join(seed, 'memory/index.md'), '# Memory 索引\n');
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  fake(ws, '.harness/kit.json', JSON.stringify({ version: 1, pack: 'ai-coding', sources: [], assets: { mode: 'clone', url: bare, branch: 'main' } }));
+  // 本地提交一个归档提交但不推送，工作区保持干净。
+  fs.appendFileSync(path.join(ws, '.harness/memory/index.md'), '- 本地条目\n');
+  git('add -A && git commit -qm "harness: archive t spec/memory"', path.join(ws, '.harness'));
+  const p = await previewSync(ws);
+  ok('预览：干净工作区 + 本地领先 → 报告 ahead=1', p.kind === 'success' && p.preview.ahead === 1 && p.preview.behind === 0);
+  ok('预览：无待提交文件时提示可直接推送', p.preview.tracked.length === 0 && p.text.includes('可直接推送'));
+  const r = await syncAssets(ws, readKitJson(ws), { paths: [] });
+  ok('空勾选同步：直接推送已提交的本地提交', r.kind === 'success' && r.text.includes('已 push 到远端'));
+  ok('空勾选同步：远端拿到该提交', git('show main:memory/index.md', bare).includes('- 本地条目'));
+  ok('空勾选同步：不会额外产生提交', git('rev-list --count HEAD', path.join(ws, '.harness')).trim() === '2');
+}
+{
+  // 空勾选但工作区还有未提交改动 → 拒绝（绝不能悄悄 add -A 全提交）。
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(seed, { recursive: true });
+  fs.writeFileSync(path.join(seed, 'a.md'), 'a\n');
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  fake(ws, '.harness/kit.json', JSON.stringify({ version: 1, pack: 'ai-coding', sources: [], assets: { mode: 'clone', url: bare, branch: 'main' } }));
+  fs.writeFileSync(path.join(ws, '.harness/b.md'), '未勾选\n');
+  const r = await syncAssets(ws, readKitJson(ws), { paths: [] });
+  ok('空勾选 + 脏文件 → 拒绝并点名文件', r.kind === 'error' && r.text.includes('b.md') && r.text.includes('没有勾选'));
+  ok('空勾选 + 脏文件 → 未产生提交', git('rev-list --count HEAD', path.join(ws, '.harness')).trim() === '1');
 }
 {
   // 仅拉取：本地未提交改动与远端重叠 → 远端更新落地、原改动保底 stash、返回冲突指引
@@ -3097,8 +3193,11 @@ const { pullAssets, syncAssets } = await import(path.join(bundleRoot, 'kernel/sy
   fake(ws, '.harness/deliverables/t2/bugfix.md', '# 修\n\n裁决：轻量\n');
   fake(ws, '.harness/tasks/board.md', '# 任务看板\n\n| 任务名 | 状态 | Profile | Apply进度 | 分支 | 上次活动 | 续接提示 |\n|---|---|---|---|---|---|---|\n| t2 | IN_PROGRESS | — | — | — | 2026-11-10 | — |\n');
   const r6 = await run('hk-archive', 't2', ws);
-  ok('归档后自动同步执行并推送', r6.kind === 'success' && r6.text.includes('自动同步') && r6.text.includes('push'));
-  ok('归档产物已在远端', git('ls-tree -r --name-only main', bare).includes('deliverables/_archive/t2/rounds.md'));
+  ok('归档不再抢先同步资产（交给 --finish）', r6.kind === 'success' && !r6.text.includes('自动同步') && r6.text.includes('--finish'));
+  ok('归档产物已在本地', fs.existsSync(path.join(ws, '.harness/deliverables/_archive/t2/rounds.md')));
+  const fin6 = await run('hk-archive', 't2 --finish', ws);
+  ok('--finish 推送资产到远端', fin6.kind === 'success' && fin6.text.includes('资产已提交并推送')
+    && git('ls-tree -r --name-only main', bare).includes('deliverables/_archive/t2/rounds.md'));
   ok('归档提交信息带任务名与轮次', git('log --format=%s -8', path.join(ws, '.harness')).includes('archive(t2): R0'));
 }
 
@@ -3124,14 +3223,12 @@ const { pullAssets, syncAssets } = await import(path.join(bundleRoot, 'kernel/sy
   ok('归档提交包含成员看板分片（不只遗留 tasks/board.md）',
     r7.kind === 'success' && git('log -1 --name-only --format=', path.join(ws, '.harness')).includes('tasks/tester/board.md'));
   fs.appendFileSync(path.join(ws, '.harness/a-tracked.md'), 'y\n');
-  const f1 = await run('hk-archive', 't3 --finalize', ws);
-  ok('收尾确认的未提交清单不丢路径首字母', f1.kind === 'error' && f1.text.includes('- `a-tracked.md`') && !f1.text.includes('`-tracked.md`'));
-  git('add -A && git commit -qm wip', path.join(ws, '.harness'));
-  const f2 = await run('hk-archive', 't3 --finalize', ws);
-  ok('收尾确认要求资产已推送远端', f2.kind === 'error' && f2.text.includes('尚未同步'));
-  git('push -q origin main', path.join(ws, '.harness'));
-  const f3 = await run('hk-archive', 't3 --finalize', ws);
-  ok('资产干净且已推送后收尾确认通过', f3.kind === 'success' && f3.text.includes('归档收尾已确认'));
+  const f1 = await run('hk-archive', 't3 --finish', ws);
+  ok('--finish 自动提交并推送剩余资产改动', f1.kind === 'success' && f1.text.includes('资产已提交并推送')
+    && git('show main:a-tracked.md', bare).includes('y'));
+  ok('--finish 后收尾记录清除', f1.text.includes('归档收尾完成') && !f1.text.includes('收尾未完成'));
+  const f2 = await run('hk-archive', 't3 --finish', ws);
+  ok('重复 --finish 报"没有待收尾记录"而不是误报成功', f2.kind === 'error' && f2.text.includes('没有待收尾'));
 }
 
 // ---------------------------------------------------------------- M4 面板数据
@@ -3286,6 +3383,26 @@ section('自动续接引擎：定稿→propose、审批1→apply 扫描与一次
   const resProp = await handlers.get('hk-propose')({ agent: { ...agentFor(ws, []), id: 'sess-prop' }, rawInput: 'adv-b' });
   ok('approved → hk-propose 成功', resProp.kind === 'success');
   ok('hk-propose 内更新任务绑定', readBindings(ws)['adv-b']?.sessionId === 'sess-prop');
+}
+
+{
+  // 第四条接力边：归档记录 + finish-ready 信号 → 自动 --finish；标记一次性
+  const { scanAutoAdvance, markAdvanceFired, clearAdvanceMarks } = await import(path.join(bundleRoot, 'kernel/advance.js'));
+  const { setTaskArchiveFinalize, readTaskArchiveFinalize } = await import(path.join(bundleRoot, 'kernel/archive-finalize.js'));
+  const ws = mkws();
+  cleanups.push(ws);
+  fake(ws, '.harness/kit.json', JSON.stringify({ version: 1, pack: 'ai-coding', sources: [] }));
+  setTaskArchiveFinalize(ws, 'fin-a', { tag: 'R0', waiting: null });
+  ok('有收尾记录但没信号 → 不接力', !scanAutoAdvance(ws).some((h) => h.hop === 'finish'));
+  fake(ws, '.harness/local/finish-ready/fin-a', '');
+  const hops = scanAutoAdvance(ws);
+  ok('信号落盘 → 接力 --finish', hops.some((h) => h.task === 'fin-a' && h.hop === 'finish' && h.line === '/hk-archive fin-a --finish'));
+  markAdvanceFired(ws, 'fin-a', 'finish');
+  ok('finish 标记阻断重复', !scanAutoAdvance(ws).some((h) => h.hop === 'finish'));
+  clearAdvanceMarks(ws, 'fin-a');
+  ok('清标记后信号仍在 → 仍可接力', scanAutoAdvance(ws).some((h) => h.hop === 'finish'));
+  fs.rmSync(path.join(ws, '.harness/local/finish-ready/fin-a'));
+  ok('信号移除 → 不再接力', !scanAutoAdvance(ws).some((h) => h.hop === 'finish'));
 }
 
 // ---------------------------------------------------------------- 飞书 token 错误解释
@@ -3993,18 +4110,14 @@ section('M4b 面板：lane/claims/注意力/团队动态/配置更新');
     ok('链越序入注意力（warn+jump）', attentionItems(oooTask, null).some((i) => i.kind === 'chain-out-of-order' && i.level === 'warn'));
     ok('DONE 的 ⛔/越序不进注意力', !attentionItems([{ task: 'd', status: 'DONE', progress: { outOfOrder: true, stages: [{ name: 'CR', blocked: true }] } }], null).length);
     const arch = attentionItems([], null, [], [], null, {}, [{ task: 'old', repos: ['backend', 'frontend'] }]);
-    const finSync = attentionItems([], null, [], [], null, {}, [], { t: { tag: 'R0', assetSync: 'pending' } });
-    const finSpec = attentionItems([], null, [], [], null, {}, [], { t: { tag: 'R0', assetSync: 'synced' } });
-    ok('归档未同步入注意力', finSync.some((i) => i.kind === 'archive-finalize' && i.line === '/hk-sync'));
-    ok('归档收尾待确认入注意力', finSpec.some((i) => i.kind === 'archive-finalize' && i.line === '/hk-archive t --finalize'));
-    // 记录里的 assetSync 会过期：PM 合并 spec/memory 后的本地提交/看板写入要让提示改指 /hk-sync
-    const finDirty = attentionItems([], { state: 'ahead', ahead: 1, dirty: true }, [], [], null, {}, [], { t: { tag: 'R0', assetSync: 'synced' } });
-    ok('资产实时变脏时收尾项改指 /hk-sync', finDirty.some((i) => i.kind === 'archive-finalize' && i.line === '/hk-sync' && i.text.includes('未推送')));
-    ok('资产未同步时不再显示收尾确认按钮', !finDirty.some((i) => i.line === '/hk-archive t --finalize'));
-    const finClean = attentionItems([], { state: 'clean', ahead: 0, behind: 0, dirty: false }, [], [], null, {}, [], { t: { tag: 'R0', assetSync: 'synced' } });
-    ok('资产干净且已推送时恢复收尾确认', finClean.some((i) => i.kind === 'archive-finalize' && i.line === '/hk-archive t --finalize'));
-    const finEmbedded = attentionItems([], { state: 'behind', behind: 2, dirty: true, layout: 'embedded' }, [], [], null, {}, [], { t: { tag: 'R0', assetSync: 'synced' } });
-    ok('embedded 布局不受实时脏状态影响（收尾门禁不查资产仓）', finEmbedded.some((i) => i.line === '/hk-archive t --finalize'));
+    // 收尾提醒只看 waiting / 是否久未 finish，不再看快照字段（快照必过期）
+    const finWaiting = attentionItems([], null, [], [], null, {}, [], { t: { tag: 'R0', waiting: 'assets', waitingDetail: '资产同步失败' } });
+    const finFresh = attentionItems([], null, [], [], null, {}, [], { t: { tag: 'R0', waiting: null, updatedAt: new Date().toISOString() } });
+    const finStale = attentionItems([], null, [], [], null, {}, [], { t: { tag: 'R0', waiting: null, updatedAt: new Date(Date.now() - 3 * 3600 * 1000).toISOString() } });
+    ok('收尾停住 → 提醒重跑 --finish（带原因）', finWaiting.some((i) => i.kind === 'archive-finalize' && i.line === '/hk-archive t --finish' && i.text.includes('资产同步失败')));
+    ok('正常收尾中（刚归档）不打扰', !finFresh.some((i) => i.kind === 'archive-finalize'));
+    ok('超过 2h 没 finish → 提醒（PM 可能漏跑）', finStale.some((i) => i.kind === 'archive-finalize' && i.line === '/hk-archive t --finish'));
+    ok('收尾提醒不再指向 /hk-sync 或 --finalize', !finWaiting.some((i) => i.line === '/hk-sync' || i.line.endsWith('--finalize')));
     ok('已归档但台账未释放入注意力（warn + 归档命令）', arch.some((i) => i.kind === 'worktree-archived' && i.level === 'warn' && i.task === 'old' && i.line === '/hk-archive old' && i.text.includes('backend')));
     // 成员归属过滤（2026-11-30）：任务级提醒只推给归属人，其他成员看到也处理不了
     const liang = { slug: 'liangjingjie', display: '梁景杰' };
@@ -4172,9 +4285,10 @@ section('M4b 面板：lane/claims/注意力/团队动态/配置更新');
     const before = JSON.parse(fs.readFileSync(kitPath2, 'utf8'));
     before.worktree = { ...(before.worktree ?? {}), autoClose: true };
     fs.writeFileSync(kitPath2, JSON.stringify(before, null, 2) + '\n');
-    const r4 = updateKit(ws, { worktree: { integration: 'local', targetSync: 'ff-only' } });
+    ok('worktree integration=local 已移除（拒绝保存）', updateKit(ws, { worktree: { integration: 'local' } }).error !== undefined);
+    const r4 = updateKit(ws, { worktree: { integration: 'push', targetSync: 'ff-only' } });
     const k4 = JSON.parse(fs.readFileSync(kitPath2, 'utf8'));
-    ok('worktree 收尾配置保存进 kit.json', r4.ok === true && k4.worktree.integration === 'local' && k4.worktree.targetSync === 'ff-only');
+    ok('worktree 收尾配置保存进 kit.json', r4.ok === true && k4.worktree.integration === 'push' && k4.worktree.targetSync === 'ff-only');
     ok('写 integration 时清掉遗留 autoClose', k4.worktree.autoClose === undefined);
   }
   // 旧 config.json → kit.json 迁移并在 init 时删除（2026-11-18）
@@ -5359,6 +5473,105 @@ section('结论解析：就绪/归档门禁的 PASS/BLOCK');
     lastConclusion('## 结论\n\n本轮 PASS，仍有 BLOCK 风险待观察。\n') === 'BLOCK');
   ok('无结论 → null', lastConclusion('# 报告\n\n只有明细，没有结论段。\n') === null);
   ok('加粗/列表符结论行可识别', lastConclusion('## 结论\n\n- **PASS（3 项）**\n') === 'PASS');
+}
+
+// ---------------------------------------------------------------- 读重复观测
+section('读重复观测：只统计「同一段被反复读」，不改变任何行为');
+{
+  const { readDupStats, mergeReadDup, formatReadDup, readCategory, readArgsOf, DUP_OVERLAP } =
+    await import(path.join(bundleRoot, 'kernel/readwatch.js'));
+  const ev = (type, data) => ({ type, data });
+  const readCall = (id, args) => ev('tool/call', { callId: id, name: 'read', arguments: JSON.stringify(args) });
+  const readOk = (id, text) => ev('tool/result', { message: { toolCallId: id, content: [{ type: 'text', text }] } });
+  const body = (n) => 'x'.repeat(n);
+
+  ok('读参数解析：缺省 offset=1、limit 兜底 2000，坏参数返回 null',
+    readArgsOf('{"path":"/ws/a.md"}')?.offset === 1
+    && readArgsOf('{"path":"/ws/a.md"}')?.limit === 2000
+    && readArgsOf('{bad') === null
+    && readArgsOf('{}') === null);
+
+  // 同一区间读两次 → 第二次算重复
+  {
+    const events = [
+      readCall('c1', { path: '/ws/.harness/deliverables/t/design.md', offset: 1, limit: 200 }),
+      readOk('c1', body(5000)),
+      readCall('c2', { path: '/ws/.harness/deliverables/t/design.md', offset: 1, limit: 200 }),
+      readOk('c2', body(4000)),
+    ];
+    const r = readDupStats(events);
+    ok('同一区间读两次：第二次记重复（次数/字符）',
+      r.calls === 2 && r.chars === 9000 && r.dupCalls === 1 && r.dupChars === 4000 && Math.round(r.dupRate * 100) === 44);
+    ok('按交付物/源码分类，文件按字符排序',
+      r.byKind.deliverables?.calls === 2 && r.byKind.deliverables?.dupCalls === 1
+      && r.files[0]?.name === 'design.md' && r.files[0]?.dupCalls === 1);
+    ok('分类函数：交付物 / .harness 其他 / 源码',
+      readCategory('/ws/.harness/deliverables/t/design.md') === 'deliverables'
+      && readCategory('/ws/.harness/local/x.json') === 'harness'
+      && readCategory('C:\\ws\\services\\a.java') === 'source');
+    ok('成行文本带比例与文件名', formatReadDup(r).includes('读重复') && formatReadDup(r).includes('44%') && formatReadDup(r).includes('design.md'));
+  }
+
+  // 相邻不重叠的两段 → 不算重复
+  {
+    const r = readDupStats([
+      readCall('a', { path: '/ws/src/A.java', offset: 1, limit: 100 }), readOk('a', body(2000)),
+      readCall('b', { path: '/ws/src/A.java', offset: 101, limit: 100 }), readOk('b', body(2000)),
+    ]);
+    ok('相邻两段不算重复', r.dupCalls === 0 && r.dupChars === 0);
+  }
+
+  // 部分重叠（≥80% 才记重复）
+  {
+    const r = readDupStats([
+      readCall('a', { path: '/ws/src/A.java', offset: 1, limit: 100 }), readOk('a', body(2000)),
+      readCall('b', { path: '/ws/src/A.java', offset: 30, limit: 100 }), readOk('b', body(2000)),
+    ]);
+    ok('重叠 70% 不算重复（阈值 80%）', r.dupCalls === 0 && DUP_OVERLAP === 0.8);
+    const r2 = readDupStats([
+      readCall('a', { path: '/ws/src/A.java', offset: 1, limit: 100 }), readOk('a', body(2000)),
+      readCall('b', { path: '/ws/src/A.java', offset: 10, limit: 100 }), readOk('b', body(2000)),
+    ]);
+    ok('重叠 91% 记重复', r2.dupCalls === 1);
+  }
+
+  // write/edit 之后同路径不算「已读过」
+  {
+    const events = [
+      readCall('a', { path: '/ws/src/A.java', offset: 1, limit: 100 }), readOk('a', body(2000)),
+      ev('tool/call', { callId: 'w', name: 'edit', arguments: JSON.stringify({ path: '/ws/src/A.java' }) }),
+      readCall('b', { path: '/ws/src/A.java', offset: 1, limit: 100 }), readOk('b', body(2000)),
+    ];
+    ok('编辑后重读同一段不算重复', readDupStats(events).dupCalls === 0);
+  }
+
+  // 压缩折叠之后，上文可能没了 → 覆盖作废
+  {
+    const events = [
+      readCall('a', { path: '/ws/src/A.java', offset: 1, limit: 100 }), readOk('a', body(2000)),
+      ev('compaction/prune', {}),
+      readCall('b', { path: '/ws/src/A.java', offset: 1, limit: 100 }), readOk('b', body(2000)),
+    ];
+    ok('压缩之后重读同一段不算重复', readDupStats(events).dupCalls === 0);
+  }
+
+  // 合并多个会话
+  {
+    const one = readDupStats([
+      readCall('a', { path: '/ws/.harness/deliverables/t/design.md', offset: 1, limit: 100 }), readOk('a', body(3000)),
+      readCall('b', { path: '/ws/.harness/deliverables/t/design.md', offset: 1, limit: 100 }), readOk('b', body(3000)),
+    ]);
+    const two = readDupStats([
+      readCall('c', { path: '/ws/src/B.java', offset: 1, limit: 100 }), readOk('c', body(1000)),
+    ]);
+    const m = mergeReadDup(one, two);
+    ok('多会话合并：次数/字符/分类累加',
+      m.calls === 3 && m.chars === 7000 && m.dupCalls === 1
+      && m.byKind.deliverables?.calls === 2 && m.byKind.source?.calls === 1
+      && formatReadDup(m).includes('交付物 2 次'));
+  }
+
+  ok('没有读取记录时不输出该行', formatReadDup(readDupStats([])) === '');
 }
 
 // ---------------------------------------------------------------- report

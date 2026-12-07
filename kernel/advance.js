@@ -1,18 +1,21 @@
 // 自动续接引擎（纯函数部分）：人裁决已经在会话里发生后，确定性闸门自动接力，
 // 不再要求人手动敲下一条斜杠命令。
-// 目前两条接力边（都与 flows/*.yml 的硬闸门一一对应）：
+// 四条接力边（前三者与 flows/*.yml 的硬闸门一一对应）：
 //   定稿（proposal.md 状态行 approved）+ 看板 PENDING   → /hk-propose <task>
 //   审批 1 通过 + 看板 IN_PROGRESS                     → /hk-apply <task>
+//   审批 2 ✅ + 看板 AWAITING_ARCHIVE                  → /hk-archive <task>
+//   收尾记录 + local/finish-ready/<task> 信号          → /hk-archive <task> --finish
 // 触发守卫：
 //   - 看板状态行是第一道闸（hk-propose 成功会置 IN_PROGRESS，天然阻断重复触发）；
 //   - 一次性标记落盘 .harness/local/auto-advance.json（host 重载后仍然幂等；
 //     /hk-new、/hk-fix、/hk-archive 会清理对应任务标记，重建/归档后可重新接力）；
 //   - 审批/归档本身仍是人裁决：本引擎只在人写下 approved / 审批 1：通过 之后接力。
-// 修复直通（fix profile）没有这两个闸门，不参与自动续接。
+// 修复直通（fix profile）没有前两个闸门，不参与 propose/apply 接力；finish 信号由 PM 剧本落。
 import fs from 'node:fs';
 import path from 'node:path';
 import { harnessDir, localStatePath } from './paths.js';
 import { readBoardSources } from './members.js';
+import { readArchiveFinalizes } from './archive-finalize.js';
 
 // 与 kernel/commands.js 的闸门正则同源（那边用于命令准入，这边用于触发扫描）。
 const APPROVAL1 = /审批\s*1[^0-9\n]{0,20}(通过|PASS)/i;
@@ -76,7 +79,6 @@ export function scanAutoAdvance(ws) {
   for (const src of readBoardSources(ws)) {
     try { rows.push(...boardRows(fs.readFileSync(src.file, 'utf8'))); } catch { /* 单个分片损坏不影响其他 */ }
   }
-  if (rows.length === 0) return [];
   const marks = readAdvanceMarks(ws);
   const out = [];
   for (const row of rows) {
@@ -93,6 +95,15 @@ export function scanAutoAdvance(ws) {
     } else if (row.status === 'AWAITING_ARCHIVE' && APPROVAL2.test(row.apply) && !marks[`${row.task}:archive`]) {
       out.push({ task: row.task, hop: 'archive', line: `/hk-archive ${row.task}` });
     }
+  }
+  // 第四条接力边：归档后 PM 合并完 Spec/Memory，在最后一步留 `local/finish-ready/<任务>`
+  // 信号；引擎看到信号自动跑 `--finish`（资产推送 + 工作树解绑 + 门禁）。
+  // 用信号而不是猜“PM 应该做完了”，避免合并还没提交就被抢先收尾。
+  const readyDir = path.join(harnessDir(ws), 'local', 'finish-ready');
+  for (const task of Object.keys(readArchiveFinalizes(ws).tasks)) {
+    if (!TASK_RE.test(task) || marks[`${task}:finish`]) continue;
+    if (!fs.existsSync(path.join(readyDir, task))) continue;
+    out.push({ task, hop: 'finish', line: `/hk-archive ${task} --finish` });
   }
   return out;
 }

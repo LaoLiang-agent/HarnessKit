@@ -151,7 +151,7 @@ mkdir -p ~/work/<project>-harness
 | 收尾策略 | 推任务分支后人工开 MR（默认），还是本地合入 | 决定 `worktree.integration`，以及本地基线是否被推进 |
 | 测试环境 | 是否有唯一测试环境，需要 `/hk-te` 串行 | 多人同时测试时避免互相踩 |
 
-**默认就是 MR 流程**：归档只把任务分支推送到 origin，目标基线不在本地合入，合入由人在 forge 上开 MR/PR 完成。如果团队要“不走 MR、直接本地合入基线”，由维护人把 `kit.json` 的 `worktree.integration` 改成 `local`（或每次归档加 `--merge`），写进团队约定，不要各人各改。
+**默认就是 MR 流程**：归档只把任务分支推送到 origin，目标基线不在本地合入，合入由人在 forge 上开 MR/PR 完成。团队要“不走 MR、直接本地合入”时，用 `--merge` 一次性合入（不要再配 `worktree.integration=local`，该模式已移除：只在本机合并不推送，代码只留在一台机器上；老配置会按 `push` 处理，`/hk-doctor` 会点名）。
 
 ### 2.5 安装插件
 
@@ -403,15 +403,17 @@ mkdir -p ~/work/<project>-harness
 
 - 把干净的任务分支**推送到 origin**（只推任务分支，不推基线）；
 - 打印 forge 给的开 MR/PR 链接（拿不到就给出分支与目标基线）；
-- 释放 worktree 槽位、切回基线，并删除本地任务分支（远端分支保留）；
-- 把产物归档到 `.harness/deliverables/_archive/<任务>/`，写入运行统计。
+- 把产物归档到 `.harness/deliverables/_archive/<任务>/`，写入运行统计；
+- 本机记一条收尾记录（`local/archive-finalize.json`），表示“这个任务还没 finish”。
+
+归档**不再**释放工作树、**不再**同步资产、**不再**删除本地任务分支——这些都归收尾（4.7）。
 
 **合入基线是人的动作**：打开 MR/PR、评审、合并都在 forge 上完成；本地不产生合并提交，所以不需要（也不该）在主目录里再 merge 一次。
 
 如果团队要本地合入（不走 MR）：
 
-- 维护人把 `kit.json` 的 `worktree.integration` 设为 `local`，或每次归档加 `--merge`；
-- `local` 模式会先按 `targetSync`（默认 `safe`）对齐 `origin`，再本地合入并删除已合入分支，不推送；
+- 每次归档加 `--merge`（持久模式 `worktree.integration=local` 已移除：只在本机合并不推送，代码只留在一台机器上；老配置按 `push` 处理，`/hk-doctor` 会点名）；
+- `--merge` 会先按 `kit.json` 的 `targetSync`（默认 `safe`）对齐 `origin`，再把任务分支本地合入、不推送；
 - 冲突现场会保留在本机 detached 工作树（见 4.6）。
 
 其他选项：
@@ -419,7 +421,7 @@ mkdir -p ~/work/<project>-harness
 - `--merge`：只对本次强制本地合入（不推送）；
 - `--no-merge`：只归档文档，不动代码分支；
 - `--dry-run`：只预演，不动手；
-- `--finalize`：归档后的资产/Spec/Memory 收尾确认（见 4.7）。
+- `--finish`：完成收尾（旧名 `--finalize`，见 4.7）。
 
 ### 4.6 归档冲突：有可恢复的裁决点
 
@@ -456,23 +458,32 @@ mkdir -p ~/work/<project>-harness
 - 如果目标分支在解决期间又前进了，内核会要求重新归档，基于最新目标再解决；
 - 不想解决就 `--abort`，现场会被清理，目标分支保持原样。
 
-### 4.7 归档后的资产收尾
+### 4.7 收尾（`--finish`）：一次做完资产、工作树、门禁
 
-归档成功不等于资产已经共享。看“需要你”：
+归档成功后，PM 会接着做 Spec Merge / Memory Merge 并本地提交；最后在
+`.harness/local/finish-ready/<任务>` 留一个信号，**自动续接引擎**看到信号就运行：
 
-- **“已归档，资产未同步或文档未提交”**：先执行 `/hk-sync`（或面板“提交并同步”）。把本轮文档、看板、specs/memory 提交并推送。
-- **“已归档，资产有未提交变更或未推送（含本轮 Spec/Memory 与看板）”**：PM 合并 spec/memory 后会再写一次看板并提交，资产重新变脏/领先远端——这是同一条 `/hk-sync`，同步完再看下一条。
-- **“已归档，Spec/Memory 收尾待确认”**：同步完成后执行：
+```text
+/hk-archive <task> --finish
+```
 
-  ```text
-  /hk-archive <task> --finalize
-  ```
+自动续接被关闭（`kit.json` 的 `autoAdvance: false`）或引擎没跑时，面板会在几分钟内出现一条
+`--finish` 提醒，点“处理”即可；不需要自己记顺序。fix 直通任务没有 Spec/Memory Merge，
+归档时就直接留信号，同样交给引擎收尾。
 
-  它会校验资产工作区干净、已同步、`spec_lint` 和 memory 索引；通过后才算完整收尾。
-  提示条按实时 git 状态判定：只要资产又有未提交变更或没推上去，它会退回 `/hk-sync`，
-  不会让你点了“处理”才被 `--finalize` 的干净门禁挡回来。
+它按顺序做三件事：
 
-如果开启 `assets.autoSync`，归档后会尝试自动同步；失败不会静默，会在“需要你”留下可重试的提醒。
+1. **门禁先跑**：`spec_lint` + memory 索引检查（不把没通过的 specs 推给团队）；
+2. **资产**：提交剩余改动 → `pull --rebase`（纯追加文件自动并集合并）→ push（与 `/hk-sync` 同一套防误删/编码/Windows 路径门禁）；
+3. **工作树解绑**：主工作树切回基线、slot 回收登记，**本地任务分支保留**，不做“是否已合入”的判断（squash merge 之后祖先关系不成立，把判断绑进收尾只会让提醒永远挂住）。
+
+全部通过后清掉收尾记录。只有两种情况会停下，面板会写清原因并给一次重试：
+
+- **资产推送失败**（网络/权限）：修好后重跑 `--finish`；
+- **工作树有未提交改动**：提交/暂存后重跑（不会替你丢改动）。
+- 如果 `assets.autoSync=false`，finish 不替你 push：先 `/hk-sync`，或到设置页打开自动推送。
+
+面板不再有“先同步再确认”的两条提醒、也没有“已归档请再归档一次”：收尾停住时只有一条 `--finish` 提醒；正常收尾中不打扰。资产是否干净、是否领先远端由 finish 自己处理，不再用归档时的快照判断。
 
 ### 4.8 并行任务
 
@@ -509,9 +520,9 @@ mkdir -p ~/work/<project>-harness
 | 团队要求 | 建议配置/做法 |
 |---|---|
 | 走 MR/PR 合入（推荐，默认） | `worktree.integration=push`；归档只推任务分支，合入由人开 MR |
-| 不用 MR，直接本地合入基线 | `worktree.integration=local`、`targetSync=safe` |
+| 不用 MR，直接本地合入基线 | 归档时加 `--merge`（`targetSync` 默认 safe，可留在 kit.json） |
 | 只归档文档，代码完全人工处理 | `worktree.integration=off`，或约定 `--no-merge` |
-| 本地合入时目标分支必须严格快进 | `targetSync=ff-only`；冲突/分叉时停下处理 |
+| 本地合入时目标分支必须严格快进 | `kit.json` 的 `targetSync=ff-only`（只影响 `--merge`）；冲突/分叉时停下处理 |
 | 归档后自动同步资产 | 首次手动 `/hk-sync` 成功后，再开 `assets.autoSync` |
 | 多人共用一个测试环境 | 约定 `/hk-te acquire/release`，不要跳过租约 |
 
@@ -581,7 +592,7 @@ mkdir -p ~/work/<project>-harness
 看 4.6。优先“按建议保留”或“手动处理”；多个文件不要盲目“全部保留一边”。解决后 `--continue`，不想解决 `--abort`。不要强推。
 
 **Q：归档后目标基线没变化？**
-默认 `push` 模式只推任务分支、不合入基线；打开归档输出里的 MR 链接，评审合并后基线才会前进。团队要本地合入，就把 `worktree.integration` 设为 `local` 或加 `--merge`。
+默认 `push` 模式只推任务分支、不合入基线；打开归档输出里的 MR 链接，评审合并后基线才会前进。团队要本地合入，就在归档时加 `--merge`（`local` 持久模式已移除）。
 
 **Q：两个人同时改同一个服务怎么办？**
 各自的任务分支在各自 worktree 里，互不影响；合入目标分支时按基线同步。冲突会在收尾时暴露，按 4.6 处理。不要两个人共用一个 worktree。
@@ -606,7 +617,7 @@ mkdir -p ~/work/<project>-harness
 | `/hk` | 统一入口：`init / task / close / doctor` |
 | `/hk init` | 初始化/修复 `.harness` 骨架、资产绑定、脚本模板；幂等 |
 | `/hk task <描述>` | 立项（全流程）；`--file` 附材料，`--base` 指定开发基线，`--fix` 快捷修复 |
-| `/hk close <任务>` | 归档；`--merge` / `--no-merge` / `--dry-run` |
+| `/hk close <任务>` | 归档；`--merge` / `--no-merge` / `--dry-run`；`--finish` 完成收尾 |
 | `/hk doctor` | 体检；`--fix` 修复确定性缺件 |
 | `/hk-setup` | 登记/克隆子工程；`--add <url> ...` |
 | `/hk-new` / `/hk-fix` | 立项别名 |
@@ -625,7 +636,7 @@ mkdir -p ~/work/<project>-harness
 /hk-archive <task> --resolve manual
 /hk-archive <task> --continue
 /hk-archive <task> --abort
-/hk-archive <task> --finalize
+/hk-archive <task> --finish
 ```
 
 遇到问题先看面板“需要你”；需要更细体检时再 `/hk doctor`。仍然解决不了，把 **DSH 版本、插件版本、完整报错、`git ls-remote` 结果** 发给维护人。

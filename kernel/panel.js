@@ -305,7 +305,7 @@ export function attentionItems(tasks, sync, gaps = [], staleSlots = [], teEnv = 
     const reps = a.repos?.length ? a.repos.join('、') : '无仓记录';
     items.push({
       level: 'warn', kind: 'worktree-archived', task: a.task,
-      text: `${a.task} · 已归档，但工作区台账仍绑定（${reps}）；点处理或运行 /hk-archive ${a.task} 释放`,
+      text: `${a.task} · 已归档，但工作区台账仍绑定（${reps}）；点处理解绑（本地任务分支保留）`,
       line: `/hk-archive ${a.task}`,
     });
   }
@@ -326,39 +326,29 @@ export function attentionItems(tasks, sync, gaps = [], staleSlots = [], teEnv = 
   }
   // M2：stale slot（任务已归档但分支未合入，槽位被保留占用）→ 提醒人确认合入后重跑归档释放
   for (const s of staleSlots) {
-    items.push({ level: 'warn', kind: 'workspace-stale', task: s.task, text: `${s.repo} 的 ${s.slot} 保留未释放：任务 ${s.task} 分支 ${s.branch} 未合入基线（远端 MR 合入后重跑 /hk-archive ${s.task} 释放槽位）`, jump: true });
+    items.push({ level: 'warn', kind: 'workspace-stale', task: s.task, text: `${s.repo} 的 ${s.slot} 保留未释放：任务 ${s.task} 的工作树有未提交改动或切回基线失败（处理后重跑 /hk-archive ${s.task}；本地分支保留）`, jump: true });
   }
   // TE 串行：有人在排队时提示当前持有者与等待者
   if (teEnv?.holder && (teEnv.queue?.length ?? 0) > 0) {
     items.push({ level: 'warn', kind: 'te-queued', task: teEnv.holder, text: `TE 环境被 ${teEnv.holder} 占用，排队等待：${teEnv.queue.join(' → ')}（TE 完成后自动释放，无需人工）` });
   }
-  // 归档收尾：文档已归档后，资产同步/最终确认仍可能未完成（本机状态，不写共享看板）。
-  // 已有 asset-sync-failed 决策点时不再重复一条同样的提醒。
-  const assetSyncFailedTasks = new Set(Object.entries(decisions ?? {})
-    .filter(([, d]) => d?.code === 'asset-sync-failed')
-    .map(([task]) => task));
-  // 记录里的 assetSync 只是「当时那一刻」的快照：之后 PM 合并 spec/memory、改看板续接提示、
-  // 再提交，都会让资产重新变脏或领先远端。这里用实时同步健康兜底，否则面板一直挂着
-  // 「待确认」，点「处理」才发现收尾被未提交变更挡住（2026-12-01 实测）。
-  // embedded 布局没有独立资产仓，收尾门禁不查 git（资产随根仓库），实时状态不参与判断。
-  const assetsUnsynced = !!sync && sync.layout !== 'embedded'
-    && (sync.dirty === true || (sync.ahead ?? 0) > 0 || (sync.behind ?? 0) > 0);
+  // 归档收尾：收尾记录只表示「还没 finish」。只有停住的步骤（waiting）或长时间
+  // 没人跑 finish 才提醒；资产脏/领先由 finish 自己处理，不再用快照判断（快照必过期）。
   for (const [task, f] of Object.entries(finalize ?? {})) {
-    if (assetSyncFailedTasks.has(task)) continue;
     const tag = f?.tag ? ` ${f.tag}` : '';
-    if (f?.assetSync !== 'synced' || assetsUnsynced) {
+    const waiting = f?.waiting;
+    const age = Date.now() - Date.parse(f?.updatedAt ?? '');
+    if (waiting) {
       items.push({
         level: 'warn', kind: 'archive-finalize', task,
-        text: f?.assetSync !== 'synced'
-          ? `${task} · 已归档${tag}，资产未同步或文档未提交`
-          : `${task} · 已归档${tag}，资产有未提交变更或未推送（含本轮 Spec/Memory 与看板），先同步再确认收尾`,
-        line: '/hk-sync',
+        text: `${task} · 已归档${tag}，收尾未完成${f?.waitingDetail ? `：${f.waitingDetail}` : ''}`,
+        line: `/hk-archive ${task} --finish`,
       });
-    } else if (f?.specMemory !== 'confirmed') {
+    } else if (Number.isFinite(age) && age > 5 * 60 * 1000) {
       items.push({
         level: 'warn', kind: 'archive-finalize', task,
-        text: `${task} · 已归档${tag}，Spec/Memory 收尾待确认（Merge 完成后点处理）`,
-        line: `/hk-archive ${task} --finalize`,
+        text: `${task} · 已归档${tag}，收尾还没完成（合并完点处理即可）`,
+        line: `/hk-archive ${task} --finish`,
       });
     }
   }
@@ -421,8 +411,8 @@ export function updateKit(ws, patch) {
     if (patch.worktree.autoClose !== undefined && typeof patch.worktree.autoClose !== 'boolean') {
       return { error: 'worktree.autoClose 必须是布尔值' };
     }
-    if (patch.worktree.integration !== undefined && !['push', 'local', 'off'].includes(patch.worktree.integration)) {
-      return { error: "worktree.integration 必须是 'push' / 'local' / 'off'" };
+    if (patch.worktree.integration !== undefined && !['push', 'off'].includes(patch.worktree.integration)) {
+      return { error: "worktree.integration 必须是 'push' / 'off'（local 已移除，一次性本地合入用 --merge）" };
     }
     if (patch.worktree.targetSync !== undefined && !['safe', 'ff-only', 'off'].includes(patch.worktree.targetSync)) {
       return { error: "worktree.targetSync 必须是 'safe' / 'ff-only' / 'off'" };
@@ -620,11 +610,15 @@ export function workspaceState(ws, { sync = null } = {}) {
   // M2 slot 池概览 + stale 清单（未合入保留的槽位，需人确认后重跑归档释放）
   const slots = Object.fromEntries(Object.entries(ledger.slots).map(([repo, m]) => [repo,
     Object.entries(m).map(([slot, b]) => ({ slot, task: b.task, branch: b.branch, state: b.state ?? 'bound' }))]));
-  const staleSlots = Object.entries(slots).flatMap(([repo, arr]) => arr.filter((s) => s.state === 'stale-unmerged').map((s) => ({ repo, ...s })));
+  // 有收尾记录的 stale slot 由 finish 的 waiting 提醒承载，这里不重复报同一条。
+  const staleSlots = Object.entries(slots).flatMap(([repo, arr]) => arr.filter((s) => s.state === 'stale-unmerged').map((s) => ({ repo, ...s })))
+    .filter((s) => !finalize.tasks?.[s.task]);
   const gapItems = initGapItems(ws, kit);
-  // 已归档任务仍占着主工作树台账（典型：归档后才合入并切分支；没有后续归档触发释放）
+  // 已归档任务仍占着主工作树台账。有收尾记录的，解绑由 `/hk-archive <任务> --finish`
+  // 负责，不另发一条提醒；只有旧版本遗留、没有收尾记录的才在这里兜底提示。
   const archivedLedger = Object.entries(ledger.tasks ?? {})
     .filter(([task]) => !fs.existsSync(path.join(harnessDir(ws), 'deliverables', task)))
+    .filter(([task]) => !finalize.tasks?.[task])
     .map(([task, entry]) => ({ task, repos: Object.keys(entry?.repos ?? {}) }));
   return {
     path: ws,
@@ -1040,11 +1034,14 @@ export function registerPanelApi(ctx) {
             const exec = await commands.execute(agent, hop.line, [], new AbortController().signal);
             if (exec?.result?.kind === 'error') {
               logger?.warn?.(`harness-kit 自动续接失败：${hop.line} → ${exec.result.text}`);
+              // finish 失败不自动重试：原因（门禁/脏工作树）要人处理，重试只会每 5 分钟刷一次；
+              // 面板的 waiting 提醒负责让人重跑，成功后再由人/命令清信号。
+              if (hop.hop === 'finish') markAdvanceFired(ws, hop.task, hop.hop);
               continue;
             }
             markAdvanceFired(ws, hop.task, hop.hop);
             advanceBackoff.delete(key);
-            logger?.info?.(`harness-kit 自动续接：${hop.task} ${hop.hop === 'propose' ? '定稿→propose' : hop.hop === 'archive' ? '审批2→archive' : '审批1→apply'}（${hop.line} → ${sessionId}）`);
+            logger?.info?.(`harness-kit 自动续接：${hop.task} ${hop.hop === 'propose' ? '定稿→propose' : hop.hop === 'archive' ? '审批2→archive' : hop.hop === 'finish' ? '合并完→finish' : '审批1→apply'}（${hop.line} → ${sessionId}）`);
           } catch (cause) {
             logger?.warn?.(`harness-kit 自动续接异常：${hop.line} → ${cause.message}`);
           }
