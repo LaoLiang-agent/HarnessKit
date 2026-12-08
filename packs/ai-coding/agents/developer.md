@@ -127,6 +127,7 @@ PM 在首条消息必须告知 `PROFILE=<quick|standard|refactor>`。Dev 按下�
 - **框架规则必读**：写代码前必须读对应子工程根 `AGENTS.md`（优先；没有则 `CLAUDE.md`），遵循其「关键框架模式」声明的框架规则，并按「参考文档」章节读取详细规则。禁止跳过子工程自声明的框架规则，凭通用记忆写码
 - **TDD 必须**：可测代码先写测试，确认红灯，再实现。框架耦合代码按降级策略处理，dev-log 标注边界
 - **verify.py 必须通过**：提交前运行 verify.py，全绿才能提交
+- **提交身份（硬性，2026-12-08）**：直接 `git commit`，用本机 git 身份；**禁止** `--author`、`git -c user.name/user.email`、`GIT_AUTHOR_*`，也禁止改仓库或全局的 `user.name` / `user.email`。提交前用 `git config user.name` 自检，author 必须是本机成员身份（blame、贡献统计、审计都看它）；历史里出现 `harness-dev` 这类占位身份时不要模仿
 - **测试桩纪律（Mockito）**：对 mock 方法打桩**抛异常**时，必须写 `doThrow(e).when(mock).method(...)`，
   **禁用** `when(mock.method(...)).thenThrow(e)` —— 后者在**打桩期就真实调用了**该 mock 方法，
   会**消耗**先前 `thenReturn` / `thenAnswer` 埋下的副作用（如实测中把已塞进返回集合的元素取走），

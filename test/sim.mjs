@@ -3727,6 +3727,8 @@ section('探针与等待纪律：probe.py 超时、Dev 探针限流、TE 轮内�
   ok('Dev 契约：整套 E2E 禁止、探针限 2 次且必须用 probe.py',
     dev.includes('probe.py') && dev.includes('同一脚本最多跑 2 次') && dev.includes('整套 E2E'));
   ok('Dev 契约：常规构建带 -o -q', dev.includes('`-o -q`'));
+  ok('Dev 契约：提交只用本机身份，禁止 --author / 改 user.name',
+    dev.includes('提交身份') && dev.includes('--author') && dev.includes('git config user.name'));
   ok('TE 契约：禁止 sleep 轮询、轮内复用后端',
     te.includes('wait_ready.py') && te.includes('禁止 sleep 轮询') && te.includes('轮内复用同一个后端'));
   ok('TE 契约：启动服务统一走 run-field（跨语言）并给出快速失败等待',
@@ -4547,8 +4549,13 @@ section('阅读纪律：分级读取、handoff 模板、文档索引与 doctor �
     const t = fs.readFileSync(tpl, 'utf8');
     return t.includes('≤150 行') && t.includes('≤6K 字符') && t.includes('禁止写「全文」');
   })());
+  ok('handoff 模板含提交纪律（禁止 --author）', (() => {
+    const t = fs.readFileSync(tpl, 'utf8');
+    return t.includes('提交纪律') && t.includes('--author');
+  })());
   const pm = fs.readFileSync(path.join(agentsDir, 'project-manager.md'), 'utf8');
   ok('PM 契约引用内置 handoff 模板与预算', pm.includes('template.py handoff.md') && pm.includes('模板内置在插件里') && pm.includes('≤150 行'));
+  ok('PM 契约要求 handoff 保留提交纪律', pm.includes('提交纪律') && pm.includes('--author'));
   ok('PM 契约禁止清单写全文并要求回看段', pm.includes('禁止写「全文」') && pm.includes('回看段'));
   ok('PM 契约含返工收敛（连续 2 次打回升级）', pm.includes('返工收敛') && pm.includes('连续 2 次打回'));
   ok('PM 契约收回报先读三段、不整份读交付物',

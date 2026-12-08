@@ -151,6 +151,7 @@ LOG_FILE=<仓库根绝对路径>/.harness/.logs/<TASK_NAME>/worker-<role>.log
   `python3 .harness/scripts/doc_index.py <文件>` 或 `grep -n '^## '` 现场取，PM 不要手写行号（会失效）。
 - 审批 1 前创建/更新：本轮目标、已确认决策（≤5 条，完整原文在 requirements）、AC 摘要、读取清单、未决风险。
 - Dev 完成后更新「改动文件 / 验证命令 / 已知风险」，CR/TE 以 handoff + 实际 diff 为输入。
+- **提交纪律**：「改动范围与验证」段固定保留一行——只用本机 git 身份提交，**禁止** `--author`、`git -c user.name/user.email` 或改 `user.name` / `user.email`（author 用于归属与审计）；Dev 提交前自检。
 - **回看段**：打回/返工时把原始问题原文摘 ≤3 条放进来，Worker 不再翻归档全文；只有回看段不足时，才授权定点读上一轮文件（单次 ≤200 行）。
 - 归档时 handoff 随本轮材料归档；下一轮重开先读 handoff，不重讲背景。
 

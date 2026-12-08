@@ -4,6 +4,13 @@ All notable changes to Harness Kit are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- 角色与 handoff 模板明确提交身份硬性约束：只用本机 git 身份提交，**禁止** `--author`、`git -c user.name/user.email`
+  或改 `user.name` / `user.email`；author 用于 blame、贡献统计与审计，避免 `harness-dev` 这类占位身份进入共享历史。
+
 ## [0.3.9] - 2026-12-07
 
 ### Changed
