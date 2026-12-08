@@ -6,6 +6,12 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- 归档预检的结论解析支持标题括号注解：`## 结论（人工特批，2026-12-08）` 这类带日期/缘由的标题现在被当作
+  最后结论段（此前不识别，判定回落到上一条 BLOCK，人或 PM 已审批却无法归档）；`## 结论与建议` 这类
+  非注解标题仍不算结论段。
+
 ### Changed
 
 - 角色与 handoff 模板明确提交身份硬性约束：只用本机 git 身份提交，**禁止** `--author`、`git -c user.name/user.email`

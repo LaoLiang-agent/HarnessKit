@@ -205,6 +205,10 @@ function readProfile(proposal) {
  *   ③ 全文显式「结论：PASS/BLOCK」（兼容没有 `## 结论` 标题、只在开头写一行的报告）；
  *   ④ 结论段内最后一个 PASS/BLOCK 标记（自由行文兜底）。
  * `<details>` 折叠的旧轮次存档先剔除，避免历史 BLOCK 干扰。返回 'PASS' | 'BLOCK' | null。
+ *
+ * 2026-12-08 修：人工特批常把日期/缘由写进标题（`## 结论（人工特批，2026-12-08）`），
+ * 旧版标题正则要求标题行只有「结论」，判定回落到上一条 BLOCK → 人已审批仍无法归档。
+ * 现允许标题尾部带一对全/半角括号注解；`## 结论与建议` 这类非注解标题仍不算结论段。
  */
 export function lastConclusion(text) {
   const cleaned = String(text ?? '').replace(/<details>[\s\S]*?<\/details>/gi, '');
@@ -212,7 +216,7 @@ export function lastConclusion(text) {
     const m = [...chunk.matchAll(/结论[*＊]*[:：][ \t]*`?\**\s*(PASS|BLOCK)(?![\w-])/gi)];
     return m.length > 0 ? m[m.length - 1][1].toUpperCase() : null;
   };
-  const headings = [...cleaned.matchAll(/^#{2,3}\s*\**\s*(结论|就绪自评)\s*\**\s*$/gm)];
+  const headings = [...cleaned.matchAll(/^#{2,3}\s*\**\s*(结论|就绪自评)\s*(?:[（(][^）)\n]*[）)])?\s*\**\s*$/gm)];
   if (headings.length === 0) return explicitIn(cleaned);
   const last = headings[headings.length - 1];
   const rest = cleaned.slice(last.index + last[0].length);
