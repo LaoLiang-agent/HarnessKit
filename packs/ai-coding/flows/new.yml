@@ -20,11 +20,12 @@ stages:
     gate: 把「## 模糊点」段列全：所有歧义、口径不明、验收模糊之处，用 ask_user_question 逐条交人澄清，question 以「HK:澄清」开头；禁止 AI 自行补全。bugfix 例外：缺陷报告本身即验收标准，无歧义可跳过
   - name: 定稿
     actor: PM
-    approval: 先在会话里发送一条可见消息（普通 assistant 文本，不是 reasoning）：标题「定稿 · <任务名>」，用 Markdown 链接列出 [proposal.md](.harness/deliverables/<任务名>/proposal.md)（有参考材料时一并链接 [inputs/INDEX.md](.harness/deliverables/<任务名>/inputs/INDEX.md)），写范围/Profile/验收与模糊点澄清结果；再调用 ask_user_question，question 以「HK:定稿 · <任务名>」开头，imDetail 写范围、Profile、验收标准、模糊点澄清结果，options 固定为 [{label:'✅ 定稿'},{label:'❌ 继续讨论'}]。人确认后把状态行改为「> **状态**：approved」
+    approval: 先在会话里发送一条可见消息（普通 assistant 文本，不是 reasoning）：标题「定稿 · <任务名>」，用 Markdown 链接列出 [proposal.md](.harness/deliverables/<任务名>/proposal.md)（有参考材料时一并链接 [inputs/INDEX.md](.harness/deliverables/<任务名>/inputs/INDEX.md)），写范围/Profile/验收与模糊点澄清结果；再调用 ask_user_question，question 以「HK:定稿 · <任务名>」开头，imDetail 写范围、Profile、验收标准、模糊点澄清结果，options 固定为 [{label:'✅ 定稿'},{label:'❌ 继续讨论'}]。人确认后把状态行改为「> **状态**：approved」；定稿只改 proposal.md，不要改看板状态
   - name: 交接
     actor: PM
     do:
       - 汇报「Bootstrap 完成 → proposal.md 已定稿（profile=<判定值>）」
       - 告知人「已定稿，自动续接引擎将自动进入 propose 阶段（BA→SA→RR），无需手动运行 /hk-propose」；若数分钟内未自动接力（如会话未绑定），再提示人手动运行 /hk-propose <任务名>
+      - 不要用 update_board.py 改状态：定稿后看板保持 PENDING，/hk-propose 会自动置 IN_PROGRESS；提前置 IN_PROGRESS 会让自动续接引擎不再触发 propose（任务静默停住）
 after:
   - Bootstrap 阶段硬红线：禁止修改 kit.json sources 与 e2e/ 下任何源码（护栏已强制）

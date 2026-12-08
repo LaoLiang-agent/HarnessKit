@@ -181,6 +181,9 @@ LOG_FILE=<仓库根绝对路径>/.harness/.logs/<TASK_NAME>/worker-<role>.log
 ## 看板与命令批处理纪律（2026-11-19 定）
 
 - `update_board.py` 只在阶段边界写：审批通过/打回、Worker 收工、阶段切换、归档。禁止每个工具调用后或每次心跳都刷新看板；同一阶段最多一次。
+- 全流程任务在 propose 开始前看板必须保持 `PENDING`：`/hk-new` 建任务就是这样，`IN_PROGRESS` 只由 `/hk-propose` 置。
+  `定稿`（proposal 状态行改 approved）不是看板阶段边界，**不要调 `update_board.py` 改状态**——提前置
+  `IN_PROGRESS` 会让自动续接引擎不再触发 propose，任务静默停住（2026-12-08 实测）。
 - 同一轮相关的 `git status` / `git log` / `git branch` / `ls` 合并成一条 bash；不要对同一状态重复执行相同命令。
 - 日志只看摘要：用 `tail`/`grep` 取失败行或最后几行，不整段回贴；测试命令一次跑完，不反复轮询。
 - PM 心跳保持现状（本次不调整心跳频率）。
