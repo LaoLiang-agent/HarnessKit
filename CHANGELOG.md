@@ -6,11 +6,16 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.10] - 2026-12-08
+
 ### Fixed
 
 - 归档预检的结论解析支持标题括号注解：`## 结论（人工特批，2026-12-08）` 这类带日期/缘由的标题现在被当作
   最后结论段（此前不识别，判定回落到上一条 BLOCK，人或 PM 已审批却无法归档）；`## 结论与建议` 这类
   非注解标题仍不算结论段。
+- **定稿后看板保持 PENDING**：bootstrap 定稿阶段只改 `proposal.md`，不再自行用 `update_board.py` 把看板置
+  `IN_PROGRESS`。propose 接力边只认 `PENDING`，提前改状态会让自动续接引擎扫描不到动作、任务静默停住；
+  `/hk-propose` 会自动置 `IN_PROGRESS`，误改后改回 `PENDING`，引擎下一轮（≤7s）自动接力。
 
 ### Changed
 
@@ -751,6 +756,7 @@ First public release.
   sample workspace; declared in `screenshots.json` for marketplace storefronts.
 
 [Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.9...HEAD
+[0.3.10]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.10
 [0.3.9]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.9
 [0.3.8]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.8
 [0.3.7]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.7

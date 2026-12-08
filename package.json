@@ -1,6 +1,6 @@
 {
   "name": "dsh-harness-kit",
-  "version": "0.3.9",
+  "version": "0.3.10",
   "description": "Multi-agent engineering workflow for DeepSeek Harness: roles, flows, guards and workspace assets.",
   "private": false,
   "license": "MIT",
@@ -57,9 +57,9 @@
     "screenshots.json"
   ],
   "highlights": [
-    "收尾只需 /hk-archive --finish：门禁、推送、解绑一次完成",
-    "设置页移除本地合入，归档统一推任务分支",
-    "快速修复的 --base 首次运行即生效"
+    "人审批通过后归档不再被拦：结论标题带日期也识别",
+    "定稿后看板保持 PENDING，自动续接不再静默停住",
+    "提交身份红线：禁止 --author、禁止改 git 身份"
   ],
   "dsh": {
     "bundle": {
