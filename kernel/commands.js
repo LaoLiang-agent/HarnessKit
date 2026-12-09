@@ -28,6 +28,7 @@ import { copyMaterials, cleanupStages } from './materials.js';
 import { writeBoardTarget, requireMember, readMember, readBoardSources } from './members.js';
 import { latestCompactionAttempt, readCompactionTick, readContextSettings, readContextBudget, autoCompactEnabled } from './compact.js';
 import { readDupStats, mergeReadDup, formatReadDup } from './readwatch.js';
+import { readMemoryStats } from './memory-stats.js';
 import { GATE_VALUES, VERDICT_GATES, verdictFile, writeVerdict, writeLocalAudit, resolveVerdict, lastVerdict, gateValue } from './verdicts.js';
 import { splitBoardRow } from './board.js';
 import { legacyApproval1, legacyProposalApproved, qualityGateState } from './gates.js';
@@ -1960,6 +1961,15 @@ async function hkDoctor({ agent, rawInput, ctx }) {
     if (fs.existsSync(path.join(harnessDir(ws), 'memory', 'index.md')) && fs.existsSync(path.join(harnessDir(ws), 'memory', 'cold.md'))) {
       const mc = await runPython([memIndex, 'check'], { cwd: ws, timeoutMs: 15_000 });
       lines.push(`- 记忆 hot/cold 索引：${mc.code === 0 ? `✅ ${(mc.stdout || '').trim()}` : `❌ ${(mc.stdout || mc.stderr || '').trim()}`}`);
+      // 资产级指标（数字）：配额使用 / 零使用 / 注入成本；只报数，不列条目名。
+      try {
+        const ms = readMemoryStats(ws);
+        const over = Object.entries(ms.quotaUsage ?? {}).filter(([, v]) => v.hot > v.quota);
+        const zero = ms.use?.zeroUse30d;
+        lines.push(`- 记忆资产：hot ${ms.entries.hot}（配额 ${Object.values(ms.quota).reduce((a, b) => a + b, 0)}）· cold ${ms.entries.cold} · pinned ${ms.entries.pinned}`
+          + ` · 零使用 ${zero == null ? '—' : `${Math.round(zero * 100)}%`} · 注入 ${((ms.rules?.chars ?? 0) + (ms.index?.chars ?? 0)).toLocaleString()} 字符`
+          + (over.length > 0 ? ` · ⚠️ 超配额：${over.map(([s2, v]) => `${s2} ${v.hot}/${v.quota}`).join('、')}` : ''));
+      } catch { /* 指标算不出来不阻断体检 */ }
     } else {
       lines.push('- 记忆 hot/cold 索引：⚠️ 尚未迁移（缺 memory/index.md 或 cold.md），运行 `/hk-init` 后执行 `python3 .harness/scripts/memory_index.py sync`');
     }

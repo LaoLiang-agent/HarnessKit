@@ -428,7 +428,11 @@ window.__ModuleLoader__.load({
     function insightSummary(d) {
       const n = (x) => (typeof x === 'number' ? x.toLocaleString() : '—');
       const tb = tokenBreakdown(d.totals ?? {});
-      return `覆盖率 ${d.coverage}${d.source === 'archive' ? ' · 归档快照' : ''} · ${d.totals?.agents ?? 0} 个 Agent · ${n(d.totals?.totalTokens)} tokens${tb.rate != null ? ` · 缓存命中率 ${pct(tb.rate)}` : ''} · ${dur(d.totals?.activeDurationMs)} 活跃`;
+      const mem = d.memory;
+      const memText = mem && (mem.injectedChars || mem.entriesReferenced)
+        ? ` · 记忆注入 ${n(mem.injectedChars ?? 0)} 字符 · 引用 ${mem.entriesReferenced ?? 0} 条`
+        : '';
+      return `覆盖率 ${d.coverage}${d.source === 'archive' ? ' · 归档快照' : ''} · ${d.totals?.agents ?? 0} 个 Agent · ${n(d.totals?.totalTokens)} tokens${tb.rate != null ? ` · 缓存命中率 ${pct(tb.rate)}` : ''} · ${dur(d.totals?.activeDurationMs)} 活跃${memText}`;
     }
 
     // 运行记录：公共视图，活动任务弹窗与历史任务弹窗共用。

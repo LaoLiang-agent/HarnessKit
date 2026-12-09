@@ -382,6 +382,7 @@ section('hk-archive 归档与预检');
   const metricEvents = [
     { type: 'request/header', time: metricT0, data: { header: { config: { provider: 'deepseek', model: 'flash', reasoningEffort: 'high' } } } },
     { type: 'turn/start', time: metricT0, data: { turn: 1 } },
+    { type: 'tool/call', time: metricT0 + 500, data: { name: 'read', arguments: JSON.stringify({ path: path.join(ws, '.harness/memory/entries/2026-12-09_backend_seen.md') }) } },
     { type: 'assistant/message', time: metricT0 + 1000, data: { message: { source: { provider: 'deepseek', model: 'flash' } }, usage: { inputTokens: 7, outputTokens: 3 } } },
     { type: 'turn/end', time: metricT0 + 2000, data: { turn: 1 } },
   ];
@@ -393,6 +394,8 @@ section('hk-archive 归档与预检');
   const metricFile = path.join(ws, '.harness/deliverables/_archive/t-metrics/metrics/R0.json');
   const metricData = fs.existsSync(metricFile) ? JSON.parse(fs.readFileSync(metricFile, 'utf8')) : null;
   ok('归档前绑定当前会话并采集真实 token', archivedBySession.kind === 'success' && metricData?.totals?.totalTokens === 10 && metricData?.agents?.[0]?.label === 'PM');
+  ok('归档快照含记忆指标（注入成本/引用数）', metricData?.memory?.injectedChars > 0 && metricData.memory.reads === 1 && metricData.memory.entriesReferenced === 1);
+  ok('读过的记忆条目落本机日志（供 touch --from-reads）', fs.readFileSync(path.join(ws, '.harness/local/memory-reads.jsonl'), 'utf8').includes('2026-12-09_backend_seen.md'));
 }
 
 section('归档收尾门禁失败不吞真因');
@@ -759,6 +762,63 @@ section('memory hot/cold 索引与自动降温');
   ok('hot 超配额 → check 点名并给出 cool 命令', over.code === 1 && /hot \d+ > quota 12/.test(over.out) && over.out.includes('cool --apply'));
   py('cool --apply');
   ok('降温后 check 通过', py('check').includes('PASS'));
+}
+
+section('memory 写入口：查重 / 默认 cold / 读后升 hot / 检索');
+{
+  const ws = mkws();
+  cleanups.push(ws);
+  fake(ws, 'services/backend/.git/HEAD', 'x');
+  await run('hk-init', '', ws);
+  const memory = path.join(ws, '.harness/memory');
+  const script = path.join(ws, '.harness/scripts/memory_index.py');
+  const py = (args) => execSync(`python3 ${script} ${args}`, { cwd: ws, encoding: 'utf8' });
+  const pyFail = (args) => {
+    try { return { code: 0, out: execSync(`python3 ${script} ${args}`, { cwd: ws, encoding: 'utf8' }) }; }
+    catch (e) { return { code: e.status, out: `${e.stdout || ''}${e.stderr || ''}` }; }
+  };
+  let draftSeq = 0;
+  const draft = (extra = '') => {
+    draftSeq += 1;
+    const file = path.join(ws, `draft-${draftSeq}.md`);
+    fs.writeFileSync(file, [
+      '---',
+      `id: M-20261209-backend-phm-dup${draftSeq}`,
+      'date: 2026-12-09',
+      'scope: backend',
+      'tags: [phm, feature-tree, dup]',
+      'areas: [services/backend/phm/**]',
+      'symptoms: ["getFeatureTreeForSensor returns null"]',
+      ...(extra ? [extra] : []),
+      '---',
+      '',
+      `# PHM 特征树返回 null ${draftSeq}`,
+      '',
+    ].join('\n'));
+    return file;
+  };
+  const made = py(`add --file ${draft()}`);
+  ok('add：默认 cold 且重建视图', made.includes('created') && made.includes('status=cold')
+    && !fs.readFileSync(path.join(memory, 'views/backend.md'), 'utf8').includes('phm-dup')
+    && fs.readFileSync(path.join(memory, 'cold.md'), 'utf8').includes('2026-12-09_backend_phm-dup1.md'));
+
+  const dup = pyFail(`add --file ${draft('symptom_key: phm-feature-tree')}`);
+  ok('add：同症状的疑似重复被拦下（给合并建议）', dup.code === 1 && dup.out.includes('疑似重复'));
+  const forced = py(`add --file ${draft('symptom_key: phm-feature-tree-2')} --force --task phm-x`);
+  ok('add：--force 放行并记 source_task', forced.includes('created') && fs.readdirSync(path.join(memory, 'entries')).some((f) => f.startsWith('2026-12-09_backend_') && fs.readFileSync(path.join(memory, 'entries', f), 'utf8').includes('source_task: phm-x')));
+
+  fs.mkdirSync(path.join(ws, '.harness/local'), { recursive: true });
+  fs.writeFileSync(path.join(ws, '.harness/local/memory-reads.jsonl'),
+    `${JSON.stringify({ file: '2026-12-09_backend_phm-dup1.md', at: new Date().toISOString() })}\n`);
+  const touched = py('touch --from-reads --days 3');
+  ok('touch --from-reads：读过的 cold 条目升 hot 并进视图', touched.includes('touched') && fs.readFileSync(path.join(memory, 'views/backend.md'), 'utf8').includes('2026-12-09_backend_phm-dup1.md'));
+
+  const found = py('search --terms getFeatureTree --scope backend');
+  ok('search：命中条目并给读取路径', found.includes('backend') && found.includes('read .harness/memory/entries/'));
+  const stats = JSON.parse(py('stats --json'));
+  ok('stats：配额/使用/重复/索引字符齐全', stats.entries.total >= 2 && stats.quota.backend === 12
+    && typeof stats.use.zeroUse30d === 'number' && typeof stats.index.chars === 'number'
+    && typeof stats.dup.suspects === 'number' && stats.quotaUsage.backend.hot <= 12);
 }
 
 // ---------------------------------------------------------------- 任务名：ASCII / --auto

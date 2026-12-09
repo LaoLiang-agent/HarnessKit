@@ -525,7 +525,13 @@ def cmd_add(args):
     if any(e["id"] == ident for e in entries):
         raise SystemExit(f"id 已存在：{ident}（合并请用 --supersedes；确需覆盖用 --force）")
     date = fm["date"].strip()[:10]
-    file_name = f"{date}_{scope}_{_slugify(fm.get('slug') or ident.split('-')[-1] or body.strip().splitlines()[0] if body.strip() else ident)}.md"
+    prefix = f"M-{date.replace('-', '')}-{scope}-"
+    slug = (fm.get("slug") or "").strip()
+    if not slug and ident.startswith(prefix):
+        slug = ident[len(prefix):]
+    if not slug:
+        slug = ident.split("-")[-1]
+    file_name = f"{date}_{scope}_{_slugify(slug)}.md"
     if src.name.endswith(".md") and re.match(r"^\d{4}-\d{2}-\d{2}_", src.name):
         file_name = src.name
     title = ""
@@ -688,7 +694,7 @@ def cmd_touch(args):
             except json.JSONDecodeError:
                 continue
             at = parse_date(str(row.get("at", "")))
-            ident = str(row.get("id", ""))
+            ident = str(row.get("id") or row.get("file") or "")
             if not ident or (at is not None and at < cutoff):
                 continue
             if ident in seen:

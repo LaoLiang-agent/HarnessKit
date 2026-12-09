@@ -7,6 +7,7 @@ import { harnessDir } from './paths.js';
 import { readTaskSessions } from './bindings.js';
 import { readCompactionRecord, readContextSettings, readContextBudget, autoCompactEnabled } from './compact.js';
 import { readDupStats } from './readwatch.js';
+import { readMemoryStats, memoryReadsIn, logMemoryReads, entriesWithSourceTask } from './memory-stats.js';
 
 const USAGE_KEYS = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens'];
 
@@ -183,8 +184,9 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
   const idList = [...ids];
   if (idList.length === 0) {
     return {
-      schemaVersion: 1, generatedAt, coverage: 'unavailable', window: taskWindow,
-      agents: [], totals: totalOf([]), notes: ['任务没有可读的会话绑定'],
+      schemaVersion: 2, generatedAt, coverage: 'unavailable', window: taskWindow,
+      agents: [], totals: totalOf([]), memory: { entriesReferenced: 0, entriesAdded: 0, reads: 0 },
+      notes: ['任务没有可读的会话绑定'],
     };
   }
 
@@ -443,13 +445,41 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
       headroomTokens: compaction.headroomTokens,
     };
   }
+  // 记忆指标（资产态）：成本 = 通用法则 + 路由表注入的字符；产出 = 被引用/新增的条目。
+  // 读过哪些条目从会话事件里认（路径必须落在 .harness/memory/entries/），只记文件名，不记内容。
+  const windowEvents = eventsInTaskWindow([...snapshots.values()].flatMap((snap) => snap.events ?? []), windowStart);
+  const reads = memoryReadsIn(windowEvents, ws);
+  const loggedReads = logMemoryReads(ws, reads);
+  const asset = readMemoryStats(ws);
+  const added = entriesWithSourceTask(ws, task);
+  const handoffRefs = new Set();
+  for (const rel of [`deliverables/${task}/handoff.md`, `deliverables/_archive/${task}/handoff.md`]) {
+    try {
+      const text = fs.readFileSync(path.join(harnessDir(ws), rel), 'utf8');
+      for (const m of text.matchAll(/entries\/([^)\s]+\.md)/g)) handoffRefs.add(m[1]);
+    } catch { /* 没有 handoff 就跳过 */ }
+  }
+  const memory = {
+    entriesReferenced: new Set([...reads.map((r) => r.file), ...handoffRefs]).size,
+    entriesAdded: added.length,
+    reads: reads.length,
+    readsRecorded: loggedReads,
+    // 「注入成本」= 每次任务必读的 通用法则 + 路由表；分域视图按需读，不计入基线。
+    injectedChars: (asset.rules?.chars ?? 0) + (asset.index?.chars ?? 0),
+    hot: asset.entries.hot,
+    cold: asset.entries.cold,
+    pinned: asset.entries.pinned,
+    zeroUse30d: asset.use.zeroUse30d,
+    quotaOver: Object.entries(asset.quotaUsage ?? {}).filter(([, v]) => v.hot > v.quota).map(([scope]) => scope),
+  };
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     generatedAt,
     coverage,
     window: taskWindow,
     agents,
     totals,
+    memory,
     // 面板诊断用：阈值改在哪个文件、本任务最近一次 HK 压缩的结果
     compaction: readCompactionRecord(ws, task),
     // 本工作区的压缩预算（与 DSH 全局阈值对比用）
