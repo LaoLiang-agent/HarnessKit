@@ -421,6 +421,31 @@ section('归档收尾门禁失败不吞真因');
   ok('门禁修复后 --finish 通过并清记录', rerun.kind === 'success' && !readTaskArchiveFinalize(ws, 'gate-fin'));
 }
 
+section('归档收尾自动处理 memory hot 超限');
+{
+  // 并行任务各加一条记忆、合并取并集 → hot 越过 30 是常态；门禁不该把收尾堵死，
+  // 按脚本自己的补救办法（cool）自动冷藏最老条目后继续（2026-12-09 两次实测）。
+  const ws = mkws();
+  cleanups.push(ws);
+  fake(ws, 'services/backend/.git/HEAD', 'x');
+  await run('hk-init', '', ws);
+  await setMember(ws);
+  await run('hk-fix', 'hot-over 描述 --light', ws);
+  fs.appendFileSync(path.join(ws, '.harness/deliverables/hot-over/bugfix.md'), '\n\n裁决：轻量\n');
+  const archived = await run('hk-archive', 'hot-over', ws);
+  ok('前置：归档成功', archived.kind === 'success');
+  for (let i = 0; i < 31; i += 1) {
+    fake(ws, `.harness/memory/entries/2026-12-01_backend_hot-${i}.md`,
+      `---\nid: M-20261201-backend-hot-${i}\ndate: 2026-12-01\nscope: backend\ntags: [t]\nareas: []\nsymptoms: ["s"]\nstatus: hot\n---\n# hot ${i}\n`);
+  }
+  execFileSync('python3', ['.harness/scripts/memory_index.py', 'sync'], { cwd: ws, encoding: 'utf8' });
+  const rerun = await run('hk-archive', 'hot-over --finish', ws);
+  ok('hot 超限 → 自动冷藏后收尾通过', rerun.kind === 'success' && rerun.text.includes('自动冷藏'));
+  let postCheck = '';
+  try { postCheck = execFileSync('python3', ['.harness/scripts/memory_index.py', 'check'], { cwd: ws, encoding: 'utf8' }); } catch { postCheck = 'FAILED'; }
+  ok('冷藏后 check 通过且 hot=30', postCheck.includes('hot=30'));
+}
+
 // ---------------------------------------------------------------- guards
 section('红线护栏');
 {
@@ -5694,6 +5719,17 @@ section('结论解析：就绪/归档门禁的 PASS/BLOCK');
     lastConclusion('## 结论\n\nPASS（R1）\n\n## 结论（重试 2，2026-12-08）\n\nBLOCK（功能 bug）\n') === 'BLOCK');
   ok('非注解标题（结论与建议）不当作结论段',
     lastConclusion('## 结论\n\nPASS（R1，0 项）\n\n## 结论与建议\n\nBLOCK 风险清单…\n') === 'PASS');
+  // 2026-12-09 事故：人工验收补充段首行写「**人工验收 PASS（2026-12-09）**。」（判定不在行首），
+  // 下文又引用「原 BLOCK 判定保留为历史」，旧实现落到「段内最后一个标记」→ 误判 BLOCK。
+  ok('人工验收补充段首行带说明词、正文引用原 BLOCK → PASS',
+    lastConclusion('## 结论\n\n**BLOCK（环境阻塞）**\n\n待裁决…\n\n'
+      + '## 结论（人工验收补充 · 2026-12-09）\n\n**人工验收 PASS（2026-12-09）**。\n\n'
+      + '- **历史保留**：上文原 **BLOCK（环境阻塞）** 判定保留为历史，不被本段推翻。\n') === 'PASS');
+  ok('补充段首行判 BLOCK、下文误引 PASS 仍判 BLOCK',
+    lastConclusion('## 结论\n\nPASS（R1）\n\n## 结论（复测 · 2026-12-09）\n\n**复测仍 BLOCK（2 项）**。\n\n'
+      + '说明：R1 的 PASS 项未回归。\n') === 'BLOCK');
+  ok('补充段首行同时出现 PASS 与 BLOCK 判为歧义，按末标记保守兜底',
+    lastConclusion('## 结论\n\n**人工验收 PASS，原 BLOCK 已接受（2026-12-09）**。\n') === 'BLOCK');
 }
 
 // ---------------------------------------------------------------- 读重复观测

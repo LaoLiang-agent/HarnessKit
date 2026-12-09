@@ -76,6 +76,16 @@ window.__ModuleLoader__.load({
     const newBatchId = () => {
       try { return crypto.randomUUID(); } catch { return `hk-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`; }
     };
+    // 任务名规则与内核 TASK_NAME_RE 一致（英文/数字开头，可含 -_）；用于输入即提示，
+    // 避免用户输入中文后「立项」按钮无声禁用、不知道哪里错了。
+    const TASK_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+    const taskNameError = (value) => {
+      const name = String(value ?? '').trim();
+      if (!name || TASK_NAME_PATTERN.test(name)) return '';
+      if (/[\u3400-\u9fff\uf900-\ufaff]/.test(name)) return '任务名不能含中文：请改用英文/数字/-_，或留空自动起名';
+      if (!/^[A-Za-z0-9]/.test(name)) return '任务名需以英文或数字开头';
+      return '任务名只能包含英文、数字、- 和 _';
+    };
 
     const S = {
       wrap: { display: 'flex', flexDirection: 'column', height: '100%', fontSize: 13, lineHeight: 1.5, color: V.text, overflow: 'hidden' },
@@ -1290,6 +1300,14 @@ window.__ModuleLoader__.load({
         );
       };
 
+      // 立项门槛与原因：中文等非法任务名 / 缺描述 / 上传中都会禁用「立项」，
+      // 这里把原因显式写在按钮旁，不让用户对着灰色按钮猜。
+      const taskNameErr = modal ? taskNameError(modal.name) : '';
+      const createBlockedReason = !(modal?.desc ?? '').trim() ? '请先填写一句话需求描述'
+        : taskNameErr ? taskNameErr
+          : uploading ? '参考材料上传中，请稍候…'
+            : busy ? '正在处理上一步…' : '';
+
       return h('div', { style: S.wrap, className: 'hk-root' }, header,
         h('div', { style: S.body },
           updateInfo?.updateAvailable && showUpdate && h('div', {
@@ -1439,7 +1457,22 @@ window.__ModuleLoader__.load({
                 ? '简单 bug 修复：跳过文档审批，PM 评估质量门后交你裁决（轻量=只开发+验证）'
                 : '完整流程：提案澄清 → 流程判定 → 人工审批 → 开发实施'),
             h('div', { style: S.field }, h('label', { style: S.label }, '任务名（可选，留空自动按描述生成英文短名）'),
-              h('input', { style: S.input, value: modal.name, autoFocus: true, placeholder: '留空自动起名；仅限英文/数字/-_', onChange: (e) => setModal({ ...modal, name: e.target.value }) })),
+              h('input', {
+                style: { ...S.input, ...(taskNameErr ? { borderColor: V.err, boxShadow: `0 0 0 1px ${V.err}` } : {}) },
+                value: modal.name,
+                autoFocus: true,
+                placeholder: '留空自动起名；仅限英文/数字/-_',
+                'aria-invalid': taskNameErr ? 'true' : 'false',
+                onChange: (e) => setModal({ ...modal, name: e.target.value }),
+              }),
+              h('div', { style: { fontSize: 11, color: taskNameErr ? V.err : V.sub, marginTop: 3, lineHeight: 1.5 } },
+                taskNameErr
+                  ? `⚠️ ${taskNameErr}`
+                  : '仅限英文、数字、- 和 _（不能含中文）；中文需求写在下方描述里，任务名留空即自动起名。'),
+              taskNameErr && h('button', {
+                style: { ...S.btn(false), padding: '2px 8px', fontSize: 11, marginTop: 4 },
+                onClick: () => setModal({ ...modal, name: '' }),
+              }, '清空任务名，改用自动起名')),
             h('div', { style: S.field }, h('label', { style: S.label }, '一句话需求描述'),
               h('input', { style: S.input, value: modal.desc, onChange: (e) => setModal({ ...modal, desc: e.target.value }) })),
             h('div', { style: S.field },
@@ -1470,7 +1503,15 @@ window.__ModuleLoader__.load({
                 h('button', {
                   style: S.btn(false),
                   onClick: () => {
-                    if (browse) { setBrowse(null); return; }
+                    if (browse) {
+                      // 收起不丢勾选：还有勾选未加入时先提示，避免用户以为已经加过了。
+                      if ((browse.selected ?? []).length > 0) {
+                        toast(`还有 ${browse.selected.length} 项已勾选但未加入参考材料：请先点「添加所选」`, false);
+                        return;
+                      }
+                      setBrowse(null);
+                      return;
+                    }
                     const cur = (modal.pathDraft ?? '').trim();
                     browseInto(cur.includes('/') ? cur.slice(0, cur.lastIndexOf('/')) : '');
                   },
@@ -1492,21 +1533,25 @@ window.__ModuleLoader__.load({
                 })),
               h('div', { style: { fontSize: 11, color: V.sub, marginTop: 2 } },
                 `工作区文件/目录会按原样拷入任务 inputs/；本机文件可多选或拖入，同样归档。最多 ${MATERIAL_MAX_FILES} 项、合计 ${humanSize(MATERIAL_MAX_BYTES)}。`),
-              (modal.refs ?? []).length > 0 && h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, marginTop: 6 } },
-                (modal.refs ?? []).map((r) => h('div', {
-                  key: r.path,
-                  title: r.path,
-                  style: { display: 'flex', alignItems: 'center', gap: 6, padding: '3px 6px', border: `1px solid ${V.border2}`, borderRadius: 6, background: V.fieldBg, fontSize: 11 },
-                },
-                  h('span', null, refIcon(r)),
-                  h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, r.name || refName(r.path)),
-                  r.kind === 'dir' && h('span', { style: { color: V.sub, flexShrink: 0 } }, '目录'),
-                  r.kind === 'upload' && h('span', { style: { color: V.sub, flexShrink: 0 } }, humanSize(r.size) || '本机'),
-                  h('button', {
-                    style: { ...S.btn(false), padding: '0 6px', fontSize: 11, lineHeight: '18px', flexShrink: 0 },
-                    title: '移除',
-                    onClick: () => removeRef(r.path),
-                  }, '×')))),
+              (modal.refs ?? []).length > 0
+                ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, marginTop: 6 } },
+                  h('div', { style: { fontSize: 11, color: V.ok } }, `✅ 已加入 ${(modal.refs ?? []).length} 项参考材料（立项时随任务归档）：`),
+                  (modal.refs ?? []).map((r) => h('div', {
+                    key: r.path,
+                    title: r.path,
+                    style: { display: 'flex', alignItems: 'center', gap: 6, padding: '3px 6px', border: `1px solid ${V.border2}`, borderRadius: 6, background: V.fieldBg, fontSize: 11 },
+                  },
+                    h('span', null, refIcon(r)),
+                    h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, r.name || refName(r.path)),
+                    r.kind === 'dir' && h('span', { style: { color: V.sub, flexShrink: 0 } }, '目录'),
+                    r.kind === 'upload' && h('span', { style: { color: V.sub, flexShrink: 0 } }, humanSize(r.size) || '本机'),
+                    h('button', {
+                      style: { ...S.btn(false), padding: '0 6px', fontSize: 11, lineHeight: '18px', flexShrink: 0 },
+                      title: '移除',
+                      onClick: () => removeRef(r.path),
+                    }, '×'))))
+                : h('div', { style: { fontSize: 11, color: V.sub, marginTop: 6, padding: '4px 8px', border: `1px dashed ${V.border2}`, borderRadius: 6 } },
+                  '尚未加入参考材料。点「浏览…」在工作区里勾选后，还要点「添加所选」才会加入；本机文件用「上传文件…」或直接拖进来。'),
               // 工作区内浏览：可跨目录多选；目录可整目录引用（原型文件夹）
               browse && h('div', { style: { marginTop: 6, border: `1px solid ${V.border2}`, borderRadius: 6, padding: '6px 8px', fontSize: 12, maxHeight: 220, overflowY: 'auto', background: V.fieldBg } },
                 h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4, color: V.sub, flexWrap: 'wrap' } },
@@ -1521,13 +1566,28 @@ window.__ModuleLoader__.load({
                     onClick: () => addRefs([{ path: browse.dir, kind: 'dir' }]),
                   }, '引用当前目录') : null,
                   h('button', {
-                    style: { ...S.btn(false), padding: '1px 8px', fontSize: 11 },
+                    style: (browse.selected ?? []).length > 0
+                      ? { ...S.btn(false, true), padding: '4px 14px', fontSize: 12, fontWeight: 600, boxShadow: `0 0 0 2px color-mix(in srgb, ${V.brand} 30%, transparent)` }
+                      : { ...S.btn(true), padding: '1px 8px', fontSize: 11 },
                     disabled: !(browse.selected ?? []).length,
+                    title: (browse.selected ?? []).length > 0 ? '把勾选的文件加入参考材料' : '先勾选文件；勾选后这里会变亮',
                     onClick: () => {
-                      addRefs(browse.selected ?? []);
+                      const picked = browse.selected ?? [];
+                      if (picked.length === 0) return;
+                      addRefs(picked);
                       setBrowse((b) => ({ ...b, selected: [] }));
+                      toast(`已加入 ${picked.length} 项参考材料（立项时会随任务归档）`, true);
                     },
                   }, `添加所选（${(browse.selected ?? []).length}）`)),
+                h('div', {
+                  style: {
+                    fontSize: 11, marginBottom: 4, lineHeight: 1.5,
+                    color: (browse.selected ?? []).length > 0 ? V.brand : V.sub,
+                    fontWeight: (browse.selected ?? []).length > 0 ? 600 : 400,
+                  },
+                }, (browse.selected ?? []).length > 0
+                  ? `已勾选 ${(browse.selected ?? []).length} 项，还没加入 —— 点上方蓝底「添加所选（${(browse.selected ?? []).length}）」才会生效。`
+                  : '勾选文件名（可多选，目录点进去继续勾）；勾选后要点「添加所选」才会加入参考材料。'),
                 browse.loading && h('div', { style: { color: V.sub, padding: '4px 2px' } }, '加载中…'),
                 browse.error && h('div', { style: { color: V.err, padding: '4px 2px' } }, browse.error),
                 !browse.loading && !browse.error && (browse.entries?.length
@@ -1569,18 +1629,25 @@ window.__ModuleLoader__.load({
                 }))),
               h('div', { style: { fontSize: 11, color: V.sub, marginTop: 2 } },
                 '内核会从所选基线新建 feat/harness-<任务> 开发分支；归档默认合回该基线，同时作为 BA/SA/RR 的分析基点。')),
-            h('div', { style: { display: 'flex', gap: 8, justifyContent: 'flex-end' } },
+            h('div', { style: { display: 'flex', gap: 8, justifyContent: 'flex-end', alignItems: 'center', flexWrap: 'wrap' } },
+              createBlockedReason && h('div', { style: { fontSize: 11, color: V.warn, marginRight: 'auto', maxWidth: 250, lineHeight: 1.5 } },
+                `⛔ 暂不能立项：${createBlockedReason}`),
               h('button', { style: S.btn(false), onClick: closeTaskModal }, '取消'),
               h('button', {
-                style: S.btn(!modal.desc.trim() || (modal.name.trim() && !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(modal.name.trim())) || busy || !!uploading, true),
-                disabled: !modal.desc.trim() || (modal.name.trim() && !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(modal.name.trim())) || busy || !!uploading,
+                style: S.btn(!!createBlockedReason, true),
+                disabled: !!createBlockedReason,
+                title: createBlockedReason || '创建立项并进入专属会话',
                 onClick: () => {
+                  if (createBlockedReason) return;
                   const mode = modal.mode ?? 'new';
                   const name = modal.name.trim() || '--auto';
                   const refs = modal.refs ?? [];
-                  const files = refs.map((r) => ` --file ${quoteArg(r.path)}`).join('');
+                  // 兜底：浏览里勾了却忘了点「添加所选」的，也一并带上，避免静默丢参考材料。
+                  const stragglers = (browse?.selected ?? []).filter((s) => !refs.some((r) => r.path === s.path));
+                  const files = [...refs, ...stragglers].map((r) => ` --file ${quoteArg(r.path)}`).join('');
                   const basePairs = Object.entries(modal.base ?? {}).filter(([, b]) => (b ?? '').trim()).map(([r, b]) => `${r}:${b.trim()}`);
                   const base = basePairs.length > 0 ? ` --base ${basePairs.join(',')}` : '';
+                  if (stragglers.length > 0) toast(`已顺带加入 ${stragglers.length} 项已勾选但未点「添加所选」的参考材料`, true);
                   runFresh(mode === 'fix' ? `/hk-fix ${name} ${modal.desc.trim()}${files}${base}` : `/hk-new ${name} ${modal.desc.trim()}${files}${base}`);
                   uploadBatch.current = null;
                   setModal(null);

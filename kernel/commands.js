@@ -215,6 +215,8 @@ function readProfile(proposal) {
  * 「R1 的 BLOCK 项已闭环」，旧实现取段内最后一个 PASS/BLOCK → 误判 BLOCK）：
  *   ① 结论段内的「结论：PASS/BLOCK」显式行；
  *   ② 结论段的**第一行**行首 PASS/BLOCK（允许列表符与加粗，覆盖「PASS（R2，0 项）」写法）；
+ *   ②' 结论段第一行只有一种 PASS/BLOCK 标记时取它（覆盖「**人工验收 PASS（2026-12-09）**。」这种
+ *      前置说明词、判定不在行首的人工补充段；同行同时出现两种标记则视为歧义，交给④）；
  *   ③ 全文显式「结论：PASS/BLOCK」（兼容没有 `## 结论` 标题、只在开头写一行的报告）；
  *   ④ 结论段内最后一个 PASS/BLOCK 标记（自由行文兜底）。
  * `<details>` 折叠的旧轮次存档先剔除，避免历史 BLOCK 干扰。返回 'PASS' | 'BLOCK' | null。
@@ -222,6 +224,10 @@ function readProfile(proposal) {
  * 2026-12-08 修：人工特批常把日期/缘由写进标题（`## 结论（人工特批，2026-12-08）`），
  * 旧版标题正则要求标题行只有「结论」，判定回落到上一条 BLOCK → 人已审批仍无法归档。
  * 现允许标题尾部带一对全/半角括号注解；`## 结论与建议` 这类非注解标题仍不算结论段。
+ *
+ * 2026-12-09 修：人工验收补充段首行写成「**人工验收 PASS（2026-12-09）**。」（判定前有说明词），
+ * 行首规则不命中，落到④「段内最后一个标记」，被下文「原 BLOCK 判定保留为历史」的引用带偏 → 误判
+ * BLOCK。现新增②'：首行只出现一种判定标记时直接取它。
  */
 export function lastConclusion(text) {
   const cleaned = String(text ?? '').replace(/<details>[\s\S]*?<\/details>/gi, '');
@@ -240,6 +246,10 @@ export function lastConclusion(text) {
   const firstLine = section.split('\n').map((l) => l.trim()).find(Boolean) ?? '';
   const head = firstLine.match(/^(?:[-*+]\s+)?(?:\*\*|__)?\s*(PASS|BLOCK)(?![\w-])/);
   if (head) return head[1].toUpperCase();
+  // ②'：判定不在行首（如「**人工验收 PASS（2026-12-09）**。」）——首行只有一种标记时以它为准；
+  // 首行同时提到 PASS 和 BLOCK（如「上一轮 BLOCK，本轮 PASS」）视为歧义，继续走④。
+  const firstTokens = [...new Set([...firstLine.matchAll(/(PASS|BLOCK)(?![\w-])/g)].map((m) => m[1].toUpperCase()))];
+  if (firstTokens.length === 1) return firstTokens[0];
   const explicitDoc = explicitIn(cleaned);
   if (explicitDoc) return explicitDoc;
   const tokens = [...section.matchAll(/(PASS|BLOCK)(?![\w-])/g)];
@@ -1298,11 +1308,25 @@ async function finishArchivedTask(ws, task) {
   }
   const mem = path.join(hd, 'scripts', 'memory_index.py');
   if (fs.existsSync(mem)) {
-    const r = await runPython([mem, 'check'], { cwd: ws, timeoutMs: 120_000 });
+    let r = await runPython([mem, 'check'], { cwd: ws, timeoutMs: 120_000 });
+    // hot 超限不该堵死收尾：并行任务各加一条记忆、合并取并集后必然越过上限
+    // （2026-12-09 连续两次：31→30、33→30）。脚本自己的补救办法就是 cool，
+    // 这里按它给的 max 值自动冷藏最老的非 pinned 条目再复核，结果写进输出。
+    const over = r.code !== 0 && /hot index has \d+ entries \(max (\d+)\)/.test(`${r.stdout}${r.stderr}`);
+    if (over) {
+      const maxHot = Number(`${r.stdout}${r.stderr}`.match(/hot index has \d+ entries \(max (\d+)\)/)[1]) || 30;
+      const cool = await runPython([mem, 'cool', '--days', '60', '--max-hot', String(maxHot), '--apply'], { cwd: ws, timeoutMs: 120_000 });
+      const cooled = (String(cool.stdout ?? '').match(/^COOL .+$/gm) ?? []).length;
+      r = await runPython([mem, 'check'], { cwd: ws, timeoutMs: 120_000 });
+      if (r.code !== 0) {
+        return fail('gates', 'memory_index check 未通过', `Memory 索引检查未通过（已自动冷藏 ${cooled} 条仍未达标），收尾未完成：\n${pythonFailureDetail(r)}\n\n修复后重跑 \`/hk-archive ${task} --finish\`。`);
+      }
+      checks.push(`memory hot 超限 → 自动冷藏 ${cooled} 条（hot ≤ ${maxHot}）`);
+    }
     if (r.code !== 0) {
       return fail('gates', 'memory_index check 未通过', `Memory 索引检查未通过，收尾未完成：\n${pythonFailureDetail(r)}\n\n修复后重跑 \`/hk-archive ${task} --finish\`。`);
     }
-    checks.push('memory_index check PASS');
+    if (!over) checks.push('memory_index check PASS');
   }
 
   // 2. 资产（embedded 布局不推，交给根仓库）
