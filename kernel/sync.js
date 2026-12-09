@@ -102,23 +102,51 @@ export function mergeBoardText(baseText, oursText, theirsText) {
   return out.join('\n');
 }
 
+/** 冲突标记行（`<<<<<<<`/`=======`/`>>>>>>>`）与 git 的 `\ No newline` 提示。 */
+const CONFLICT_MARKER_RE = /^(?:<{7}|={7}|>{7})/;
+
+/** 一个文件是否真的被写进了完整冲突标记（= 手解没收尾 / autostash pop 崩在这里）。 */
+export function hasConflictMarkers(text) {
+  return /^<{7}/m.test(String(text ?? '')) && /^={7}/m.test(String(text ?? '')) && /^>{7}/m.test(String(text ?? ''));
+}
+
 /**
  * 纯追加文件（claims.json / index 类）的三路合并：保留 base 行，再补双方新增行，按行去重。
  * 要求严格前缀追加会漏掉 EOL 归一/重排序后的同一语义文件；行级并集足够安全。
+ *
+ * 两个容易踩的坑（0.3.11 之前都在犯）：
+ * - `split('\n')` 在每个输入末尾都留一个空串，直接拼进去会在**每条追加行之间插空行**，
+ *   反复同步后 claims.json 就变成「一堆空行」；
+ * - 空行不该被三路各自重复计入。这里先按文件类型归一：JSONL 一律不留空行，
+ *   Markdown 索引最多保留一行空行（保留 base 的段落分隔，不随合并增长）。
  */
-export function mergeAppendText(baseText, oursText, theirsText) {
+export function mergeAppendText(baseText, oursText, theirsText, { dropBlanks = false } = {}) {
   const seen = new Set();
   const out = [];
-  for (const text of [baseText, oursText, theirsText]) {
-    for (const line of String(text ?? '').split('\n')) {
-      if (line.trim()) {
-        if (seen.has(line)) continue;
-        seen.add(line);
-      }
+  const linesOf = (text) => {
+    const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
+    while (lines.length > 0 && !lines[lines.length - 1].trim()) lines.pop(); // 去掉 split 的尾空串
+    return lines;
+  };
+  // 先按 base 定版面：空行只来自 base，合并不会给文件「长出」新的空行。
+  for (const line of linesOf(baseText)) {
+    if (!line.trim()) {
+      if (!dropBlanks && out.length > 0 && out[out.length - 1].trim()) out.push('');
+      continue;
+    }
+    if (CONFLICT_MARKER_RE.test(line) || seen.has(line)) continue;
+    seen.add(line);
+    out.push(line);
+  }
+  // 再补双方新增行；追加侧的空行只表示分块，不引入布局。
+  for (const text of [oursText, theirsText]) {
+    for (const line of linesOf(text)) {
+      if (!line.trim() || CONFLICT_MARKER_RE.test(line) || seen.has(line)) continue;
+      seen.add(line);
       out.push(line);
     }
   }
-  while (out.length > 0 && out[out.length - 1] === '') out.pop();
+  while (out.length > 0 && !out[out.length - 1].trim()) out.pop();
   return out.length ? `${out.join('\n')}\n` : '';
 }
 
@@ -230,7 +258,8 @@ async function conflictMergeText(g, rel) {
   }
   if (isAppendOnly(rel)) {
     // 双方各自新建同一文件（无 base）也按并集处理：追加日志不该转人工。
-    return mergeAppendText(base.code === 0 ? base.stdout : '', ours.stdout, theirs.stdout);
+    // JSONL（claims.json）不留空行；Markdown 索引保留 base 的段落分隔。
+    return mergeAppendText(base.code === 0 ? base.stdout : '', ours.stdout, theirs.stdout, { dropBlanks: rel.endsWith('.json') });
   }
   return null;
 }
@@ -244,24 +273,38 @@ export async function autoMergeConflictedFile(g, hd, rel) {
   return add.code === 0;
 }
 
+/**
+ * 提交前清掉「冲突标记被当内容」的残留（手解冲突没解完，或 autostash pop 冲突后
+ * 又跑了一次同步）：追加日志类文件能按行并集确定性修好；其余文件一律阻止提交。
+ *
+ * 为什么必须在 `git add` 之后查：`add -A` 会把未解决的文件原样进索引，
+ * 随后 commit 就把 `<<<<<<<` 写进历史（2026-12-09 claims.json 实测已发生）。
+ */
+async function repairStagedConflictMarkers(g, hd) {
+  const listed = await g(['grep', '--cached', '-l', '-E', '^<{7}', '--', '.']);
+  const staged = listed.code === 0 ? listed.stdout.split('\n').map((s) => s.trim()).filter(Boolean) : [];
+  const repaired = [];
+  const blocked = [];
+  for (const rel of staged) {
+    const abs = path.join(hd, rel);
+    if (!fs.existsSync(abs)) continue;
+    const text = fs.readFileSync(abs, 'utf8');
+    if (!hasConflictMarkers(text)) continue; // 只是正文里出现 <<<<<<<，不是整段冲突
+    if (!isAppendOnly(rel) && !isMemberBoard(rel)) { blocked.push(rel); continue; }
+    const fixed = mergeAppendText('', text, '', { dropBlanks: rel.endsWith('.json') });
+    if (!fixed) { blocked.push(rel); continue; }
+    fs.writeFileSync(abs, fixed, 'utf8');
+    await g(['add', '--', rel]);
+    repaired.push(rel);
+  }
+  return { repaired, blocked };
+}
+
 /** 收尾 pull --rebase --autostash 留下的 autostash 副本（已重新应用到工作区时）。 */
 async function dropAutostash(g) {
   const list = (await g(['stash', 'list'])).stdout.trim().split('\n').filter(Boolean);
   const idx = list.findIndex((l) => /autostash$/.test(l));
   if (idx >= 0) await g(['stash', 'drop', `stash@{${idx}}`]);
-}
-
-/** 冲突文件里只有 kit.json 时按结构合并解掉；解不了返回 false。 */
-async function autoMergeKitConflict(g, hd) {
-  const base = await g(['show', ':1:kit.json']);
-  const ours = await g(['show', ':2:kit.json']);
-  const theirs = await g(['show', ':3:kit.json']);
-  if (base.code !== 0 || ours.code !== 0 || theirs.code !== 0) return false;
-  const text = mergeKitStages(base.stdout, ours.stdout, theirs.stdout);
-  if (text === null) return false;
-  fs.writeFileSync(path.join(hd, 'kit.json'), text, 'utf8');
-  const add = await g(['add', '--', 'kit.json']);
-  return add.code === 0;
 }
 
 /**
@@ -661,37 +704,44 @@ export async function pullAssets(ws, kit, { platform = process.platform } = {}) 
     if (conflicts.length > 0) {
       const rebasing = fs.existsSync(path.join(hd, '.git', 'rebase-merge'))
         || fs.existsSync(path.join(hd, '.git', 'rebase-apply'));
-      // kit.json 单独冲突 → 结构合并（本机优先），并把 rebase / autostash 收尾。
-      // 配置冲突不该逼人手工解：手工解冲突正是 2026-12-02 把 kit.json 解丢的入口。
-      if (conflicts.length === 1 && conflicts[0] === 'kit.json' && await autoMergeKitConflict(g, hd)) {
-        if (rebasing) {
-          const cont = await g(['-c', 'core.editor=true', 'rebase', '--continue']);
-          if (cont.code !== 0) {
-            return fail(`\`kit.json\` 已自动合并，但 \`rebase --continue\` 失败（本地改动未丢）：\n${(cont.stderr || cont.stdout).trim()}`);
-          }
-        } else {
-          await dropAutostash(g);
-        }
-        return ok(`已拉取；\`kit.json\` 冲突已按「本机优先」自动合并（同键冲突保留本机值，远端新增键/子工程保留），其余本地改动仍在工作区。${repairNote}`);
-      }
-      // 纯追加（tasks/claims.json、memory/index.md…）与成员看板分片冲突同样是可确定性合并的：
-      // 两边各追加自己的行不该逼人手工解（2026-12-03 实测拉取时 claims.json 转人工）。
+      // 配置/纯追加/看板分片冲突都可确定性合并（kit.json 结构合并、claims.json 行并集、
+      // 看板行三路），不该逼人手工解——手工解冲突正是 2026-12-02 把 kit.json 解丢的入口。
       {
-        const texts = await Promise.all(conflicts.map((f) => conflictMergeText(g, f)));
-        if (texts.every((t) => t !== null)) {
-          for (let i = 0; i < conflicts.length; i += 1) {
-            fs.writeFileSync(path.join(hd, conflicts[i]), texts[i], 'utf8');
-            await g(['add', '--', conflicts[i]]);
-          }
+        // 逐文件确定性合并：能解的先解掉（claims.json / 看板 / kit.json 这些常见冲突
+        // 不该被别的文件连累成“整批转人工”），只有解不了的文件留给人工。
+        const merged = [];
+        const blocked = [];
+        for (const f of conflicts) {
+          const text = await conflictMergeText(g, f);
+          if (text === null) { blocked.push(f); continue; }
+          fs.writeFileSync(path.join(hd, f), text, 'utf8');
+          await g(['add', '--', f]);
+          merged.push(f);
+        }
+        if (blocked.length === 0) {
           if (rebasing) {
             const cont = await g(['-c', 'core.editor=true', 'rebase', '--continue']);
             if (cont.code !== 0) {
+              if (merged.length > 0) {
+                return fail(`以下文件已自动合并：${merged.map((f) => `\`${f}\``).join('、')}；但 \`rebase --continue\` 失败（本地改动未丢）：\n${(cont.stderr || cont.stdout).trim()}\n\n解决后执行 \`git add <文件> && git rebase --continue\`。`);
+              }
               return fail(`冲突已自动合并，但 \`rebase --continue\` 失败（本地改动未丢）：\n${(cont.stderr || cont.stdout).trim()}`);
             }
           } else {
             await dropAutostash(g);
           }
-          return ok(`已拉取；冲突已自动合并（${conflicts.map((f) => `\`${f}\``).join('、')}），本地改动未丢。${repairNote}`);
+          return ok(`已拉取；冲突已自动合并（${merged.map((f) => `\`${f}\``).join('、')}），本地改动未丢。${repairNote}`);
+        }
+        if (merged.length > 0) {
+          // 有文件解不了：先把已解掉的写回并暂存，剩下的按原样留给人工——
+          // 下次解决时 claims 之类的常见冲突不会再来一遍。
+          return fail(
+            `以下文件可自动合并、已就地解冲突并暂存：${merged.map((f) => `\`${f}\``).join('、')}\n` +
+              `仍需人工处理：${blocked.map((f) => `\`${f}\``).join('、')}\n\n` +
+              (rebasing
+                ? '解决剩余文件后执行 `git add <文件> && git rebase --continue`；放弃本次 rebase：`git rebase --abort`。'
+                : '冲突标记只写在剩余文件里；解决并 `git add` 后，再 `git stash drop` 丢弃 autostash 副本。'),
+          );
         }
       }
       return fail(
@@ -857,6 +907,17 @@ export async function syncAssets(ws, kit, { allowDeletions = false, paths = null
   }
   if (stageArgs && (await g(['status', '--porcelain'])).stdout.trim()) {
     await g(stageArgs);
+    // 冲突标记绝不能进历史：追加日志类文件就地修，其余停止提交并撤销暂存。
+    const markerFix = await repairStagedConflictMarkers(g, hd);
+    if (markerFix.repaired.length > 0) steps.push(`清理冲突标记并重排：${markerFix.repaired.map((f) => `\`${f}\``).join('、')}`);
+    if (markerFix.blocked.length > 0) {
+      await g(['reset', '-q', '--', ...markerFix.blocked]);
+      return fail(
+        `以下文件里还留着冲突标记（\`<<<<<<<\`/\`=======\`/\`>>>>>>>\`），已停止提交，避免把标记写进资产历史：\n` +
+          markerFix.blocked.map((f) => `- \`${f}\``).join('\n') +
+          '\n\n请在文件里选好保留的内容、删掉三行标记后再重跑 `/hk-sync`（`tasks/claims.json` 这类追加文件可直接重跑，会自动按行并集修）。',
+      );
+    }
     const msg = `harness: sync ${localStamp()}`;
     const c = await g(['commit', '-m', msg]);
     if (c.code !== 0) return fail(`自动提交失败：\n${c.stderr || c.stdout}`);
@@ -910,13 +971,25 @@ export async function syncAssets(ws, kit, { allowDeletions = false, paths = null
       .split('\n')
       .filter(Boolean);
     if (leftovers.length > 0) {
-      // 只勾选部分文件时 kit.json 仍可能是脏的：autostash 回了盘但 pop 冲突。
-      // 只冲突这一份配置时按结构合并并丢掉 autostash 副本，推动 /hk-sync 自己收尾。
-      if (leftovers.length === 1 && leftovers[0] === 'kit.json' && await autoMergeKitConflict(g, hd)) {
+      // 只勾选部分文件时仍可能有脏文件：autostash 回了盘但 pop 冲突。
+      // 能确定性合并的逐文件合并（claims.json 这类追加文件不再连累整次同步），剩下的交人工。
+      const resolved = [];
+      const stuck = [];
+      for (const f of leftovers) {
+        if (await autoMergeConflictedFile(g, hd, f)) resolved.push(f);
+        else stuck.push(f);
+      }
+      if (stuck.length === 0) {
         const stashList = (await g(['stash', 'list'])).stdout.trim().split('\n').filter(Boolean);
         const auto = stashList.findIndex((l) => /autostash$/.test(l));
         if (auto >= 0) await g(['stash', 'drop', `stash@{${auto}}`]);
-        steps.push('kit.json 冲突自动合并（本机优先）');
+        steps.push(`冲突自动合并：${resolved.map((f) => `\`${f}\``).join('、')}`);
+      } else if (resolved.length > 0) {
+        return fail(
+          `已拉取远端并 rebase；以下冲突已自动合并并暂存：${resolved.map((f) => `\`${f}\``).join('、')}\n` +
+            `仍需人工处理：${stuck.map((f) => `- \`${f}\``).join('\n')}\n\n` +
+            '原改动已保存在 autostash 中，不会丢失。解决剩余文件并 `git add` 后，执行 `git stash drop` 丢弃 autostash 副本，再重跑 `/hk-sync`。',
+        );
       } else {
         return fail(
           `已拉取远端并 rebase 本地提交，但未选中的本地改动与远端冲突：\n${leftovers.map((f) => `- \`${f}\``).join('\n')}\n\n` +

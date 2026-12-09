@@ -2955,6 +2955,53 @@ const { pullAssets, syncAssets, previewSync } = await import(path.join(bundleRoo
   ok('拉取：claims.json 纯追加冲突自动合并', r.kind === 'success' && r.text.includes('自动合并') && r.text.includes('claims.json'));
   ok('拉取合并含双方行且无冲突标记', text.includes('"local"') && text.includes('"remote"') && text.includes('"base"') && !text.includes('<<<<<<<'));
   ok('拉取合并后无 autostash 残留', !git('stash list', path.join(ws, '.harness')).includes('autostash'));
+  ok('拉取合并不插空行（JSONL 一行一条）', text.split('\n').filter((l) => l.trim()).length === 3 && !/\n\n/.test(text));
+}
+{
+  // 三路并集：空行只做分隔、不随合并增长；JSONL 一律不留空行（2026-12-09 claims 空行堆积）
+  const { mergeAppendText } = await import(path.join(bundleRoot, 'kernel/sync.js'));
+  const base = '{"task":"a"}\n{"task":"b"}\n';
+  const merged = mergeAppendText(base, `${base}{"task":"c"}\n`, `${base}{"task":"d"}\n`);
+  ok('并集合并不插空行', merged === '{"task":"a"}\n{"task":"b"}\n{"task":"c"}\n{"task":"d"}\n');
+  const blanky = '{"task":"a"}\n\n\n{"task":"b"}\n\n';
+  ok('已有空行被收敛（json 直接清空行）', mergeAppendText('', blanky, '', { dropBlanks: true }) === '{"task":"a"}\n{"task":"b"}\n');
+  const md = '## hot\n\n| a |\n';
+  const mdMerged = mergeAppendText(md, `${md}| r1 |\n`, `${md}| r2 |\n`);
+  ok('Markdown 索引保留段落空行但不增长', mdMerged === '## hot\n\n| a |\n| r1 |\n| r2 |\n');
+  ok('残留冲突标记行不算内容', mergeAppendText('', '<<<<<<< Updated upstream\n{"task":"x"}\n=======\n{"task":"y"}\n>>>>>>> Stashed changes\n', '', { dropBlanks: true }) === '{"task":"x"}\n{"task":"y"}\n');
+}
+{
+  // 冲突标记已被暂存：claims.json 自动修好再提交；其他文件一律拒绝提交（2026-12-09 标记进历史）
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  fs.mkdirSync(path.join(seed, 'tasks'), { recursive: true });
+  fs.writeFileSync(path.join(seed, 'tasks/claims.json'), '{"task":"base","by":"t","ts":"2026-12-01T00:00:00Z"}\n');
+  fs.mkdirSync(path.join(seed, 'deliverables'), { recursive: true });
+  fs.writeFileSync(path.join(seed, 'deliverables/handoff.md'), '# handoff\n');
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  const hd = path.join(ws, '.harness');
+  git('config user.email t@t && git config user.name t', hd);
+  fake(ws, '.harness/kit.json', JSON.stringify({ version: 1, pack: 'ai-coding', sources: [], assets: { mode: 'clone', url: bare, branch: 'main' } }));
+
+  fs.writeFileSync(path.join(hd, 'tasks/claims.json'),
+    '{"task":"base","by":"t","ts":"2026-12-01T00:00:00Z"}\n<<<<<<< Updated upstream\n{"task":"mine","by":"l","ts":"2026-12-09T01:00:00Z"}\n=======\n{"task":"theirs","by":"r","ts":"2026-12-09T02:00:00Z"}\n>>>>>>> Stashed changes\n\n\n');
+  const r1 = await syncAssets(ws, readKitJson(ws));
+  const committed = git('show HEAD:tasks/claims.json', hd);
+  ok('同步自动修好 claims 冲突标记', r1.kind === 'success' && r1.text.includes('清理冲突标记'));
+  ok('提交内容含双方记录且无标记/空行', committed.includes('"mine"') && committed.includes('"theirs"') && !committed.includes('<<<<<<<') && !/\n\n/.test(committed));
+
+  fs.writeFileSync(path.join(hd, 'deliverables/handoff.md'), '# handoff\n<<<<<<< HEAD\nA\n=======\nB\n>>>>>>> origin/main\n');
+  const before = git('rev-parse HEAD', hd);
+  const r2 = await syncAssets(ws, readKitJson(ws));
+  ok('非追加文件残留标记 → 拒绝提交并点名', r2.kind === 'error' && r2.text.includes('冲突标记') && r2.text.includes('handoff.md'));
+  ok('拒绝提交后 HEAD 未动、标记仍在工作区', git('rev-parse HEAD', hd) === before && fs.readFileSync(path.join(hd, 'deliverables/handoff.md'), 'utf8').includes('<<<<<<<'));
+  git('checkout -- deliverables/handoff.md', hd);
 }
 {
   // 中断的 rebase（上次同步被关掉/外部工具打断）→ 点同步/拉取先自愈再继续
@@ -5406,6 +5453,39 @@ section('client：工作区提醒');
   })());
   ok('飞书配置步骤含个人版先建企业租户', clientSrc.includes('个人版账号：先创建企业租户') && clientSrc.includes('https://admin.feishu.cn/') && clientSrc.includes('旧应用不会迁移'));
   ok('飞书启用开关勾选即保存', clientSrc.includes('toggleFeishuEnabled') && clientSrc.includes('勾选/取消会立即保存') && clientSrc.includes('启用开关切换会立即保存'));
+}
+
+
+// ---------------------------------------------------------------- 新建任务模态：可用性提示
+section('client：新建任务引导（任务名校验 / 参考材料「添加所选」）');
+{
+  const clientSrc = fs.readFileSync(path.join(bundleRoot, 'client.js'), 'utf8');
+  ok('任务名校验规则与内核一致，且能识别中文',
+    clientSrc.includes('const TASK_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/')
+    && clientSrc.includes('const taskNameError = (value) =>')
+    && clientSrc.includes('/[\\u3400-\\u9fff\\uf900-\\ufaff]/'));
+  ok('输入非法任务名即时提示原因，不再只是按钮变灰',
+    clientSrc.includes('任务名不能含中文')
+    && clientSrc.includes('taskNameErr = modal ? taskNameError(modal.name) : ')
+    && clientSrc.includes("'aria-invalid': taskNameErr")
+    && clientSrc.includes('清空任务名，改用自动起名'));
+  ok('立项按钮旁显式说明为什么不可点',
+    clientSrc.includes('const createBlockedReason = ')
+    && clientSrc.includes('请先填写一句话需求描述')
+    && clientSrc.includes('暂不能立项：${createBlockedReason}')
+    && clientSrc.includes('title: createBlockedReason ||'));
+  ok('「添加所选」有勾选时高亮为主按钮并带提示',
+    clientSrc.includes("S.btn(false, true), padding: '4px 14px', fontSize: 12, fontWeight: 600")
+    && clientSrc.includes('还没加入')
+    && clientSrc.includes('才会生效')
+    && clientSrc.includes('已勾选 ${(browse.selected ?? []).length} 项'));
+  ok('参考材料区展示已加入清单/空状态引导',
+    clientSrc.includes('已加入 ${(modal.refs ?? []).length} 项参考材料')
+    && clientSrc.includes('尚未加入参考材料'));
+  ok('收起浏览不静默丢弃勾选', clientSrc.includes('还有 ${browse.selected.length} 项已勾选但未加入参考材料'));
+  ok('立项兜底带上忘了点「添加所选」的勾选', clientSrc.includes('const stragglers = (browse?.selected ?? [])')
+    && clientSrc.includes('已顺带加入 ${stragglers.length} 项'));
+  ok('加入参考材料后有 toast 反馈', clientSrc.includes('toast(`已加入 ${picked.length} 项参考材料'));
 }
 
 
