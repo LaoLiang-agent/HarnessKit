@@ -28,6 +28,9 @@ import { copyMaterials, cleanupStages } from './materials.js';
 import { writeBoardTarget, requireMember, readMember, readBoardSources } from './members.js';
 import { latestCompactionAttempt, readCompactionTick, readContextSettings, readContextBudget, autoCompactEnabled } from './compact.js';
 import { readDupStats, mergeReadDup, formatReadDup } from './readwatch.js';
+import { GATE_VALUES, VERDICT_GATES, verdictFile, writeVerdict, writeLocalAudit, resolveVerdict, lastVerdict, gateValue } from './verdicts.js';
+import { splitBoardRow } from './board.js';
+import { legacyApproval1, legacyProposalApproved, qualityGateState } from './gates.js';
 
 const ok = (text) => ({ kind: 'success', text });
 const err = (text) => ({ kind: 'error', text });
@@ -179,8 +182,6 @@ function parseArgs(raw) {
 
 // ----------------------------------------------------------- M2 shared helpers
 const PROFILES = ['standard', 'quick', 'bugfix', 'refactor'];
-const APPROVAL1 = /审批\s*1[^0-9\n]{0,20}(通过|PASS)/i;
-const STATUS_APPROVED = /状态[*＊]*[:：][ \t]*`?approved(?![\w-])/im;
 /** 任务名即活目录名：中英文/数字开头，可含 - 与 _。 */
 const TASK_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/; // 英文/数字开头，可含 -_（中文名走 --auto 派生 slug）
 
@@ -286,17 +287,6 @@ function buildWorkerContext(ws, kit, flow, phase) {
 }
 
 /**
- * 看板行健壮解析（与 panel.js parseBoard、update_board.py parse_row 三方同源）：
- * 超列时溢出并入「续接提示」（管道符只可能从自由文本混入），不足 7 格补 —。
- */
-function parseBoardRow(line) {
-  const cells = line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
-  if (cells.length > 7) return [...cells.slice(0, 6), cells.slice(6).join(' / ')];
-  while (cells.length < 7) cells.push('—');
-  return cells;
-}
-
-/**
  * Append/update one board row for the task（7 列契约）。
  * 内核只机械更新 [1]状态 与 [5]上次活动；Profile/Apply进度/分支/续接提示由 PM/Worker 按剧本维护，
  * 更新既有行时保留其余列。
@@ -314,7 +304,7 @@ export function updateBoard(ws, task, status, opts = {}) {
   const rowRe = new RegExp(`^\\| ${task} \\|.*$`, 'm');
   if (rowRe.test(text)) {
     const updated = text.replace(rowRe, (line) => {
-      const cells = parseBoardRow(line);
+      const cells = splitBoardRow(line);
       cells[1] = status;
       cells[5] = date;
       if (opts.hint !== undefined) cells[6] = opts.hint;
@@ -438,7 +428,7 @@ async function hkFix({ agent, rawInput }) {
       && !readBoardSources(ws).some((src) => {
         try {
           return fs.readFileSync(src.file, 'utf8').split('\n')
-            .some((line) => line.startsWith('|') && line.split('|')[1]?.trim() === task);
+            .some((line) => line.startsWith('|') && splitBoardRow(line)[0] === task);
         } catch { return false; }
       });
     if (!retryRefusal) return err(`任务 ${task} 的活目录已存在：换任务名，或先归档/清理。`);
@@ -472,6 +462,20 @@ async function hkFix({ agent, rawInput }) {
   const preVerdict = flags.full ? '--full' : flags.light ? '轻量' : null;
   if (preVerdict) doc = doc.replace(/质量门裁决：[^\n]*/, `质量门裁决：${preVerdict}（调用时预声明）`);
   fs.writeFileSync(path.join(taskDir, 'bugfix.md'), doc, 'utf8');
+  // 立项预声明的裁决也是人的明确选择：直接落门禁记录（记录优先；正文仅给人看）。
+  // 记录写入失败不阻断立项——PM 仍可用 `/hk approve quality-gate` 补。
+  if (preVerdict) {
+    try {
+      const member = (() => { try { return readMember(ws)?.slug ?? null; } catch { return null; } })();
+      writeVerdict(ws, task, {
+        gate: 'quality-gate',
+        verdict: preVerdict === '--full' ? 'FULL' : 'LIGHT',
+        by: member ? `human:${member}` : 'human',
+        source: 'human',
+        note: '立项时预声明（/hk-fix --full|--light）',
+      });
+    } catch { /* 记录失败不阻断立项 */ }
+  }
 
   // resolve roles: PM embedded; workers referenced by file for just-in-time read
   const pm = resolveRole(ws, kit, 'project-manager');
@@ -554,7 +558,7 @@ async function hkFix({ agent, rawInput }) {
   const materialNote = materials.indexRel
     ? `\n- 参考材料已拷入：\`inputs/\`（${materials.files.length} 个文件${materials.imageCount ? `，其中图片 ${materials.imageCount} 张` : ''}），索引见 \`inputs/INDEX.md\``
     : '';
-  return ok(`fix 任务 **${task}** 已启动：\n- 活目录 \`.harness/deliverables/${task}/bugfix.md\` 已生成${autoNamed ? '\n- 任务名由描述自动生成；如需更名请现在告诉我' : ''}${materialNote}\n- 看板已登记（PENDING，profile=${fixProfile}）\n- 执行剧本已提交给 PM（本会话），从「分支准备」阶段开始${wtSummary}${preVerdict ? `\n- 质量门已预声明：${preVerdict}` : '\n- 质量门将由 PM 评估后交你裁决（裁决后 PM 须把看板 profile 改写为 fix-full / fix-light）'}${packNote ? `\n- ${packNote}` : ''}`);
+  return ok(`fix 任务 **${task}** 已启动：\n- 活目录 \`.harness/deliverables/${task}/bugfix.md\` 已生成${autoNamed ? '\n- 任务名由描述自动生成；如需更名请现在告诉我' : ''}${materialNote}\n- 看板已登记（PENDING，profile=${fixProfile}）\n- 执行剧本已提交给 PM（本会话），从「分支准备」阶段开始${wtSummary}${preVerdict ? `\n- 质量门已预声明：${preVerdict}（已写门禁记录；要改裁用 \`/hk approve quality-gate --task ${task} --light|--full\`）` : '\n- 质量门将由 PM 评估后交你裁决（裁决后运行 `/hk approve quality-gate --task <任务> --light|--full`，并把看板 profile 改写为 fix-full / fix-light）'}${packNote ? `\n- ${packNote}` : ''}`);
 }
 
 // ------------------------------------------------------------------ /hk-new
@@ -683,7 +687,7 @@ async function hkNew({ agent, rawInput }) {
 
   steer(agent, prompt);
   return ok(
-    `新任务 **${task}** 已创建：\n- 提案草稿 \`.harness/deliverables/${task}/proposal.md\` 已生成（状态 draft）${autoNamed ? '\n- 任务名由描述自动生成；如需更名请现在告诉我' : ''}${materials.indexRel ? `\n- 参考材料已拷入：\`inputs/\`（${materials.files.length} 个文件${materials.imageCount ? `，其中图片 ${materials.imageCount} 张` : ''}），索引见 \`inputs/INDEX.md\`` : ''}\n- 看板已登记（PENDING）${baseNote}\n- Bootstrap 剧本已提交 PM：解读输入 → 起草 → Profile 判定 → ⛔模糊点反问 → ⛔定稿（approved）→ 交接${packNote ? `\n- ${packNote}` : ''}\n\n红线生效：定稿+审批 1 前，源码区（${protectedSourcePaths(kit).join('、')}）禁写。`,
+    `新任务 **${task}** 已创建：\n- 提案草稿 \`.harness/deliverables/${task}/proposal.md\` 已生成（状态 draft）${autoNamed ? '\n- 任务名由描述自动生成；如需更名请现在告诉我' : ''}${materials.indexRel ? `\n- 参考材料已拷入：\`inputs/\`（${materials.files.length} 个文件${materials.imageCount ? `，其中图片 ${materials.imageCount} 张` : ''}），索引见 \`inputs/INDEX.md\`` : ''}\n- 看板已登记（PENDING）${baseNote}\n- Bootstrap 剧本已提交 PM：解读输入 → 起草 → Profile 判定 → ⛔模糊点反问 → ⛔定稿（\`/hk approve proposal\`）→ 交接${packNote ? `\n- ${packNote}` : ''}\n\n红线生效：定稿+审批 1 前，源码区（${protectedSourcePaths(kit).join('、')}）禁写。`,
   );
 }
 
@@ -702,8 +706,9 @@ async function hkPropose({ agent, rawInput }) {
     return err(`任务 ${task} 缺少 proposal.md：全流程任务由 /hk-new 创建；简单 bug 修复请用 /hk-fix。`);
   }
   const proposal = fs.readFileSync(proposalPath, 'utf8');
-  if (!STATUS_APPROVED.test(proposal)) {
-    return err(`proposal.md 未定稿（状态行需为「> **状态**：approved」）：先完成 Bootstrap 消歧义与人工定稿，再运行 /hk-propose。`);
+  const proposalGate = resolveVerdict(ws, task, 'proposal', legacyProposalApproved(proposal) ? 'APPROVED' : null);
+  if (proposalGate.verdict !== 'APPROVED') {
+    return err(`proposal.md 未定稿（状态行需为「> **状态**：approved」）：先完成 Bootstrap 消歧义与人工定稿，再运行 /hk-propose。\n定稿后运行 \`/hk approve proposal --task ${task}\`（会同时把状态行改为 approved 并写门禁记录）。`);
   }
 
   const profile = readProfile(proposal);
@@ -745,7 +750,7 @@ async function hkPropose({ agent, rawInput }) {
     : '';
   const basisWarn = (mirrors.notes ?? []).slice(0, 4).map((n) => `\n- ⚠️ ${n}`).join('');
   steer(agent, prompt);
-  return ok(`propose 阶段已启动（任务 **${task}**，profile=${profile}）：${basisLine}${basisWarn}\n- 执行剧本已提交 PM：${flowWorkers(loaded.flow, 'propose').map((w) => w.role).join(' → ') || 'PM 自行执行'} → ⛔审批 1\n- 审批 1 通过后 PM 会把「审批 1：通过」写入 proposal.md（红线解锁），随后自动续接引擎会接力执行 \`/hk-apply ${task}\`（无需人再手动运行）${claimHint}`);
+  return ok(`propose 阶段已启动（任务 **${task}**，profile=${profile}）：${basisLine}${basisWarn}\n- 执行剧本已提交 PM：${flowWorkers(loaded.flow, 'propose').map((w) => w.role).join(' → ') || 'PM 自行执行'} → ⛔审批 1\n- 审批 1 通过后 PM 运行 \`/hk approve approval-1 --task ${task}\`（写入 proposal.md 并解锁红线），随后自动续接引擎会接力执行 \`/hk-apply ${task}\`（无需人再手动运行）${claimHint}`);
 }
 
 // ---------------------------------------------------------------- /hk-apply
@@ -768,8 +773,9 @@ async function hkApply({ agent, rawInput }) {
     return err(`任务 ${task} 缺少 proposal.md：/hk-apply 只服务全流程任务；fix 直通的质量门后直接继续，无需本命令。`);
   }
   const proposal = fs.readFileSync(proposalPath, 'utf8');
-  if (!APPROVAL1.test(proposal)) {
-    return err(`审批 1 未记录：propose 阶段的人审批通过后，PM 须把「审批 1：通过（日期）」写入 proposal.md 末尾。`);
+  const approval1 = resolveVerdict(ws, task, 'approval-1', legacyApproval1(proposal) ? 'APPROVED' : null);
+  if (approval1.verdict !== 'APPROVED') {
+    return err(`审批 1 未记录：propose 阶段的人审批通过后，运行 \`/hk approve approval-1 --task ${task} --note "审批日期与要点"\`（会写入 proposal.md「审批 1：通过（日期）」并解锁源码区红线）。`);
   }
 
   const profile = readProfile(proposal);
@@ -779,9 +785,12 @@ async function hkApply({ agent, rawInput }) {
   if (!fs.existsSync(readyPath)) {
     return err(`就绪预检 FAIL：缺 ${readyDoc}（propose 阶段未产出）。先运行 /hk-propose ${task} 完成方案阶段。`);
   }
-  const verdict = lastConclusion(fs.readFileSync(readyPath, 'utf8'));
-  if (verdict !== 'PASS') {
-    return err(`就绪预检 FAIL：${readyDoc} 最后结论为 ${verdict ?? '缺失'}，需 PASS 才能开工（propose 被打回时先回炉重做）。`);
+  const gate = resolveVerdict(ws, task, 'ready', lastConclusion(fs.readFileSync(readyPath, 'utf8')));
+  if (gate.verdict !== 'PASS') {
+    const seen = gate.record
+      ? `门禁记录为 ${gate.record.verdict}${gate.record.note ? `（${gate.record.note}）` : ''}`
+      : `最后结论为 ${gate.verdict ?? '缺失'}`;
+    return err(`就绪预检 FAIL：${readyDoc} ${seen}，需 PASS 才能开工（propose 被打回时先回炉重做）。\n记录方式：RR 定稿后运行 \`/hk verdict ready PASS --task ${task} --evidence ${readyDoc}\`；门禁只读记录，正文写法不再影响判定。`);
   }
 
   const loaded = loadFlow(ws, kit, profile);
@@ -838,7 +847,7 @@ async function hkApply({ agent, rawInput }) {
   const wtOverlap = wt.overlaps.length > 0
     ? `\n- ⚠️ 与在途任务文件重叠：${wt.overlaps.map((o) => `${o.task}（${o.source}：${o.files.slice(0, 3).join('、')}${o.files.length > 3 ? ' 等' : ''}）`).join('；')}——同文件并发修改必冲突，已写入剧本提示 PM 先向你确认`
     : '';
-  return ok(`apply 阶段已启动（任务 **${task}**，profile=${profile}）：\n- 就绪预检 PASS（${readyDoc}）${wtSummary}${wtWarn}${wtOverlap}\n- 执行剧本已提交 PM：${flowWorkers(loaded.flow, 'apply').map((w) => w.role).join(' → ')} → ⛔审批 2${feedback ? `\n- 已携带续接反馈` : ''}\n- 审批 2 通过后，PM 把看板置 AWAITING_ARCHIVE 并记录审批 2 ✅，自动续接引擎会接力 \`/hk-archive ${task}\`（无需手动敲；关闭自动续接时由人运行）`);
+  return ok(`apply 阶段已启动（任务 **${task}**，profile=${profile}）：\n- 就绪预检 PASS（${readyDoc}${gate.adopted ? '，由正文旧格式采纳' : ''}）${wtSummary}${wtWarn}${wtOverlap}\n- 执行剧本已提交 PM：${flowWorkers(loaded.flow, 'apply').map((w) => w.role).join(' → ')} → ⛔审批 2${feedback ? `\n- 已携带续接反馈` : ''}\n- 审批 2 通过后，PM 把看板置 AWAITING_ARCHIVE 并记录审批 2 ✅，自动续接引擎会接力 \`/hk-archive ${task}\`（无需手动敲；关闭自动续接时由人运行）`);
 }
 
 // --------------------------------------------------------------- 归档前的代码集成
@@ -1021,13 +1030,14 @@ async function hkArchive({ agent, rawInput, ctx }) {
   }
 
   const isFullFlow = fs.existsSync(path.join(taskDir, 'proposal.md'));
+  let testReportGate = null;
 
   // preflight 1: planning gate must be recorded
   if (taskIsPlanning(ws, task)) {
     return err(
       isFullFlow
-        ? `归档预检 FAIL：${task} 的 proposal.md 缺少「审批 1：通过」记录（审批 1 通过后由 PM 写入）。`
-        : `归档预检 FAIL：${task} 的 bugfix.md 缺少质量门人裁决记录（需含「裁决：轻量」或「裁决：--full」）。`,
+        ? `归档预检 FAIL：${task} 的 proposal.md 缺少「审批 1：通过」记录（审批 1 通过后运行 \`/hk approve approval-1 --task ${task}\`）。`
+        : `归档预检 FAIL：${task} 缺少质量门人裁决记录（运行 \`/hk approve quality-gate --task ${task} --light|--full\`）。`,
     );
   }
 
@@ -1035,24 +1045,34 @@ async function hkArchive({ agent, rawInput, ctx }) {
     // preflight 2 (full flow): test report must conclude PASS
     const trPath = path.join(taskDir, 'test-report.md');
     if (!fs.existsSync(trPath)) return err(`归档预检 FAIL：缺 test-report.md（apply 阶段未产出测试报告）。`);
-    const verdict = lastConclusion(fs.readFileSync(trPath, 'utf8'));
-    if (verdict !== 'PASS') {
+    const gate = resolveVerdict(ws, task, 'test-report', lastConclusion(fs.readFileSync(trPath, 'utf8')));
+    testReportGate = gate;
+    if (gate.verdict !== 'PASS') {
+      const member = (() => { try { return readMember(ws)?.slug ?? null; } catch { return null; } })();
+      const seen = gate.record
+        ? `门禁记录为 ${gate.record.verdict}${gate.record.by ? `（${gate.record.by}）` : ''}${gate.record.note ? `：${gate.record.note}` : ''}`
+        : `最后结论为 ${gate.verdict ?? '缺失'}`;
       return err(
-        `归档预检 FAIL：test-report.md 最后结论为 ${verdict ?? '缺失'}，需 PASS 才能归档（BUG→回开发，需求级→回 propose，环境阻塞→升级给人）。\n` +
-        '如果人工已在对话中明确验收通过，请在 test-report.md 末尾追加一个独立的「## 结论」段并写 PASS（注明人工验收日期及原 BLOCK 原因），再重跑 `/hk close`；不要手工复制目录到 _archive。',
+        `归档预检 FAIL：test-report ${seen}，需 PASS 才能归档（BUG→回开发，需求级→回 propose，环境阻塞→升级给人）。\n` +
+        '如果人工已在对话中明确验收通过，由 PM 运行下面这条命令写门禁记录（门禁只读记录，不再解析正文）：\n' +
+        `\`/hk verdict test-report PASS --task ${task} --by human:${member ?? '<成员slug>'} --note "人工验收日期 + 原 BLOCK 原因" --evidence test-report.md\`\n` +
+        '再重跑 `/hk close`。test-report.md 里仍建议保留一段「## 结论（人工验收补充）」供归档后阅读；不要手工复制目录到 _archive。',
       );
     }
   } else {
-    // preflight 2 (fix flow): --full verdict requires real CR/TE docs
+    // preflight 2 (fix flow): FULL verdict requires real CR/TE docs
     const fixText = fs.readFileSync(path.join(taskDir, 'bugfix.md'), 'utf8');
-    const m = fixText.match(/裁决[*＊]*[:：][ \t]*`?(--full|full)(?![\w-])/i);
-    if (m) {
+    if (qualityGateState(ws, task, fixText) === 'FULL') {
       const missing = ['code-review.md', 'test-report.md'].filter((f) => !fs.existsSync(path.join(taskDir, f)));
       if (missing.length > 0) {
         return err(`归档预检 FAIL：质量门裁决为 --full，但缺 ${missing.join('、')}（--full 必须真实走 CR → TE）。`);
       }
     }
   }
+
+  const gateNote = testReportGate?.adopted
+    ? '\n- 门禁记录：test-report 结论由报告正文旧格式采纳（TE 未运行 `/hk verdict`；下一轮请补）'
+    : '';
 
   // preflight 3 (full flow): spec 编号门禁内核化——合并前的 specs 必须已 PASS（原仅 steer 提示，PM 可能漏跑）。
   // 仅当 specs 已有实质 spec 文件时启用（首个任务尚无 spec 可合，lint 的「无 spec 文件」退出码不视为 FAIL）。
@@ -1230,7 +1250,7 @@ async function hkArchive({ agent, rawInput, ctx }) {
     : fs.existsSync(path.join(harnessDir(ws), '.git'))
       ? `收尾：PM 合并完 Spec/Memory 会留信号，自动续接引擎随即运行 \`/hk-archive ${task} --finish\`（不再需要 \`/hk-sync\` 和 \`--finalize\`）`
       : `收尾：PM 合并完 Spec/Memory 会留信号，自动续接引擎随即运行 \`/hk-archive ${task} --finish\`（embedded/本地布局不推资产，只解绑工作树与跑门禁）`;
-  return ok(`任务 **${task}** 已归档为 ${tag}：\n- 追加归档：${appended.map((f) => `\`_archive/${task}/${f}\``).join('、') || '（无）'}\n- 轮次摘要追加到 \`_archive/${task}/rounds.md\`\n- 活目录已清空${commitNote ? `\n- ${commitNote}` : ''}${archiveNote ? `\n- ${archiveNote}` : ''}${metricsNote}${sessionNote ? `\n- ${sessionNote}` : ''}\n\n${mergeNote}${syncHint}。`);
+  return ok(`任务 **${task}** 已归档为 ${tag}：\n- 追加归档：${appended.map((f) => `\`_archive/${task}/${f}\``).join('、') || '（无）'}\n- 轮次摘要追加到 \`_archive/${task}/rounds.md\`\n- 活目录已清空${commitNote ? `\n- ${commitNote}` : ''}${archiveNote ? `\n- ${archiveNote}` : ''}${metricsNote}${gateNote}${sessionNote ? `\n- ${sessionNote}` : ''}\n\n${mergeNote}${syncHint}。`);
 }
 
 // ---------------------------------------------------------------- /hk-te
@@ -1962,6 +1982,185 @@ async function hkDoctor({ agent, rawInput, ctx }) {
   return ok(lines.join('\n'));
 }
 
+// ---------------------------------------------------------------- /hk verdict
+/**
+ * 写入结构化门禁判定（流程状态，归档时随活目录删除，不进 `_archive`）。
+ * 门禁只读记录：`ready`（就绪报告）与 `test-report`（测试报告）。
+ * 人工验收放行用 `--by human:<slug> --note "日期 + 原 BLOCK 原因"`；`--quote` 只进本机审计。
+ */
+/** `/hk verdict` 可写的门禁（PASS/BLOCK 域）：人工门走 `/hk approve`。 */
+const VERDICT_COMMAND_GATES = new Set([...VERDICT_GATES].filter((g) => (GATE_VALUES[g] ?? []).includes('PASS')));
+
+/** 解析 --task（省略且只有一个活任务时自动取）；返回 { task, taskDir } 或 { error }。 */
+function resolveTaskArg(ws, flags) {
+  let task = String(flags.task ?? '').trim();
+  if (!task) {
+    const tasks = activeTasks(ws);
+    if (tasks.length === 1) task = tasks[0];
+    else return { error: `请用 --task 指定任务名${tasks.length ? `（当前活任务：${tasks.join('、')}）` : '（当前没有活任务）'}。` };
+  }
+  if (!TASK_NAME_RE.test(task)) return { error: `任务名非法：${task}。` };
+  const taskDir = path.join(harnessDir(ws), 'deliverables', task);
+  if (!fs.existsSync(taskDir)) {
+    return { error: `任务 ${task} 的活目录不存在：归档后不需要补记录（归档的报告本身就是人读记录）。` };
+  }
+  return { task, taskDir };
+}
+
+function hkVerdict({ agent, rawInput }) {
+  const ws = wsRoot(agent);
+  if (!readKit(ws)) return err('尚未初始化：请先运行 `/hk init`。');
+  const { flags, positional } = parseArgs(rawInput);
+  const gate = String(positional[0] ?? '').trim();
+  const verdict = String(positional[1] ?? '').trim().toUpperCase();
+  if (!gate || !VERDICT_COMMAND_GATES.has(gate)) {
+    return err(
+      '用法：/hk verdict <gate> PASS|BLOCK --task <任务名> [--evidence a,b] [--note "理由"] [--by TE|PM|human:<slug>] [--quote "人的原话"]\n' +
+      `可用 gate：${[...VERDICT_COMMAND_GATES].join(' / ')}（定稿/审批 1 用 /hk approve）。`,
+    );
+  }
+  if (verdict !== 'PASS' && verdict !== 'BLOCK') return err(`判定只能是 PASS 或 BLOCK（收到 ${positional[1] ?? '空'}）。`);
+  const resolved = resolveTaskArg(ws, flags);
+  if (resolved.error) return err(resolved.error);
+  const { task, taskDir } = resolved;
+
+  let by = String(flags.by ?? '').trim();
+  if (!by) by = flags.human === true ? 'human' : 'agent';
+  if (/^human$/i.test(by)) by = `human:${readMember(ws)?.slug ?? 'unknown'}`;
+  const joined = (value) => (Array.isArray(value) ? value.join('；') : String(value ?? ''));
+  const evidence = (Array.isArray(flags.evidence) ? flags.evidence : [flags.evidence])
+    .flatMap((value) => String(value ?? '').split(','))
+    .map((value) => value.trim())
+    .filter(Boolean);
+
+  let record;
+  try {
+    record = writeVerdict(ws, task, { gate, verdict, by, evidence, note: joined(flags.note) });
+  } catch (cause) {
+    return err(`写入门禁记录失败：${cause.message}`);
+  }
+  // 会话与人的原话只进本机审计（.harness/local/），共享仓库里只有判定元数据。
+  writeLocalAudit(ws, { task, gate, verdict, by, session: agent?.session?.id, quote: joined(flags.quote) });
+
+  // 与正文结论对照：只提示、不改判定；避免「记录改了、正文没改」的漂移。
+  const docNames = gate === 'test-report' ? ['test-report.md'] : ['readiness-report.md', 'design.md', 'bugfix.md'];
+  const docName = docNames.find((name) => fs.existsSync(path.join(taskDir, name)));
+  let drift = '';
+  if (docName) {
+    const prose = lastConclusion(fs.readFileSync(path.join(taskDir, docName), 'utf8'));
+    if (prose && prose !== record.verdict) {
+      drift = `⚠️ 与 ${docName} 正文结论（${prose}）不一致：门禁以记录为准，但归档后正文是给人看的权威记录，建议顺手同步。`;
+    }
+  }
+
+  const lines = [
+    `已记录门禁判定：\`${path.relative(ws, verdictFile(ws, task))}\``,
+    `- ${record.gate} → ${record.verdict}（${record.by}${record.source === 'human' ? '，人工放行' : ''}，${record.at}）`,
+    record.note ? `- 理由：${record.note}` : '',
+    record.evidence?.length ? `- 证据：${record.evidence.join('、')}` : '',
+    '门禁只读这条记录，正文写法不再影响判定；归档时它随活目录删除，不进 `_archive`。',
+  ].filter(Boolean);
+  if (drift) lines.push('', drift);
+  return ok(lines.join('\n'));
+}
+
+/** `/hk approve` 可写的门禁（人工门；值域只有 APPROVED）。 */
+const APPROVAL_COMMAND_GATES = new Set([...VERDICT_GATES].filter((g) => !(GATE_VALUES[g] ?? []).includes('PASS')));
+
+// ---------------------------------------------------------------- /hk approve
+/**
+ * 人工门放行的唯一入口：写门禁记录，并同步文档里的给人看的那一行
+ * （proposal 状态行改 approved / proposal.md 追加「审批 1：通过（日期）」/ bugfix.md 质量门裁决）。
+ * 记录是流程状态（归档时删除）；文档行留给归档后的人阅读。
+ */
+function hkApprove({ agent, rawInput }) {
+  const ws = wsRoot(agent);
+  if (!readKit(ws)) return err('尚未初始化：请先运行 `/hk init`。');
+  const { flags, positional } = parseArgs(rawInput);
+  const gate = String(positional[0] ?? '').trim();
+  if (!APPROVAL_COMMAND_GATES.has(gate)) {
+    return err(
+      '用法：/hk approve <gate> --task <任务名> [--note "日期与要点"] [--quote "人的原话"]\n'
+      + '- `proposal`：Bootstrap 定稿（把状态行改为 approved）\n'
+      + '- `approval-1`：审批 1 通过（追加「审批 1：通过（日期）」并解锁源码区红线）\n'
+      + '- `quality-gate`：fix 直通质量门裁决，需加 `--light` 或 `--full`（无默认值）\n'
+      + `可用 gate：${[...APPROVAL_COMMAND_GATES].join(' / ')}。`,
+    );
+  }
+  const resolved = resolveTaskArg(ws, flags);
+  if (resolved.error) return err(resolved.error);
+  const { task, taskDir } = resolved;
+
+  const docName = gate === 'quality-gate' ? 'bugfix.md' : 'proposal.md';
+  const docPath = path.join(taskDir, docName);
+  if (!fs.existsSync(docPath)) {
+    return err(gate === 'quality-gate'
+      ? `任务 ${task} 没有 bugfix.md：质量门裁决只服务 fix 直通任务。`
+      : `任务 ${task} 没有 proposal.md：/hk approve 只服务全流程任务（fix 直通用 quality-gate）。`);
+  }
+  const text = fs.readFileSync(docPath, 'utf8');
+  const date = new Date().toISOString().slice(0, 10);
+
+  const value = gate === 'quality-gate'
+    ? (flags.full === true ? 'FULL' : flags.light === true ? 'LIGHT' : null)
+    : 'APPROVED';
+  if (!value) return err('质量门裁决需要明确二选一：`--full`（走 CR→TE）或 `--light`（只 Dev+验证）；无默认值。');
+  if (!(GATE_VALUES[gate] ?? []).includes(value)) return err(`门禁 ${gate} 不支持判定值 ${value}。`);
+
+  let updated = text;
+  if (gate === 'proposal') {
+    if (!legacyProposalApproved(text)) {
+      updated = text.replace(/^([ \t>]*\*\*状态\*\*[:：][ \t]*)(\S.*)$/m, '$1approved');
+      if (updated === text) {
+        return err('proposal.md 里找不到「> **状态**：…」行：先用 `/hk doctor --fix` 修复模板缺件，或手工把状态行改为 approved 后重跑。');
+      }
+    }
+  } else if (gate === 'approval-1') {
+    const prop = resolveVerdict(ws, task, 'proposal', legacyProposalApproved(text) ? 'APPROVED' : null);
+    if (prop.verdict !== 'APPROVED') {
+      return err(`审批 1 之前先定稿 proposal：运行 \`/hk approve proposal --task ${task}\`。`);
+    }
+    if (!legacyApproval1(text)) updated = `${text.trimEnd()}\n\n审批 1：通过（${date}）\n`;
+  } else {
+    const label = value === 'LIGHT' ? '轻量' : '--full';
+    const lineRe = /^[ \t>*-]*(?:\*\*)?(?:质量门|人)?裁决(?:\*\*)?[:：].*$/m;
+    if (lineRe.test(text)) updated = text.replace(lineRe, `- 质量门裁决：${label}（${date}，人裁决）`);
+    else updated = `${text.trimEnd()}\n\n**人裁决**：${label}（${date}）\n`;
+  }
+
+  const joined = (v) => (Array.isArray(v) ? v.join('；') : String(v ?? ''));
+  const member = (() => { try { return readMember(ws)?.slug ?? null; } catch { return null; } })();
+  const by = member ? `human:${member}` : 'human';
+  const existing = lastVerdict(ws, task, gate);
+  const alreadyRecorded = existing?.verdict === value;
+
+  if (updated !== text) fs.writeFileSync(docPath, updated, 'utf8');
+  if (alreadyRecorded) {
+    return ok(`任务 **${task}** 的 ${gate} 已批准过（${existing.at}，${existing.by}）`
+      + `${updated !== text ? '；文档里的标记已按记录补齐' : ''}，本次未重复写记录。`);
+  }
+  let record;
+  try {
+    record = writeVerdict(ws, task, { gate, verdict: value, by, source: 'human', note: joined(flags.note) });
+  } catch (cause) {
+    return err(`门禁记录写入失败：${cause.message}（${docName} ${updated !== text ? '已更新' : '未改动'}，修好后重跑本命令即可）。`);
+  }
+  writeLocalAudit(ws, { task, gate, verdict: value, by, session: agent?.session?.id, quote: joined(flags.quote) });
+
+  const next = gate === 'proposal'
+    ? `下一步：\`/hk propose ${task}\`（看板 PENDING 时自动续接引擎也会接力）。`
+    : gate === 'approval-1'
+      ? `源码区红线已解锁；下一步：\`/hk apply ${task}\`（或等自动续接接力）。`
+      : `源码区红线已解锁；下一步把看板 profile 改写为 \`${value === 'FULL' ? 'fix-full' : 'fix-light'}\` 再派 Dev。`;
+  return ok([
+    `已批准 ${gate}（任务 **${task}**）：`,
+    `- 文档：\`${path.relative(ws, docPath)}\` ${updated !== text ? `已更新（${gate === 'proposal' ? '状态行 → approved' : gate === 'approval-1' ? '追加审批 1 行' : `裁决 → ${value === 'LIGHT' ? '轻量' : '--full'}`}）` : '本来就是目标状态，未改动'}`,
+    `- 记录：\`${path.relative(ws, verdictFile(ws, task))}\` → ${record.gate} = ${record.verdict}（${record.by}，${record.at}）`,
+    record.note ? `- 说明：${record.note}` : '',
+    next,
+  ].filter(Boolean).join('\n'));
+}
+
 /**
  * 统一入口（0.3.0 概念收敛）：/hk init|task|close|doctor。
  * 旧 /hk-* 命令继续作为别名，内部转发到同一 handler。
@@ -1978,6 +2177,8 @@ async function hkUmbrella({ agent, rawInput, ctx }) {
       '- `/hk task <描述> [--file …]...`：立项（可重复引用多个文件/目录）；加 `--fix` 走快速修复',
       '- `/hk close <任务> [--merge|--no-merge] [--dry-run]`：归档并收尾',
       '- `/hk doctor [--fix]`：体检；`--fix` 修复确定性缺件',
+      '- `/hk verdict <gate> PASS|BLOCK --task <任务名>`：写门禁判定记录（gate=ready / test-report；人工验收放行用 `--by human:<slug> --note "日期 + 原 BLOCK 原因"`）',
+      '- `/hk approve <proposal|approval-1|quality-gate> --task <任务名>`：人工门放行（定稿 / 审批 1 / 质量门裁决 `--light|--full`；同时同步文档里给人看的那一行）',
       '',
       '高级命令仍可用：/hk-setup、/hk-propose、/hk-apply、/hk-archive、/hk-fix、/hk-te、/hk-local、/hk-sync。',
     ].join('\n'));
@@ -1985,18 +2186,20 @@ async function hkUmbrella({ agent, rawInput, ctx }) {
   if (sub === 'init') return hkInit({ agent, rawInput: rest, ctx });
   if (sub === 'close') return hkArchive({ agent, rawInput: rest, ctx });
   if (sub === 'doctor') return hkDoctor({ agent, rawInput: rest, ctx });
+  if (sub === 'verdict') return hkVerdict({ agent, rawInput: rest, ctx });
+  if (sub === 'approve') return hkApprove({ agent, rawInput: rest, ctx });
   if (sub === 'task') {
     const tokens = restParts.filter((t) => t !== '--fix');
     const line = tokens.join(' ');
     if (restParts.includes('--fix')) return hkFix({ agent, rawInput: line, ctx });
     return hkNew({ agent, rawInput: line, ctx });
   }
-  return err(`未知 /hk 子命令：${sub}。可用：init / task / close / doctor。`);
+  return err(`未知 /hk 子命令：${sub}。可用：init / task / close / doctor / verdict / approve。`);
 }
 
 export function registerCommands(ctx) {
   const defs = [
-    { name: 'hk', description: 'Harness Kit 统一入口：init / task / close / doctor', hint: '[init|task|close|doctor] …', handler: hkUmbrella },
+    { name: 'hk', description: 'Harness Kit 统一入口：init / task / close / doctor / verdict / approve', hint: '[init|task|close|doctor|verdict|approve] …', handler: hkUmbrella },
     { name: 'hk-setup', description: '收集代码仓库并登记 kit.json（--add <url> [--name n] [--path p] [--role r] [--branch b]）', hint: '[--add <git-url> …]', handler: hkSetup },
     { name: 'hk-init', description: '初始化 .harness 骨架/资产仓库绑定/脚本模板物化，并编排子工程文档与 CodeGraph 索引生成（幂等）', hint: '[--assets <url|init|local>] [--branch <分支>]', handler: hkInit },
     { name: 'hk-fix', description: '启动轻量 fix 直通任务：脚手架 + PM 编排剧本', hint: '[任务名] <一句话描述> [--file <文件或目录>]... [--base <仓:分支,…>] [--full|--light] [--auto]', handler: hkFix },

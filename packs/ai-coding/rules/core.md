@@ -40,6 +40,7 @@ Bootstrap 阶段                              PM 调度阶段
 ## 4. Worker 汇报与流转纪律
 
 - 每个阶段必须产出对应阶段的文档后才能流转；文档末尾必须有明确结论 `## 结论`：**PASS 或 BLOCK**（合法结论仅此两者，BLOCK 子类型在结论行括号注明）。
+- **门禁记录与正文分离**：正文的 `## 结论` 只给人看；`/hk-apply` 与 `/hk-archive` 的门禁**只读** `.harness/deliverables/<任务>/verdicts.jsonl`（流程状态，归档时随活目录删除、不进 `_archive`）。RR 出 `readiness-report.md` 后运行 `/hk verdict ready PASS|BLOCK --task <任务> --evidence readiness-report.md`；TE 出 `test-report.md` 后运行 `/hk verdict test-report PASS|BLOCK --task <任务> --evidence test-report.md`；人工验收放行由 PM 运行 `/hk verdict test-report PASS --task <任务> --by human --note "日期 + 原 BLOCK 原因"`。记录与正文不一致时命令会提示，漏写记录会让门禁 FAIL。
 - BLOCK 时必须说明具体原因、修复建议、以及建议打回到哪个阶段/角色。
 - Worker 收工汇报格式（PM 读取并转发心跳）：`<产出文件> ## 结论 <PASS|BLOCK>`。
 - 任何"完成/已修复/已通过"的表述，必须附带证据——命令 + 关键输出；禁止口头汇报。
@@ -53,10 +54,13 @@ Bootstrap 阶段                              PM 调度阶段
 
 - **无默认值、强制人裁决**：`/hk-fix` 流程中，Dev 开工**前**，PM 按 `bugfix.md`「质量门」表评估复杂度并给出建议，**停下交人裁决** `--full` / `轻量`。
 - 三种做法属违规：① 未提问就按轻量继续；② 问了没等人答就往下走；③ 裁决 `--full` 却跳过 CR/TE。
-- **裁决值必须写入本轮 `## R<N>` 段的 `**人裁决**` 行**，归档预检强制校验（缺则 FAIL），并校验记录与执行的一致性（裁决 `--full` 时 code-review.md / test-report.md 必须本轮真实落地）。
+- **裁决用 `/hk approve quality-gate <任务> --light|--full` 记录**（写门禁记录并同步 `bugfix.md` 的 `**人裁决**` 行；门禁只读记录，缺记录则源码区红线不放行）。归档预检校验记录与执行的一致性（裁决 `--full` 时 code-review.md / test-report.md 必须本轮真实落地）。
 - 裁决 `轻量` = 只 Dev + 验证（build-test + verify.py）；裁决 `--full` = 才走 CR → TE。调用时预声明 `--full` / `--light` 可跳过提问，但仍须如实登记。
 - **裁决后立即改写看板**：PM 须 `update_board.py <任务> --profile fix-full`（走 CR→TE）或 `--profile fix-light`（轻量，链上 CR/TE 标 `—`），不留裸 `fix` 过渡态。
 - **RR 的 PASS 不等于自动放行**：RR（就绪评审）PASS 后 PM 必须暂停呈报，人显式执行 `/hk-apply` 才能进入开发。
+- **人工门用命令记录，不手改文档凑标记**：定稿后 `/hk approve proposal <任务>`（状态行 → approved）；审批 1 通过后
+  `/hk approve approval-1 <任务> --note "日期与要点"`（追加「审批 1：通过（日期）」）；质量门 `/hk approve quality-gate <任务> --light|--full`。
+  守卫/引擎/命令读同一份门禁记录，手写近义字样（`审批一`、`已定稿（approved）`、`裁决 = 轻量`）不再被识别。
 
 ## 6. 归档规则要点（/hk-archive）
 

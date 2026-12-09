@@ -754,6 +754,25 @@ window.__ModuleLoader__.load({
         setTimeout(fetchState, 600);
       }, [ws, uiWorkspace, run, toast, fetchState]);
 
+      // 人工验收放行（面板按钮）：只写门禁记录（test-report PASS，人工放行），归档报告正文保留原判定。
+      const approveHuman = useCallback(async (t) => {
+        if (!ws) return;
+        const who = ws.member?.slug ? `human:${ws.member.slug}` : 'human';
+        const msg = `确认「${t.task}」人工验收通过？\n\n将写入 test-report PASS 门禁记录（${who}），`
+          + '归档报告正文里的原判定会保留（门禁只读记录）。';
+        const yes = typeof window !== 'undefined' && window.confirm ? window.confirm(msg) : true;
+        if (!yes) return;
+        setBusy(true);
+        try {
+          const j = await fetch('/harness-kit/approve', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ workspace: ws.id, task: t.task, note: '面板人工验收通过' }),
+          }).then((r) => r.json());
+          toast(j.ok ? `已记录人工验收：${t.task}（可归档）` : (j.error || '放行失败'), !!j.ok);
+          if (j.ok) setTimeout(fetchState, 300);
+        } catch (e) { toast(e.message, false); } finally { setBusy(false); }
+      }, [ws, toast, fetchState]);
+
       const loadInsight = useCallback((t) => {
         if (!ws) return;
         setInsight((prev) => ({ ...prev, [t.task]: { loading: true } }));
@@ -1273,6 +1292,13 @@ window.__ModuleLoader__.load({
             && h('div', { style: { fontSize: 11, color: V.sub, marginTop: 3 } }, t.apply),
           h('div', { style: { ...S.actions, position: 'relative' }, onClick: (e) => e.stopPropagation() },
             primary && h('button', { style: S.btn(primary.disabled || busy, primary.primary), disabled: primary.disabled || busy, onClick: primary.onClick }, primary.label),
+            // 待归档任务：人工验收兜底（写门禁记录，不改报告正文；归档时门禁只看记录）
+            t.status === 'AWAITING_ARCHIVE' && h('button', {
+              style: { ...S.btn(busy), padding: '4px 10px', fontSize: 11 },
+              disabled: busy,
+              title: '写入「人工验收通过」门禁记录（test-report PASS，人工放行）；归档报告正文保留原判定',
+              onClick: () => approveHuman(t),
+            }, '人工验收通过'),
           ),
           open && h('div', { style: S.detail, onClick: (e) => e.stopPropagation() },
             h('div', null, h('b', null, '状态：'), t.status, '　', h('b', null, '分支：'), t.branch),

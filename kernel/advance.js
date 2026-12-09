@@ -16,13 +16,13 @@ import path from 'node:path';
 import { harnessDir, localStatePath } from './paths.js';
 import { readBoardSources } from './members.js';
 import { readArchiveFinalizes } from './archive-finalize.js';
+import { readBoardRows } from './board.js';
+import { approval1State, proposalState } from './gates.js';
 
-// 与 kernel/commands.js 的闸门正则同源（那边用于命令准入，这边用于触发扫描）。
-const APPROVAL1 = /审批\s*1[^0-9\n]{0,20}(通过|PASS)/i;
+// 审批 1 / proposal 定稿走 kernel/gates.js（记录优先、旧正文兜底），与命令准入同源。
 // 审批 2 在看板 Apply 链上以「审批2✅」落标记（update_board.py 的链 token），
 // PM 只有在人裁决通过后才写——引擎据此接力 /hk-archive（2026-11-17 定，与 审批1→apply 同构）。
 const APPROVAL2 = /审批\s*2\s*(✅|通过|PASS)/i;
-const STATUS_APPROVED = /状态[*＊]*[:：][ \t]*`?approved(?![\w-])/im;
 const TASK_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 const marksPath = (ws) => localStatePath(ws, 'auto-advance.json', 'tasks/auto-advance.json');
@@ -56,15 +56,6 @@ export function clearAdvanceMarks(ws, task) {
   }
 }
 
-/** 解析看板 markdown 表行（与 panel.js parseBoard 的列契约一致，只取需要的列）。 */
-function boardRows(text) {
-  const table = text.split('\n').filter((l) => l.startsWith('|'));
-  if (table.length < 3) return [];
-  return table.slice(2).map((line) => {
-    const c = line.trim().replace(/^\||\|$/g, '').split('|').map((x) => x.trim());
-    return { task: c[0] ?? '', status: (c[1] ?? '').toUpperCase(), profile: (c[2] ?? '').toLowerCase(), apply: c[3] ?? '' };
-  });
-}
 
 /**
  * 扫描一个工作区，返回当前应自动接力的动作列表。
@@ -75,10 +66,13 @@ function boardRows(text) {
  * @returns {{task: string, hop: 'propose'|'apply'|'archive', line: string}[]}
  */
 export function scanAutoAdvance(ws) {
-  let rows = [];
-  for (const src of readBoardSources(ws)) {
-    try { rows.push(...boardRows(fs.readFileSync(src.file, 'utf8'))); } catch { /* 单个分片损坏不影响其他 */ }
-  }
+  // 看板行唯一解析在 kernel/board.js（含分片读取与表头/分隔线识别）。
+  const rows = readBoardRows(ws).map((row) => ({
+    task: row.task,
+    status: row.status.toUpperCase(),
+    profile: row.profile.toLowerCase(),
+    apply: row.apply,
+  }));
   const marks = readAdvanceMarks(ws);
   const out = [];
   for (const row of rows) {
@@ -88,9 +82,9 @@ export function scanAutoAdvance(ws) {
     if (!fs.existsSync(proposalPath)) continue;
     let proposal;
     try { proposal = fs.readFileSync(proposalPath, 'utf8'); } catch { continue; }
-    if (row.status === 'PENDING' && STATUS_APPROVED.test(proposal) && !marks[`${row.task}:propose`]) {
+    if (row.status === 'PENDING' && proposalState(ws, row.task, proposal) === 'APPROVED' && !marks[`${row.task}:propose`]) {
       out.push({ task: row.task, hop: 'propose', line: `/hk-propose ${row.task}` });
-    } else if (row.status === 'IN_PROGRESS' && APPROVAL1.test(proposal) && !marks[`${row.task}:apply`]) {
+    } else if (row.status === 'IN_PROGRESS' && approval1State(ws, row.task, proposal) === 'APPROVED' && !marks[`${row.task}:apply`]) {
       out.push({ task: row.task, hop: 'apply', line: `/hk-apply ${row.task}` });
     } else if (row.status === 'AWAITING_ARCHIVE' && APPROVAL2.test(row.apply) && !marks[`${row.task}:archive`]) {
       out.push({ task: row.task, hop: 'archive', line: `/hk-archive ${row.task}` });

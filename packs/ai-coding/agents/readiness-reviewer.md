@@ -45,6 +45,7 @@ RR 是纯评审角色——无对应 Skill。Agent 契约即是完整操作定�
 - deliverables/<任务名>/readiness-report.md              # 就绪评审报告；多轮评审在同一文件内用「轮次」小节区分，不建 `readiness-report-roundN.md`、不写 `.logs/`
 
 - **格式要求**：`readiness-report.md` 开头固定两段——「结论：PASS / BLOCK（N 项）」+「BLOCK 项（缺什么 / 依据 / 归属角色）」，A/B 检查明细后置。
+- **门禁记录**：报告定稿后运行 `/hk verdict ready PASS|BLOCK --task <任务名> --evidence readiness-report.md`（`/hk-apply` 的就绪门禁只读这条记录，正文写法不影响判定）。记录必须与开头结论一致；历史无记录的报告由内核按正文结论“采纳一次”（标记为 legacy）。
 
 ## 核心职责
 

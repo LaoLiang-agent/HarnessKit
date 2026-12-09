@@ -278,7 +278,7 @@ AI 写得越快，需要看的越多。固定角色让 CR/TE 各自只做一件�
 
 ## 命令速查
 
-`/hk` 是统一入口（`/hk init | task | close | doctor`），下面是对应的展开形式。四个日常入口：
+`/hk` 是统一入口（`/hk init | task | close | doctor | verdict | approve`），下面是对应的展开形式。日常入口：
 
 | 命令 | 作用 |
 |---|---|
@@ -286,6 +286,8 @@ AI 写得越快，需要看的越多。固定角色让 CR/TE 各自只做一件�
 | `/hk task [<任务>] <描述> [--file <路径>]... [--base <仓:分支,…>] [--fix]` | 启动任务；可重复 `--file` 引用材料；`--base` 按仓固定分析与归档合入基点；`--fix` 走快速修复 |
 | `/hk close <任务> [--merge\|--no-merge] [--dry-run] [--continue\|--abort\|--finish]` | 归档本轮、推送任务分支（默认，合入由人开 MR）、写入运行统计；Spec/Memory 合并后用 `--finish` 一次完成资产推送、工作树解绑与门禁（本地任务分支保留） |
 | `/hk doctor [--fix]` | 体检；`--fix` 修复确定性缺件 |
+| `/hk verdict <gate> PASS\|BLOCK --task <任务> [--evidence …] [--by human] [--note "…"]` | 写门禁判定记录（gate=`ready` / `test-report`）：`/hk apply`、`/hk close` 的门禁只读这条记录，报告正文写法不再影响判定；人工验收放行用 `--by human` |
+| `/hk approve <proposal\|approval-1\|quality-gate> --task <任务> [--light\|--full] [--note "…"]` | 人工门放行：定稿（状态行 → approved）/ 审批 1（追加「审批 1：通过（日期）」并解锁源码区红线）/ fix 质量门裁决（`--light` 或 `--full`，无默认值），同时写门禁记录 |
 
 高级别名继续可用：
 

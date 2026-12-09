@@ -799,10 +799,21 @@ section('全流程 propose/apply/archive');
   // propose requires approved proposal
   const notApproved = await run('hk-propose', 'feat-x', ws, []);
   ok('proposal draft → propose 拒绝', notApproved.kind === 'error' && notApproved.text.includes('未定稿'));
-  // 定稿（模拟 PM 写回）+ 人工填 profile
-  let proposal = fs.readFileSync(path.join(taskDir, 'proposal.md'), 'utf8');
-  proposal = proposal.replace('**状态**：draft', '**状态**：approved');
-  fs.writeFileSync(path.join(taskDir, 'proposal.md'), proposal, 'utf8');
+  // 定稿：/hk approve proposal 写状态行 + 门禁记录
+  const draftText = fs.readFileSync(path.join(taskDir, 'proposal.md'), 'utf8');
+  const ap = await run('hk', 'approve proposal --task feat-x --note "定稿 2026-11-10"', ws);
+  ok('定稿用 /hk approve proposal：状态行改 approved', draftText.includes('**状态**：draft')
+    && fs.readFileSync(path.join(taskDir, 'proposal.md'), 'utf8').includes('**状态**：approved'));
+  ok('定稿写入门禁记录（proposal=APPROVED，by=成员 slug）', ap.kind === 'success'
+    && fs.readFileSync(path.join(taskDir, 'verdicts.jsonl'), 'utf8').includes('"gate":"proposal"')
+    && fs.readFileSync(path.join(taskDir, 'verdicts.jsonl'), 'utf8').includes('"verdict":"APPROVED"')
+    && fs.readFileSync(path.join(taskDir, 'verdicts.jsonl'), 'utf8').includes('"by":"human:tester"'));
+  const apAgain = await run('hk', 'approve proposal --task feat-x', ws);
+  ok('重复定稿不重复写记录', apAgain.kind === 'success' && apAgain.text.includes('已批准过')
+    && fs.readFileSync(path.join(taskDir, 'verdicts.jsonl'), 'utf8').trim().split('\n').length === 1);
+  // 记录优先：把正文状态行改回 draft，propose 仍可启动（门禁只读记录）
+  fs.writeFileSync(path.join(taskDir, 'proposal.md'),
+    fs.readFileSync(path.join(taskDir, 'proposal.md'), 'utf8').replace('**状态**：approved', '**状态**：draft'), 'utf8');
   const p1 = await run('hk-propose', 'feat-x', ws, steered);
   ok('approved → propose 启动（默认 standard）', p1.kind === 'success' && p1.text.includes('profile=standard'));
   // M4b 自动认领
@@ -830,7 +841,21 @@ section('全流程 propose/apply/archive');
   // apply requires approval 1 + readiness PASS
   const noAp1 = await run('hk-apply', 'feat-x', ws, []);
   ok('审批 1 未记录 → apply 拒绝', noAp1.kind === 'error' && noAp1.text.includes('审批 1'));
-  fs.appendFileSync(path.join(taskDir, 'proposal.md'), '\n\n审批 1：通过（2026-11-10）\n');
+  const orderGuard = await run('hk', 'approve approval-1 --task t-order --note "未定稿先批审批 1"', (() => {
+    const t = mkws();
+    cleanups.push(t);
+    fs.mkdirSync(path.join(t, '.harness'), { recursive: true });
+    fs.writeFileSync(path.join(t, '.harness/kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [] }));
+    fs.mkdirSync(path.join(t, '.harness/deliverables/t-order'), { recursive: true });
+    fs.writeFileSync(path.join(t, '.harness/deliverables/t-order/proposal.md'), '# p\n\n> **状态**：draft\n');
+    return t;
+  })());
+  ok('未定稿先批准审批 1 → 拒绝并指引定稿命令', orderGuard.kind === 'error' && orderGuard.text.includes('/hk approve proposal'));
+  const appr1 = await run('hk', 'approve approval-1 --task feat-x --note "审批 1 通过 2026-11-10"', ws);
+  ok('审批 1 用 /hk approve：追加正文行 + 记录', appr1.kind === 'success'
+    && fs.readFileSync(path.join(taskDir, 'proposal.md'), 'utf8').includes('审批 1：通过（')
+    && fs.readFileSync(path.join(taskDir, 'verdicts.jsonl'), 'utf8').includes('"gate":"approval-1"')
+    && fs.readFileSync(path.join(taskDir, 'verdicts.jsonl'), 'utf8').includes('"by":"human:tester"'));
   const noReady = await run('hk-apply', 'feat-x', ws, []);
   ok('缺 readiness-report → 就绪预检 FAIL', noReady.kind === 'error' && noReady.text.includes('就绪预检 FAIL'));
   fake(ws, '.harness/deliverables/feat-x/readiness-report.md', '# 就绪评审\n\n## 结论\n\nBLOCK：方案有坑\n');
@@ -851,7 +876,22 @@ section('全流程 propose/apply/archive');
   fake(ws, '.harness/deliverables/feat-x/test-report.md', '# 测试报告\n\n## 结论\n\nBLOCK\n');
   const blkTr = await run('hk-archive', 'feat-x', ws, []);
   ok('BLOCK 结论提示人工验收写 PASS 而非手工归档', blkTr.kind === 'error' && blkTr.text.includes('人工') && blkTr.text.includes('不要手工复制'));
-  fake(ws, '.harness/deliverables/feat-x/test-report.md', '# 测试报告\n\n## 结论\n\nPASS\n');
+  // 门禁记录：记录优先——正文仍是 BLOCK，人工验收写 PASS 记录即可放行
+  const badVerdict = await run('hk', 'verdict test-report MAYBE --task feat-x', ws);
+  ok('/hk verdict 拒绝非法判定', badVerdict.kind === 'error' && badVerdict.text.includes('PASS 或 BLOCK'));
+  const humanGateViaVerdict = await run('hk', 'verdict proposal PASS --task feat-x', ws);
+  ok('/hk verdict 拒绝人工门（引导 /hk approve）', humanGateViaVerdict.kind === 'error'
+    && humanGateViaVerdict.text.includes('/hk approve'));
+  const humanPass = await run('hk', 'verdict test-report PASS --task feat-x --by human --note "人工验收 2026-12-09，环境阻塞已接受" --evidence test-report.md,/Users/secret/x.json --quote "客户已验收"', ws);
+  ok('/hk verdict 写入人工放行记录（成员 slug 自动带）', humanPass.kind === 'success'
+    && humanPass.text.includes('human:tester') && humanPass.text.includes('verdicts.jsonl'));
+  ok('记录与正文结论不一致时给出提示', humanPass.text.includes('不一致'));
+  const recLine = fs.readFileSync(path.join(taskDir, 'verdicts.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).pop();
+  ok('共享记录只留判定元数据（无 session/quote、绝对路径已剔除）', recLine.verdict === 'PASS'
+    && !('session' in recLine) && !('quote' in recLine)
+    && JSON.stringify(recLine.evidence) === JSON.stringify(['test-report.md']));
+  ok('人工原话只进本机审计', fs.readFileSync(path.join(ws, '.harness/local/verdicts-audit.jsonl'), 'utf8').includes('客户已验收')
+    && !fs.readFileSync(path.join(taskDir, 'verdicts.jsonl'), 'utf8').includes('客户已验收'));
   fake(ws, '.harness/deliverables/feat-x/requirements.md', '# 需求\n\n## §7 Spec Delta\n\nADDED: 能力X\n');
   // spec 门禁内核化：specs 有违规（同码 Requirement）→ 归档被内核拦截；修复后放行
   fake(ws, '.harness/specs/test.md',
@@ -867,6 +907,7 @@ section('全流程 propose/apply/archive');
     steered[steered.length - 1].includes('Spec Merge') &&
     fs.existsSync(path.join(ws, '.harness/deliverables/_archive/feat-x/proposal.md')) &&
     !fs.existsSync(taskDir));
+  ok('门禁记录随活目录删除，不进 _archive', !fs.existsSync(path.join(ws, '.harness/deliverables/_archive/feat-x/verdicts.jsonl')));
   ok('归档写入运行统计快照',
     fs.existsSync(path.join(ws, '.harness/deliverables/_archive/feat-x/metrics/R0.json')));
   // 空壳不再静默：采集不到 usage 时归档结果直接给 unavailable + 原因（2026-12-01 实测）
@@ -1122,6 +1163,50 @@ section('看板防漂移（破列容错）');
   })());
 }
 
+// ---------------------------------------------------------------- 看板解析唯一实现
+section('看板解析：唯一实现 + JS/Python 对拍');
+{
+  const { splitBoardRow, parseBoardTable, isBoardHeaderOrSeparator } =
+    await import(path.join(bundleRoot, 'kernel/board.js'));
+
+  ok('超列并入续接提示', JSON.stringify(splitBoardRow('| t | DONE | std | — | b | 2026-01-01 | a | b | c |'))
+    === JSON.stringify(['t', 'DONE', 'std', '—', 'b', '2026-01-01', 'a / b / c']));
+  ok('不足 7 格补 —', JSON.stringify(splitBoardRow('| t | PENDING |'))
+    === JSON.stringify(['t', 'PENDING', '—', '—', '—', '—', '—']));
+  ok('表头/分隔线识别', isBoardHeaderOrSeparator(splitBoardRow('|---|---|---|---|---|---|---|'))
+    && isBoardHeaderOrSeparator(splitBoardRow('| 任务名 | 状态 |')));
+
+  // 2026-12-09 回归：无表头的分片（成员分片/旧数据）以前被当成“表头”整张丢掉，
+  // 导致别人的 planning 任务被误锁本机。
+  const noHead = parseBoardTable('| liqiao-task | PENDING | standard | — | 2026-12-03 09:46 | — |\n');
+  ok('无表头分片仍解析数据行', noHead.rows.length === 1 && noHead.rows[0].task === 'liqiao-task');
+  const withHead = parseBoardTable('| 任务名 | 状态 | Profile | Apply进度 | 分支 | 上次活动 | 续接提示 |\n'
+    + '|---|---|---|---|---|---|---|\n| x | PENDING | — | — | — | 2026-01-01 | — |\n');
+  ok('有表头时跳过表头/分隔线', withHead.rows.length === 1 && withHead.headers[0] === '任务名');
+
+  // 源码级：读取方都走唯一实现，防止再复制
+  const src = (f) => fs.readFileSync(path.join(bundleRoot, 'kernel', f), 'utf8');
+  ok('panel/advance/worktree/state/sync 共用 board.js',
+    ['panel.js', 'advance.js', 'worktree.js', 'state.js', 'sync.js'].every((f) => src(f).includes("from './board.js'")));
+
+  // JS/Python 对拍：同一批行，update_board.py parse_row 与 splitBoardRow 输出必须一致
+  const py = path.join(bundleRoot, 'packs/ai-coding/assets/scripts/update_board.py');
+  const rows = [
+    '| t | DONE | std | R1：Dev✅ | feat/x | 2026-01-01 | a | b |',
+    '| t2 | PENDING |',
+    '| t3 | IN_PROGRESS | fix-light | — | — | 2026-01-02 | 提示 |',
+    '|---|---|---|---|---|---|---|',
+  ];
+  const out = execFileSync('python3', ['-c', [
+    'import importlib.util, json',
+    `spec = importlib.util.spec_from_file_location("ub", ${JSON.stringify(py)})`,
+    'm = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)',
+    `rows = json.loads(${JSON.stringify(JSON.stringify(rows))})`,
+    'print(json.dumps([m.parse_row(r) for r in rows], ensure_ascii=False))',
+  ].join('\n')], { encoding: 'utf8' });
+  ok('JS/Python parse_row 对拍一致', out.trim() !== '' && JSON.stringify(JSON.parse(out)) === JSON.stringify(rows.map((r) => splitBoardRow(r))));
+}
+
 // ---------------------------------------------------------------- hk-fix --full 一致性
 section('hk-archive fix --full 一致性预检');
 {
@@ -1139,6 +1224,58 @@ section('hk-archive fix --full 一致性预检');
   fake(ws, '.harness/deliverables/fb/test-report.md', '# TE\nPASS\n');
   const done = await run('hk-archive', 'fb', ws, []);
   ok('--full 文档齐备 → 归档成功', done.kind === 'success');
+}
+
+// ---------------------------------------------------------------- 质量门裁决记录化
+section('质量门裁决：/hk approve quality-gate');
+{
+  const ws = mkws();
+  cleanups.push(ws);
+  fake(ws, 'services/backend/.git/HEAD', 'x');
+  await run('hk-init', '', ws);
+  await setMember(ws);
+  await run('hk-fix', 'qg 描述', ws); // 未预声明 → 裁决未定
+  const dir = path.join(ws, '.harness/deliverables/qg');
+  let guardFn;
+  installGuards({ tools: { guard: (fn) => { guardFn = fn; } } }, null);
+  const exec = (name, args) => guardFn({ name, arguments: args, agent: agentFor(ws) });
+  ok('质量门未裁决 → 锁源码区', !!exec('edit', { file_path: 'services/backend/src/M.java' }));
+  const noFlag = await run('hk', 'approve quality-gate --task qg', ws);
+  ok('缺 --light/--full → 拒绝（无默认值）', noFlag.kind === 'error' && noFlag.text.includes('无默认值'));
+  const light = await run('hk', 'approve quality-gate --task qg --light --note "人裁决：轻量 2026-12-09"', ws);
+  ok('轻量裁决 → 记录 + 文档裁决行', light.kind === 'success'
+    && fs.readFileSync(path.join(dir, 'verdicts.jsonl'), 'utf8').includes('"gate":"quality-gate"')
+    && fs.readFileSync(path.join(dir, 'verdicts.jsonl'), 'utf8').includes('"verdict":"LIGHT"')
+    && fs.readFileSync(path.join(dir, 'bugfix.md'), 'utf8').includes('质量门裁决：轻量'));
+  ok('记录后放行源码区（不再看正文）', !exec('edit', { file_path: 'services/backend/src/M.java' }));
+  // 记录优先：把正文裁决行改成 --full，归档仍按记录 LIGHT（不要求 CR/TE）
+  fs.writeFileSync(path.join(dir, 'bugfix.md'),
+    fs.readFileSync(path.join(dir, 'bugfix.md'), 'utf8').replace('质量门裁决：轻量', '质量门裁决：--full'), 'utf8');
+  const arch = await run('hk-archive', 'qg', ws, []);
+  ok('正文改成 --full 但记录 LIGHT → 归档不要求 CR/TE', arch.kind === 'success');
+}
+{
+  const ws = mkws();
+  cleanups.push(ws);
+  fake(ws, 'services/backend/.git/HEAD', 'x');
+  await run('hk-init', '', ws);
+  await setMember(ws);
+  await run('hk-fix', 'qf 描述', ws);
+  const dir = path.join(ws, '.harness/deliverables/qf');
+  const full = await run('hk', 'approve quality-gate --task qf --full --note "人裁决：--full"', ws);
+  ok('--full 裁决写记录 FULL', full.kind === 'success'
+    && fs.readFileSync(path.join(dir, 'verdicts.jsonl'), 'utf8').includes('"verdict":"FULL"'));
+  const fail = await run('hk-archive', 'qf', ws, []);
+  ok('记录 FULL 缺 CR/TE → 归档 FAIL', fail.kind === 'error' && fail.text.includes('code-review.md'));
+  // hk-fix 预声明也落记录（人的明确选择）
+  const ws2 = mkws();
+  cleanups.push(ws2);
+  fake(ws2, 'services/backend/.git/HEAD', 'x');
+  await run('hk-init', '', ws2);
+  await setMember(ws2);
+  await run('hk-fix', 'qp 描述 --light', ws2);
+  const rec = fs.readFileSync(path.join(ws2, '.harness/deliverables/qp/verdicts.jsonl'), 'utf8');
+  ok('/hk-fix --light 预声明落门禁记录', rec.includes('"gate":"quality-gate"') && rec.includes('"verdict":"LIGHT"'));
 }
 
 // ---------------------------------------------------------------- 模型路由
@@ -1962,6 +2099,7 @@ section('结构化决策点（外来占用 → 可点选项 + 引擎停重试）
   fake(ws, '.harness/deliverables/task-b/test-report.md', '# t\n\n## 结论\nPASS\n');
   const arch1 = await run('hk-archive', 'task-b', ws);
   ok('归档后工作树仍绑定（收尾等 --finish）', arch1.kind === 'success' && !!readWorkspaces(ws).tasks['task-b'] && arch1.text.includes('--finish'));
+  ok('老报告无记录 → 正文 PASS 采纳并提示补记录', arch1.text.includes('旧格式采纳'));
   ok('活目录已清（文档归档完成）', !fs.existsSync(path.join(ws, '.harness/deliverables/task-b')));
   const again1 = await run('hk-archive', 'task-b', ws);
   ok('重跑归档 → 指向 --finish，不再"再归档一次"', again1.kind === 'error' && again1.text.includes('--finish'));
@@ -3527,6 +3665,20 @@ section('自动续接引擎：定稿→propose、审批1→apply 扫描与一次
   const resProp = await handlers.get('hk-propose')({ agent: { ...agentFor(ws, []), id: 'sess-prop' }, rawInput: 'adv-b' });
   ok('approved → hk-propose 成功', resProp.kind === 'success');
   ok('hk-propose 内更新任务绑定', readBindings(ws)['adv-b']?.sessionId === 'sess-prop');
+
+  // 记录优先：正文完全不写标记，只有门禁记录也能接力（另一台机器/会话写的记录）
+  const { writeVerdict: wv } = await import(path.join(bundleRoot, 'kernel/verdicts.js'));
+  fake(ws, '.harness/tasks/board.md', `${board}| adv-rec | PENDING | — | — | — | 2026-11-13 | — |
+`);
+  fake(ws, '.harness/deliverables/adv-rec/proposal.md', '# 提案\n\n> **状态**：draft\n');
+  ok('无记录 → 无接力', !scanAutoAdvance(ws).some((h) => h.task === 'adv-rec'));
+  wv(ws, 'adv-rec', { gate: 'proposal', verdict: 'APPROVED', by: 'human:tester', source: 'human' });
+  ok('proposal 记录优先于正文 draft → 接力 propose', scanAutoAdvance(ws).some((h) => h.task === 'adv-rec' && h.hop === 'propose'));
+  fake(ws, '.harness/tasks/board.md', `${board}| adv-rec | IN_PROGRESS | standard | — | — | 2026-11-13 | — |
+`);
+  ok('只有 proposal 记录、无审批 1 → 无 apply 接力', !scanAutoAdvance(ws).some((h) => h.task === 'adv-rec' && h.hop === 'apply'));
+  wv(ws, 'adv-rec', { gate: 'approval-1', verdict: 'APPROVED', by: 'human:tester', source: 'human' });
+  ok('approval-1 记录优先于正文缺失 → 接力 apply', scanAutoAdvance(ws).some((h) => h.task === 'adv-rec' && h.hop === 'apply'));
 }
 
 {
@@ -5169,6 +5321,34 @@ section('claim-board：遗留看板任务迁入成员分片');
   queueMicrotask(() => { avReq.emit('data', Buffer.from('89504e470d0a1a0a', 'hex')); avReq.emit('end'); });
   await avPending;
   ok('头像上传成功', avRes.code === 200 && avRes.body.ok === true && avRes.body.ext === 'png');
+  // 人工验收放行路由：写 test-report PASS 门禁记录（人不用敲命令）
+  fake(ws, '.harness/deliverables/av-task/test-report.md', '# 报告\n\n## 结论\n\nBLOCK（环境阻塞）\n');
+  const apRes = response();
+  const apReq = new EventEmitter();
+  apReq.method = 'POST';
+  apReq.url = '/harness-kit/approve';
+  apReq.headers = {};
+  const apPending = routes.get('/harness-kit/approve')(apReq, apRes);
+  queueMicrotask(() => {
+    apReq.emit('data', Buffer.from(JSON.stringify({ workspace: 'ws-claim', task: 'av-task', note: '人工验收 2026-12-09' })));
+    apReq.emit('end');
+  });
+  await apPending;
+  const apRec = fs.readFileSync(path.join(ws, '.harness/deliverables/av-task/verdicts.jsonl'), 'utf8');
+  ok('面板人工验收路由写 test-report PASS 记录', apRes.code === 200
+    && apRec.includes('"gate":"test-report"') && apRec.includes('"verdict":"PASS"') && apRec.includes('"by":"human:tester"'));
+  const missRes = response();
+  const missReq = new EventEmitter();
+  missReq.method = 'POST';
+  missReq.url = '/harness-kit/approve';
+  missReq.headers = {};
+  const missPending = routes.get('/harness-kit/approve')(missReq, missRes);
+  queueMicrotask(() => {
+    missReq.emit('data', Buffer.from(JSON.stringify({ workspace: 'ws-claim', task: 'no-such-task' })));
+    missReq.emit('end');
+  });
+  await missPending;
+  ok('面板人工验收：任务不存在 → 404', missRes.code === 404);
   const badRes = response();
   const badReq = new EventEmitter();
   badReq.method = 'POST';
@@ -5468,6 +5648,9 @@ section('client：工作区提醒');
   ok('本机配置展示已同步文件清单', clientSrc.includes('查看已同步文件（') && clientSrc.includes('s.approved.map'));
   ok('本机配置 POST 带 workspace query（兼容旧 Host）', clientSrc.includes("fetch(`/harness-kit/local?workspace=${encodeURIComponent(ws.id)}`"));
   ok('新建任务支持多参考材料/目录/本机上传', clientSrc.includes('参考材料（可选，可多选文件 / 图片 / 整个原型目录）') && clientSrc.includes('/harness-kit/stage') && clientSrc.includes('上传文件…'));
+  ok('待归档任务提供「人工验收通过」按钮（写门禁记录，不改报告正文）',
+    clientSrc.includes('/harness-kit/approve') && clientSrc.includes('人工验收通过')
+    && clientSrc.includes('门禁只读记录'));
   ok('多文件路径带引号传给 /hk-new', clientSrc.includes('quoteArg(r.path)') && clientSrc.includes("` --file ${quoteArg(r.path)}`"));
   ok('快速修复与需求共用参考材料与文件选择', clientSrc.includes("const refs = modal.refs ?? [];") && clientSrc.includes("`/hk-fix ${name} ${modal.desc.trim()}${files}${base}`") && !clientSrc.includes("(modal.mode ?? 'new') === 'new' && h('div'"));
   ok('分支清单按需加载，不阻塞面板启动', clientSrc.includes("fetch(`/harness-kit/branches?workspace=${encodeURIComponent(ws.id)}`") && clientSrc.includes('loadBranches();'));
@@ -5730,6 +5913,73 @@ section('结论解析：就绪/归档门禁的 PASS/BLOCK');
       + '说明：R1 的 PASS 项未回归。\n') === 'BLOCK');
   ok('补充段首行同时出现 PASS 与 BLOCK 判为歧义，按末标记保守兜底',
     lastConclusion('## 结论\n\n**人工验收 PASS，原 BLOCK 已接受（2026-12-09）**。\n') === 'BLOCK');
+}
+
+// ---------------------------------------------------------------- 门禁记录
+section('门禁记录：结构化判定取代正文解析');
+{
+  const { normalizeVerdict, writeVerdict, readVerdicts, lastVerdict, resolveVerdict, writeLocalAudit, verdictFile, gateValue } =
+    await import(path.join(bundleRoot, 'kernel/verdicts.js'));
+  const ws = mkws();
+  cleanups.push(ws);
+  fake(ws, '.harness/deliverables/vtask/test-report.md', '# t\n\n## 结论\n\nBLOCK\n');
+
+  const throws = (fn) => { try { fn(); return false; } catch { return true; } };
+  ok('未知 gate 拒绝写入', throws(() => normalizeVerdict({ gate: 'nope', verdict: 'PASS' })));
+  ok('非法判定拒绝写入', throws(() => normalizeVerdict({ gate: 'test-report', verdict: 'MAYBE' })));
+  ok('人工门值域只收 APPROVED（proposal 不收 PASS）', throws(() => normalizeVerdict({ gate: 'proposal', verdict: 'PASS' }))
+    && normalizeVerdict({ gate: 'proposal', verdict: 'approved' }).verdict === 'APPROVED');
+  ok('质量门值域只收 LIGHT/FULL', normalizeVerdict({ gate: 'quality-gate', verdict: 'light' }).verdict === 'LIGHT'
+    && throws(() => normalizeVerdict({ gate: 'quality-gate', verdict: 'PASS' })));
+
+  const rec = normalizeVerdict({
+    gate: 'test-report',
+    verdict: 'pass',
+    by: 'human:tester',
+    note: '人工验收 2026-12-09\n原 BLOCK：环境阻塞',
+    evidence: ['test-report.md', '/abs/secret.json', '../up.md', 'a\\b.md', 'test-report.md'],
+    session: 'session-xxx',
+    quote: '不该落盘',
+  });
+  ok('规范化：PASS 大写、note 单行、source 由 by 推导', rec.verdict === 'PASS' && rec.source === 'human' && !/\n/.test(rec.note));
+  ok('规范化：证据只留任务相对路径并去重', JSON.stringify(rec.evidence) === JSON.stringify(['test-report.md', 'a/b.md']));
+  ok('规范化：共享记录不含 session/quote（数据红线）', !('session' in rec) && !('quote' in rec));
+
+  writeVerdict(ws, 'vtask', { gate: 'ready', verdict: 'BLOCK', by: 'RR', note: '方案缺口' });
+  writeVerdict(ws, 'vtask', { gate: 'test-report', verdict: 'PASS', by: 'human:tester', note: '人工验收' });
+  ok('记录追加到 verdicts.jsonl 且可读回', fs.readFileSync(verdictFile(ws, 'vtask'), 'utf8').trim().split('\n').length === 2
+    && lastVerdict(ws, 'vtask', 'test-report')?.verdict === 'PASS');
+  ok('按 gate 取最后一条（ready 仍是 BLOCK）', lastVerdict(ws, 'vtask', 'ready')?.verdict === 'BLOCK');
+  fs.appendFileSync(verdictFile(ws, 'vtask'), '{broken json\n');
+  ok('损坏行不影响读取（invalid 计数）', readVerdicts(ws, 'vtask').invalid === 1 && readVerdicts(ws, 'vtask').records.length === 2);
+
+  const wins = resolveVerdict(ws, 'vtask', 'test-report', 'BLOCK');
+  ok('记录 PASS 优先于正文 BLOCK', wins.verdict === 'PASS' && wins.adopted === false);
+
+  const ws2 = mkws();
+  cleanups.push(ws2);
+  fake(ws2, '.harness/deliverables/ltask/readiness-report.md', '# r\n\n## 结论\n\nPASS\n');
+  const adopted = resolveVerdict(ws2, 'ltask', 'ready', 'PASS');
+  ok('无记录时按正文 PASS 采纳一次，标记 legacy', adopted.verdict === 'PASS' && adopted.adopted === true && adopted.record.source === 'legacy');
+  ok('采纳后再判定只看记录（正文变化不再影响）',
+    resolveVerdict(ws2, 'ltask', 'ready', 'BLOCK').verdict === 'PASS');
+  ok('正文 BLOCK 不采纳（不留陈旧记录）',
+    resolveVerdict(ws2, 'ltask', 'test-report', 'BLOCK').verdict === 'BLOCK'
+    && lastVerdict(ws2, 'ltask', 'test-report') === null);
+  ok('无正文且无记录 → null', resolveVerdict(ws2, 'ltask', 'test-report', null).verdict === null);
+  ok('人工门旧正文 APPROVED 同样采纳一次',
+    resolveVerdict(ws2, 'xtask', 'proposal', 'APPROVED').adopted === true);
+  ok('质量门旧正文 LIGHT 采纳一次',
+    resolveVerdict(ws2, 'qtask', 'quality-gate', 'LIGHT').verdict === 'LIGHT'
+    && lastVerdict(ws2, 'qtask', 'quality-gate')?.source === 'legacy');
+  ok('gateValue 记录优先、无记录回退正文值',
+    gateValue(ws2, 'xtask', 'proposal', 'DRAFT') === 'APPROVED'
+    && gateValue(ws2, 'ytask', 'proposal', 'APPROVED') === 'APPROVED');
+
+  writeLocalAudit(ws, { task: 'vtask', gate: 'test-report', verdict: 'PASS', by: 'human:tester', session: 'session-abc', quote: '客户已验收' });
+  const audit = fs.readFileSync(path.join(ws, '.harness/local/verdicts-audit.jsonl'), 'utf8');
+  ok('本机审计记录会话与原话（不进共享仓库）', audit.includes('session-abc') && audit.includes('客户已验收')
+    && !fs.readFileSync(verdictFile(ws, 'vtask'), 'utf8').includes('客户已验收'));
 }
 
 // ---------------------------------------------------------------- 读重复观测

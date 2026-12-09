@@ -350,8 +350,8 @@ where it matters. On by default; there is little to configure.
 
 ## Command reference
 
-`/hk` is the unified entry (`/hk init | task | close | doctor`); the expanded forms below are
-equivalent. Four daily entries:
+`/hk` is the unified entry (`/hk init | task | close | doctor | verdict | approve`); the expanded forms below
+are equivalent. Daily entries:
 
 | Command | What it does |
 |---|---|
@@ -359,6 +359,8 @@ equivalent. Four daily entries:
 | `/hk task [<task>] <description> [--file <path>]... [--base <repo:branch,...>] [--fix]` | Start a full-flow task; repeat `--file` for materials; `--base` pins the analysis/merge base per repo; `--fix` starts the quick fix path |
 | `/hk close <task> [--merge\|--no-merge] [--dry-run] [--continue\|--abort\|--finish]` | Archive a round, push the task branch (default; merging is a human MR) and write run metrics; after the Spec/Memory merge, `--finish` pushes assets, unbinds the workspace and runs the gates in one shot (local task branches are kept) |
 | `/hk doctor [--fix]` | Health check; `--fix` repairs deterministic gaps |
+| `/hk verdict <gate> PASS\|BLOCK --task <task> [--evidence ...] [--by human] [--note "..."]` | Record a gate verdict (gate=`ready` / `test-report`): `/hk apply` and `/hk close` read only this record, so the report's wording no longer affects the gate; humans sign off with `--by human` |
+| `/hk approve <proposal\|approval-1\|quality-gate> --task <task> [--light\|--full] [--note "..."]` | Human gate sign-off: finalize (status line → approved) / approval 1 (appends `审批 1：通过（日期）` and unlocks the source red line) / fix quality gate (`--light` or `--full`, no default), and records the gate verdict |
 
 Advanced aliases remain available:
 

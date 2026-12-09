@@ -18,7 +18,7 @@ Harness Kit 把方案、开发、评审、测试拆给固定角色，在关键�
 2. **立项**：顶部「＋」→「需求」或「快速修复」→ 一句话描述（任务名可留空）；可多选工作区文件/图片/整个原型目录或从本机上传，统一拷入任务 `inputs/`；也可按仓选择开发基线（同时作为分析基点和归档合入目标）。立项后自动打开专属会话。
 3. **推进**：任务卡片在「规划中 / 实施中 / 待归档」之间移动；「需要你」提醒审批、归档、同步；点「继续会话」处理。归档后进历史任务板；🕘 团队；⚙ 工作区（分支、自动同步、模型映射：团队默认/本机覆盖）。
 
-审批由人写下（`proposal.md` 的「审批 1：通过」、`bugfix.md` 的质量门裁决），面板只提醒、不代写。资产换绑与删除子工程仍走命令。
+人工门由命令写（`/hk approve proposal|approval-1`；fix 直通的质量门裁决写在 `bugfix.md`），面板只提醒、不代写。资产换绑与删除子工程仍走命令。
 
 工具护栏（Bootstrap 红线）在规划期拒绝写 `kit.json` 的 `sources` 路径与 `e2e/`：判定看每个活任务的 planning 文档有没有人裁决记录。锁按**成员**作用域——只锁本机成员自己（或没有看板归属）的未裁决任务，别人分片里的草稿不会跨人锁死；触发拦截时点名是哪个任务缺哪条记录。
 
@@ -61,6 +61,12 @@ Project Manager（当前会话 Lead，编排与看板）、Business Analyst（`r
 ## 收尾与运行统计
 
 四个日常入口是 `/hk init`、`/hk task`、`/hk close`、`/hk doctor`；旧 `/hk-*` 命令保留为高级别名。
+
+门禁判定不读正文：`/hk apply` 的就绪门禁与 `/hk close` 的测试报告门禁只读 `.harness/deliverables/<任务>/verdicts.jsonl`（append-only，最后一条该门禁的记录生效）。RR/TE 收尾用 `/hk verdict ready|test-report PASS|BLOCK --task <任务> --evidence <产物>` 写记录，报告里的 `## 结论` 只给人看，写法不再影响判定；人工验收放行由 PM 用 `--by human --note "日期 + 原 BLOCK 原因"` 写记录，会话与原话只落本机 `.harness/local/verdicts-audit.jsonl`。记录是流程状态：归档时随活目录删除、不进 `_archive`，归档后的人读权威是归档报告正文。老工作区没有记录时按正文 PASS 采纳一次（`source=legacy`），正文 BLOCK 不采纳——避免留下“陈旧 BLOCK 记录”让改好的报告反而更难放行。
+
+人工门同理走记录：定稿运行 `/hk approve proposal --task <任务>`（把状态行改为 approved），审批 1 运行 `/hk approve approval-1 --task <任务>`（追加「审批 1：通过（日期）」并解锁源码区红线）。命令会同时写文档里的人读行和 `verdicts.jsonl` 记录；`/hk propose`、`/hk apply`、红线守卫、自动续接引擎共用 `kernel/gates.js` 的读取逻辑（记录优先、旧正文兜底），不再各自维护正则。
+
+fix 直通的质量门裁决同样走 `/hk approve quality-gate --task <任务> --light|--full`（无默认值，写 `bugfix.md` 裁决行 + 记录）；面板「待归档」任务的「人工验收通过」按钮等价于写一条 `test-report PASS` 人工放行记录（`POST /harness-kit/approve`），归档报告正文保留原判定。看板行解析收敛到 `kernel/board.js`（panel / commands / advance / worktree / state / sync 共用，并与 `update_board.py parse_row` 用共享 fixtures 对拍）。
 
 `/hk close` 的代码集成方式由 `worktree.integration` 决定（默认 `push`）：把干净的任务分支**推送到 origin**，合入基线由人在 forge 上开 MR/PR 完成，本地基线不发合并提交；推送失败就中止归档（任务保持活跃、文档不归档）。`local` 持久模式已移除（2026-12-04）：只在本机合并不推送，合并结果只存在于一台机器上，团队看不到、工具也不记得要推；老配置按 `push` 处理，`/hk-doctor` 会点名。需要一次性本地合入用 `--merge`：先按 `kit.json` 的 `targetSync`（默认 `safe`）把本地目标对齐 `origin`，再本地合入、不推送（工作树解绑由 `--finish` 负责）；冲突现场保留在本机 detached 工作树，面板/会话给出“保留目标版本 / 保留任务版本 / 手动处理 / 暂不归档”，解决后用 `--continue` 提交合并并继续归档，或 `--abort` 清理；目标脏或分叉仍在归档前停下。`off` 只归档文档。`--no-merge` 本次只归档文档，`--dry-run` 只预演。归档后本机只记一条收尾记录（`local/archive-finalize.json`），表示「这个任务还没 finish」；工作树解绑、资产推送、spec/memory 门禁全部由 `/hk-archive <任务> --finish` 一次完成；PM 合并完 Spec/Memory 后在 `local/finish-ready/<任务>` 留信号，自动续接引擎看到信号就执行（`autoAdvance:false` 时退化为面板一条可点提醒）：先跑 `spec_lint` 与 memory 索引检查（不把没通过的 specs 推给团队），再用 `/hk-sync` 同一套门禁提交/变基/推送资产，最后解绑主工作树/槽位并清记录。释放只解绑、**不删除本地任务分支**，也不做合入判定（squash merge 之后祖先关系不成立，把判定绑进收尾只会让提醒永远挂住）；卡住的只有两种：资产推送失败（`assets.autoSync=false` 时要求先 `/hk-sync`）和工作树有未提交改动，两者都会在收尾记录里写明原因，面板据此给一次可重试的 `--finish`。归档阶段不再尝试释放工作树、也不再抢先同步资产，所以不会再出现「归档成功但还需再归档一次」的提示；旧版本的 `--finalize` 作为别名保留。memory 文件不是 UTF-8（Windows 上用 PowerShell 重定向/`Add-Content` 写出的常见 GBK/UTF-16）时会点名到具体文件并给出 `memory_index.py encode` 一键转码，不再抛 `UnicodeDecodeError` traceback；归档提交本身也带上成员看板分片。
 

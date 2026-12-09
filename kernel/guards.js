@@ -77,7 +77,7 @@ export function installGuards(ctx, logger) {
     const locked = planning.length > 0 ? protectedSourcePaths(kit) : [];
     if (locked.length === 0) return undefined;
     const who = `${planning.slice(0, 2).map((t) => `\`${t}\``).join('、')}${planning.length > 2 ? ` 等 ${planning.length} 个任务` : ''}`;
-    const gate = 'proposal.md 缺「审批 1：通过」/ bugfix.md 缺「裁决：轻量|--full」';
+    const gate = 'proposal.md 缺审批 1（`/hk approve approval-1 <任务>`）/ bugfix.md 缺「裁决：轻量|--full」';
 
     if ((name === 'edit' || name === 'write') && typeof args.file_path === 'string') {
       const abs = normalizeTarget(ws, args.file_path);

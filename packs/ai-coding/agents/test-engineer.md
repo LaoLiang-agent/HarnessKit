@@ -252,3 +252,16 @@ PASS 时无需写入 Memory。
 - 首行标题的 `[需求名称]` 必须替换为实际 TASK_NAME
 
 PM 进入 AWAITING_ARCHIVE 前会对 `deliverables/<任务>/*.md` grep 上述标记——命中即回退 TE 重写。
+
+## 门禁记录（收尾必做，门禁只读它）
+
+`test-report.md` 定稿后运行（`/hk close` 的归档预检只读这条记录，不解析正文写法）：
+
+```
+/hk verdict test-report PASS|BLOCK --task <TASK_NAME> --evidence test-report.md,<证据路径> --note "<BLOCK 子类型/原因>"
+```
+
+- 记录必须与文末「## 结论」一致；正文照常写清楚给人看，门禁不受写法影响。
+- **BLOCK 也要写记录**：归档预检会用记录里的原因回报，人不必再翻正文。
+- 人工验收放行由 PM 写（`--by human`），TE 不要替人放行。
+- 漏写记录时 `/hk close` 会 FAIL 并给出这条命令；历史无记录的报告由内核按正文 PASS“采纳一次”（标记为 legacy，正文 BLOCK 不采纳，避免留下陈旧记录）。

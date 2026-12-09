@@ -25,7 +25,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { harnessDir, localStatePath } from './paths.js';
 import { runGit } from './exec.js';
-import { readBoardSources } from './members.js';
+import { readBoardRows } from './board.js';
 import { provisionLocalFiles } from './local-files.js';
 import { inspectConflict, updateTargetAfterDetached } from './archive-conflict.js';
 
@@ -747,21 +747,9 @@ async function mainWorktreeState(repoDir, base) {  const branch = await currentB
 
 // --------------------------------------------------------------- 冲突前置检测
 
-/** 极简看板行扫描（任务名+状态）：供占用者回填核对用，不做全量契约校验（parseBoard 在 panel.js，避免环依赖）。 */
+// 看板行解析统一在 kernel/board.js（历史实现各自 split 导致列错位）。
 function boardRowsFor(ws) {
-  const rows = [];
-  for (const src of readBoardSources(ws)) {
-    try {
-      for (const line of fs.readFileSync(src.file, 'utf8').split('\n')) {
-        if (!line.startsWith('|')) continue;
-        const c = line.split('|').map((x) => x.trim());
-        const task = c[1] ?? '';
-        const status = c[2] ?? '';
-        if (task && task !== '任务名' && !/^[-: ]+$/.test(task)) rows.push({ task, status });
-      }
-    } catch { /* 单个分片损坏不影响其他 */ }
-  }
-  return rows;
+  return readBoardRows(ws).map((row) => ({ task: row.task, status: row.status }));
 }
 
 /** 与在途任务（台账内其他任务）的分支改动文件集重叠。 */

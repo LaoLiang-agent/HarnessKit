@@ -35,3 +35,5 @@
 4. **真实会话只在本机读**：直接读 `~/.dsh/sessions/…`，不复制、不缓存到仓库目录；
    确需留档的脱敏结果写入 `<工作区>/.harness/local/`（已 gitignore）。
 5. **归档 metrics 仍只收元数据**：`kernel/metrics.js` 不得采集 prompt / 消息正文 / 工具参数 / 原始 session id。
+6. **门禁记录（`verdicts.jsonl`）只收判定元数据**：`kernel/verdicts.js` 写入共享 `.harness` 的记录不得含原始
+   session id、对话引文、绝对路径、命令原文；这些只落 `.harness/local/verdicts-audit.jsonl`（本机，已 gitignore）。

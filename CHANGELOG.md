@@ -6,6 +6,34 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **门禁判定改为结构化记录（`/hk verdict`）**：`/hk apply` 的就绪门禁与 `/hk close` 的测试报告门禁
+  只读 `.harness/deliverables/<任务>/verdicts.jsonl`，不再解析报告正文——正文怎么写都不影响判定，
+  从根上消除「结论已 PASS / 人已验收，却因写法被误判 BLOCK」（12-01 首行加粗、12-08 标题带注解、
+  12-09 人工验收段首行说明词 + 下文引用历史 BLOCK）。RR/TE 收尾运行
+  `/hk verdict ready|test-report PASS|BLOCK --task <任务> --evidence <产物>`；人工验收放行由 PM 用
+  `--by human --note "日期 + 原 BLOCK 原因"` 写记录。记录只收判定元数据（不含原始 session id、对话
+  引文、绝对路径，这些只落本机 `.harness/local/verdicts-audit.jsonl`）；它是流程状态，归档时随活目录
+  删除、不进 `_archive`（归档后以归档报告正文为人读权威）。老工作区无记录时按正文 PASS 采纳一次
+  （`source=legacy`），正文 BLOCK 不采纳，避免留下陈旧 BLOCK 记录。
+
+- **定稿与审批 1 改为命令记录（`/hk approve`）**：`/hk approve proposal|approval-1 --task <任务>` 是人工门的唯一
+  写入点——同时把 proposal 状态行改为 `approved` / 追加「审批 1：通过（日期）」给人看，并写 `verdicts.jsonl`
+  记录（记录优先，正文写近义字样不再影响判定）。`/hk propose`、`/hk apply`、源码区红线守卫与自动续接引擎共用
+  `kernel/gates.js` 一份读取逻辑（记录优先、旧正文兜底采纳），不再各存一份正则，避免“修了命令准入、
+  守卫/引擎仍不认”的漂移。
+
+- **fix 质量门裁决记录化（`/hk approve quality-gate`）**：`/hk approve quality-gate --task <任务> --light|--full`
+  （无默认值）写 `bugfix.md` 裁决行 + `verdicts.jsonl` 记录，源码区红线与归档预检都读记录（`--full` 仍强制
+  真实 CR/TE 文档）；`/hk-fix --light|--full` 预声明也会落同一条记录。守卫/归档不再靠正文「裁决：轻量」字样。
+- **看板行解析收敛到唯一实现（`kernel/board.js`）**：panel / commands / advance / worktree / state / sync
+  六处各写一份 `split('|')` 的时代结束；表头/分隔线识别、超列并入续接提示、补 `—` 与 `update_board.py
+  parse_row` 用共享 fixtures 做 JS/Python 对拍。顺带修掉“无表头分片整张被当表头丢掉”（会把别人的
+  planning 任务误锁本机）。
+- **面板「人工验收通过」按钮**：待归档任务可直接放行（`POST /harness-kit/approve` 写 `test-report PASS`
+  人工记录），不需要记命令；归档报告正文保留原判定，确认框里说明“门禁只读记录”。
+
 ### Fixed
 
 - **人工验收补充段的 PASS 不再被历史 BLOCK 引用带偏**：`## 结论（人工验收补充 · 日期）` 段首行写成

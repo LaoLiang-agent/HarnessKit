@@ -5,6 +5,7 @@
 // 且所有 git 操作与结果都写入命令返回文本。
 import fs from 'node:fs';
 import path from 'node:path';
+import { splitBoardRow, isBoardHeaderOrSeparator } from './board.js';
 import { runGit } from './exec.js';
 
 const APPEND_ONLY_FILES = new Set(['memory/index.md', 'specs/_index.md', 'tasks/board.md', 'tasks/claims.json']);
@@ -16,14 +17,12 @@ const MEMBER_BOARD_RE = /^tasks\/[a-z0-9][a-z0-9-]{0,31}\/board\.md$/;
 // 看板不是“纯追加”：两边各改不同任务行、或同一任务一行先暂停后归档，都会让
 // git 的文本冲突无法按前缀合并。这里只做确定性资产合并，仍把语义冲突留给人。
 
-/** 解析看板行；返回 { task, cells }（7 列）。 */
+/** 解析看板行；返回 { task, cells }（7 列，解析器唯一实现在 kernel/board.js）。 */
 function boardRow(line) {
   if (!line.startsWith('|')) return null;
-  const cells = line.split('|').slice(1, -1).map((s) => s.trim());
-  if (cells.length < 6) return null;
-  const task = cells[0];
-  if (!task || task === '任务名' || /^-+$/.test(task)) return null;
-  return { task, cells, status: cells[1], at: cells[5], raw: line };
+  const cells = splitBoardRow(line);
+  if (isBoardHeaderOrSeparator(cells)) return null;
+  return { task: cells[0], cells, status: cells[1], at: cells[5], raw: line };
 }
 
 function boardMap(text) {

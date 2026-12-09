@@ -3,20 +3,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { harnessDir, protectedSourcePaths } from './paths.js';
+import { approval1State, qualityGateState } from './gates.js';
+import { parseBoardTable } from './board.js';
+import { readBoardSources } from './members.js';
 
-// NOTE: no \b — CJK chars are non-word in JS regex, so \b after 轻量 never matches.
-// Tolerates markdown bold between 裁决 and colon: "**人裁决**：`轻量`" (legacy format).
-// Horizontal whitespace only — a colon at line end must not match a keyword on the next line.
-const VERDICT = /裁决[*＊]*[:：][ \t]*`?(轻量|light|--full|full)(?![\w-])/i;
-// Full-flow unlock: human approval 1 recorded by PM at the end of proposal.md
-// (see flows/*.yml 审批 1 stage). "审批 1：通过" / "审批1: PASS" both match.
-const APPROVAL1 = /审批\s*1[^0-9\n]{0,20}(通过|PASS)/i;
-// M2: fix直通 unlocks on bugfix.md quality-gate verdict; full flow (any task
-// with proposal.md, including profile=bugfix) unlocks on recorded approval 1.
+// Full-flow unlock = approval 1. New flow records it via `/hk approve approval-1`
+// (kernel/verdicts.js); legacy proposal.md prose is the fallback, both via gates.js.
+// M2: fix直通 unlocks on the quality-gate verdict (record via `/hk approve quality-gate`,
+// legacy bugfix.md prose as fallback); full flow unlocks on approval 1.
 // A full-flow bugfix.md (BA-written, "## 结论" PASS) has no verdict line, so
 // the two docs must not be checked interchangeably.
-const VERDICT_DOC = { file: 'bugfix.md', unlock: VERDICT };
-const PROPOSAL_DOC = { file: 'proposal.md', unlock: APPROVAL1 };
+const FIX_DOC = 'bugfix.md';
 
 /** Active task dirs under .harness/deliverables (excluding _archive, _template, dotfiles). */
 export function activeTasks(ws) {
@@ -36,9 +33,9 @@ export function activeTasks(ws) {
  */
 export function taskIsPlanning(ws, task) {
   const dir = path.join(harnessDir(ws), 'deliverables', task);
-  const hasProposal = fs.existsSync(path.join(dir, PROPOSAL_DOC.file));
-  const doc = hasProposal ? PROPOSAL_DOC : VERDICT_DOC;
-  const file = path.join(dir, doc.file);
+  const proposalFile = path.join(dir, 'proposal.md');
+  const hasProposal = fs.existsSync(proposalFile);
+  const file = hasProposal ? proposalFile : path.join(dir, FIX_DOC);
   if (!fs.existsSync(file)) return false;
   let text = '';
   try {
@@ -46,7 +43,10 @@ export function taskIsPlanning(ws, task) {
   } catch {
     return true; // unreadable planning doc → stay locked
   }
-  return !doc.unlock.test(text);
+  const unlocked = hasProposal
+    ? approval1State(ws, task, text) === 'APPROVED'
+    : qualityGateState(ws, task, text) !== null;
+  return !unlocked;
 }
 
 /**
@@ -54,20 +54,16 @@ export function taskIsPlanning(ws, task) {
  * 遗留 tasks/board.md 没有归属，其中登记的任务保持“归属不明”。
  */
 function boardTaskOwners(ws) {
-  const dir = path.join(harnessDir(ws), 'tasks');
   const owners = new Map();
-  if (!fs.existsSync(dir)) return owners;
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const file = path.join(dir, entry.name, 'board.md');
+  for (const src of readBoardSources(ws)) {
+    if (!src.slug) continue; // 遗留 tasks/board.md 没有归属：保持“归属不明”
     let text = '';
-    try { text = fs.readFileSync(file, 'utf8'); } catch { continue; }
-    for (const line of text.split('\n')) {
-      if (!line.startsWith('|')) continue;
-      const task = (line.split('|')[1] ?? '').trim();
-      if (!task || task === '任务' || /^[-: ]+$/.test(task)) continue;
+    try { text = fs.readFileSync(src.file, 'utf8'); } catch { continue; }
+    for (const row of parseBoardTable(text).rows) {
+      const task = row.task;
+      if (!task) continue;
       if (!owners.has(task)) owners.set(task, new Set());
-      owners.get(task).add(entry.name);
+      owners.get(task).add(src.slug);
     }
   }
   return owners;

@@ -41,24 +41,12 @@ import { stageUpload, clearStage, MAX_UPLOAD_BYTES } from './materials.js';
 import { readImConfig, writeImConfig, appendImAudit, readImAudit, hasEnabledChannel } from './im/config.js';
 import { ApprovalBridge } from './im/bridge.js';
 import { readMember, setMember, readBoardSources, readOwner, findAvatar, saveAvatar, removeAvatar, avatarMap, AVATAR_MAX_BYTES } from './members.js';
+import { parseBoardTable, splitBoardRow } from './board.js';
+import { writeVerdict, writeLocalAudit } from './verdicts.js';
 
-/** 解析看板 markdown 表（7 列契约，见 commands.js boardTemplate）。
- *  容错与 commands.js parseBoardRow 同源：超列溢出并入「续接提示」，不足补 —。 */
+/** 解析看板 markdown 表（7 列契约，唯一实现见 kernel/board.js；保留此导出供面板/旧调用）。 */
 export function parseBoard(text) {
-  const table = text.split('\n').filter((l) => l.startsWith('|'));
-  if (table.length < 2) return { headers: [], rows: [] };
-  const cells = (line) => {
-    const c = line.trim().replace(/^\||\|$/g, '').split('|').map((x) => x.trim());
-    if (c.length > 7) return [...c.slice(0, 6), c.slice(6).join(' / ')];
-    while (c.length < 7) c.push('—');
-    return c;
-  };
-  const headers = cells(table[0]);
-  const rows = table.slice(2).map((line) => {
-    const c = cells(line);
-    return { task: c[0], status: c[1], profile: c[2], apply: c[3], branch: c[4], updated: c[5], hint: c[6] };
-  });
-  return { headers, rows };
+  return parseBoardTable(text);
 }
 
 /** 从 stage.do 行提取产物文件名（「产出 xxx.md」）。 */
@@ -1533,8 +1521,7 @@ export function registerPanelApi(ctx) {
           const name = m?.[1];
           const isHeader = name === '任务名' || (name && !name.trim('-: '));
           if (!name || isHeader || !names.has(name)) { kept.push(line); continue; }
-          const cells = line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
-          while (cells.length < 7) cells.push('—');
+          const cells = splitBoardRow(line);
           if (cells[1] === 'DONE') { kept.push(line); continue; } // 已完成历史行留在遗留看板
           moved.push({ task: name, line });
         }
@@ -1559,6 +1546,42 @@ export function registerPanelApi(ctx) {
         sendJson(res, 200, { ok: true, moved: moved.map((x) => x.task) });
       } catch (cause) {
         sendJson(res, 500, { ok: false, error: cause.message });
+      }
+    },
+  });
+
+  // 人工验收放行（面板按钮）：写 test-report PASS 门禁记录。门禁只读记录；
+  // 归档报告正文保留原判定，人工放行原因由记录备注承载。
+  mount({
+    kind: 'exact',
+    path: '/harness-kit/approve',
+    async handler(req, res) {
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
+      try {
+        const { workspace, task, note } = JSON.parse(await readBody(req) || '{}');
+        const ws = findWs(registry, workspace);
+        if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
+        const member = readMember(ws.path);
+        if (!member) return sendJson(res, 400, { ok: false, error: '尚未设置成员名' });
+        const name = String(task ?? '').trim();
+        if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name)) return sendJson(res, 400, { ok: false, error: '任务名非法' });
+        const dir = path.join(harnessDir(ws.path), 'deliverables', name);
+        if (!fs.existsSync(dir)) return sendJson(res, 404, { ok: false, error: `任务 ${name} 的活目录不存在（已归档的任务无需放行）` });
+        if (!fs.existsSync(path.join(dir, 'test-report.md'))) {
+          return sendJson(res, 400, { ok: false, error: '该任务没有 test-report.md：fix 轻量流程不需要人工验收放行' });
+        }
+        const record = writeVerdict(ws.path, name, {
+          gate: 'test-report',
+          verdict: 'PASS',
+          by: `human:${member.slug}`,
+          source: 'human',
+          note: String(note ?? '').trim() || '面板人工验收通过',
+          evidence: ['test-report.md'],
+        });
+        writeLocalAudit(ws.path, { task: name, gate: 'test-report', verdict: 'PASS', by: `human:${member.slug}`, session: null, quote: null });
+        return sendJson(res, 200, { ok: true, record });
+      } catch (cause) {
+        return sendJson(res, 500, { ok: false, error: cause.message });
       }
     },
   });

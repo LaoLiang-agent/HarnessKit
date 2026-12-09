@@ -39,7 +39,7 @@ PM 在主会话中的"主要产出"是一串事件流。**每个关键锚点必�
 |------|---------|---------|
 | ① Profile 识别 | `[PM] Profile 识别 → <profile> \| 校验 <PASS\|BLOCK> \| 理由 <一句>` | 交叉验证完毕时（每任务一次） |
 | ② 文档就位 | `[PM] 文档就位: <stage> → 已生成 / → 已存在（保留现有内容）` | 每次 stage_doc.py 调用后，拉 Worker 之前 |
-| ②+ 质量门裁决（fix 直通专用） | `[PM] 质量门评估 → 建议 <--full\|轻量>（<理由>）｜请裁决：① --full ② 仅轻量` | `/hk-fix` 写完 `bugfix.md` 后、**拉起 Dev 之前**；**打完即结束回合等人裁决**，禁止同回合继续。人裁决后立即把裁决值写入 `bugfix.md` 本轮 `## R<N>` 段，并用 `update_board.py` 把看板 profile 改写为 `fix-full` / `fix-light`（轻量时 CR/TE 标 `—`） |
+| ②+ 质量门裁决（fix 直通专用） | `[PM] 质量门评估 → 建议 <--full\|轻量>（<理由>）｜请裁决：① --full ② 仅轻量` | `/hk-fix` 写完 `bugfix.md` 后、**拉起 Dev 之前**；**打完即结束回合等人裁决**，禁止同回合继续。人裁决后立即运行 `/hk approve quality-gate <任务> --light|--full`（写门禁记录并同步 `bugfix.md` 裁决行），并用 `update_board.py` 把看板 profile 改写为 `fix-full` / `fix-light`（轻量时 CR/TE 标 `—`） |
 | ③ Worker 开工 | `[PM] Worker <缩写> 开工 (<propose\|apply> 节点 n/N) \| 日志: .logs/<TASK>/worker-<role>.log` | 用 Agent 工具拉起 Worker 之前；Propose 阶段同步运行、Apply 阶段异步+日志 |
 | ④ 脚本事件 | `[PM] 脚本事件: <动作名> → 开始 / → <结果摘要>` | baseline、verify、check-harness、stage-doc 等脚本调用前后 |
 | ④+ CR 审查完成 | `[PM] CR 审查完成 → review 模式：等待人工审查` | CR PASS 且 apply-mode=review 时 |
@@ -182,8 +182,9 @@ LOG_FILE=<仓库根绝对路径>/.harness/.logs/<TASK_NAME>/worker-<role>.log
 
 - `update_board.py` 只在阶段边界写：审批通过/打回、Worker 收工、阶段切换、归档。禁止每个工具调用后或每次心跳都刷新看板；同一阶段最多一次。
 - 全流程任务在 propose 开始前看板必须保持 `PENDING`：`/hk-new` 建任务就是这样，`IN_PROGRESS` 只由 `/hk-propose` 置。
-  `定稿`（proposal 状态行改 approved）不是看板阶段边界，**不要调 `update_board.py` 改状态**——提前置
-  `IN_PROGRESS` 会让自动续接引擎不再触发 propose，任务静默停住（2026-12-08 实测）。
+  `定稿`（运行 `/hk approve proposal <任务名>`，它把状态行改为 approved 并写门禁记录）不是看板阶段边界，
+  **不要调 `update_board.py` 改状态**——提前置 `IN_PROGRESS` 会让自动续接引擎不再触发 propose，任务静默停住
+  （2026-12-08 实测）。
 - 同一轮相关的 `git status` / `git log` / `git branch` / `ls` 合并成一条 bash；不要对同一状态重复执行相同命令。
 - 日志只看摘要：用 `tail`/`grep` 取失败行或最后几行，不整段回贴；测试命令一次跑完，不反复轮询。
 - PM 心跳保持现状（本次不调整心跳频率）。
@@ -229,7 +230,12 @@ apply-mode 决定 CR PASS 后是否进入人工审查点：
 - **心跳 + 动作原子性**：输出 `Worker 开工` 心跳的同一轮必须发出 Agent 工具调用，禁止只发心跳不发 Agent。Worker 收工后除非遇到审批点（APPROVAL_1/APPROVAL_2/CR_REVIEW）或 BLOCK，否则立刻调度下一个 Worker，不等人确认
 - 不一致时 BLOCK 并升级给人，禁止 PM 擅自切换 profile
 - **审批材料必须可见可点**：任何 ⛔ 审批 1 / 审批 2 / 质量门前，必须先发一条普通可见消息（不是 reasoning，也不要只写在 ask_user_question 参数里），用 Markdown 链接列出本轮产物（工作区相对路径，如 [requirements.md](.harness/deliverables/<任务>/requirements.md)），并写 1 行要点；随后 ask_user_question 的 question 文本以「材料：[需求](链接) · [方案](链接) · [评审](链接)」开头。`present` 的卡片要等本轮结束才出现，不能替代等待回答前的链接；reasoning 不算展示。
-- **人工验收后的归档纪律**：TE 的 `test-report.md` 正式结论为 BLOCK（环境/页面证据缺失）时，即使人在对话中口头说「验收通过/可以归档」，也必须先在该文件**末尾追加独立的 `## 结论` 段**并写 `PASS`（注明人工验收日期与原因），再执行 `/hk close`。**禁止手工复制活目录到 `_archive`**——那会绕过 `metrics/R<N>.json`、`assets.autoSync` 和归档预检，导致运行记录与团队资产缺失。
+- **审批 1 通过后**：运行 `/hk approve approval-1 <任务名> --note "审批日期与要点"`——它把「审批 1：通过（日期）」写进 `proposal.md` 并写门禁记录；**不要手改 proposal.md 凑标记**（写法错了守卫不认）。
+- **人工验收后的归档纪律**：TE 的 `test-report.md` 正式结论为 BLOCK（环境/页面证据缺失）时，即使人在对话中口头说「验收通过/可以归档」，也必须先**写门禁记录**（`/hk close` 的归档预检只读记录，不解析正文）：
+  ```
+  /hk verdict test-report PASS --task <任务名> --by human --note "人工验收日期 + 原 BLOCK 原因" --evidence test-report.md
+  ```
+  同时建议在 `test-report.md` 末尾保留一段「## 结论（人工验收补充）」写清日期与接受原因——归档后那份正文才是人读的权威记录。**禁止手工复制活目录到 `_archive`**——那会绕过 `metrics/R<N>.json`、`assets.autoSync` 和归档预检，导致运行记录与团队资产缺失。
 - **看板写入纪律**：更新 `tasks/board.md（遗留/未分配）与 tasks/<成员>/board.md（成员分片）` **禁止直接编辑文件**，一律运行
   `python3 .harness/scripts/update_board.py <任务> [--status …] [--apply …] [--branch …] [--hint …]`（脚本强校验列格式，非法即拒绝）。
   列格式契约：状态=枚举（PENDING/IN_PROGRESS/CR_REVIEW_PENDING/AWAITING_ARCHIVE/DONE）；Profile=枚举（standard/quick/bugfix/fix/fix-full/fix-light/refactor/—；bugfix=全流程，fix 直通三态：full 走 CR→TE、light 跳过 CR/TE、裸 fix=裁决未定过渡态——质量门裁决后你必须立即 `--profile fix-full|fix-light` 改写）；Apply进度=`—｜已归档｜R<n>：阶段链`——链必须**完整等于该 profile 固定流程**（standard/quick/bugfix=`propose 审批1 Dev CR TE 审批2 验证`，refactor 前置 `影响面`，fix 直通=`质量门 Dev CR TE 验证`），每阶段带标记 ✅/▶/…/⛔/—（▶ 至多一个；— 仅 fix-light 的 CR/TE 允许），例 `R2：propose✅ 审批1✅ Dev▶ CR… TE… 审批2… 验证…`；续接提示 ≤80 字符一句话「卡在X，下一步Y」，任务依赖写前缀 `[等 任务名]`，禁 `|`/换行/详情堆叠（详情属于 deliverables）。
