@@ -19,7 +19,7 @@ import { readTaskArchiveConflict, setTaskArchiveConflict, clearTaskArchiveConfli
 import { readArchiveFinalizes, readTaskArchiveFinalize, setTaskArchiveFinalize, updateTaskArchiveFinalize, clearTaskArchiveFinalize } from './archive-finalize.js';
 import { acquireTestEnv, releaseTestEnv, describeTestEnv } from './te.js';
 import { discoverAll, discoverSource, readLocalFiles, writeLocalFiles, provisionAllSlots } from './local-files.js';
-import { recordTaskSession } from './bindings.js';
+import { recordTaskSession, recordTaskSessionIfUnbound } from './bindings.js';
 import { ensurePackFiles, packScriptDrift, materializedTemplates, templateOverrides, templateRootsOk, templateDirReady, addSource, runInit, formatInitReport, guessRole, boardTemplate } from './setup.js';
 import { dispatchSection, describeWorkerModel } from './models.js';
 import { readLocalModels } from './local-models.js';
@@ -67,6 +67,13 @@ function bindCurrentSession(ws, task, agent) {
   const sid = agent?.session?.id ?? agent?.id;
   if (typeof sid !== 'string' || sid.length === 0) return;
   try { recordTaskSession(ws, task, sid); } catch { /* 绑定失败不阻断命令 */ }
+}
+
+/** 终端命令（归档）专用：已有主会话不覆盖，只在任务从未绑定时补一条。 */
+function bindCurrentSessionIfUnbound(ws, task, agent) {
+  const sid = agent?.session?.id ?? agent?.id;
+  if (typeof sid !== 'string' || sid.length === 0) return;
+  try { recordTaskSessionIfUnbound(ws, task, sid); } catch { /* 绑定失败不阻断命令 */ }
 }
 
 /** Record the local operator as task owner. Called at creation, not only at
@@ -1059,10 +1066,10 @@ async function hkArchive({ agent, rawInput, ctx }) {
   const mgBefore = integrated.mg;
   const pushed = integrated.pushed;
 
-  // Bind before collecting metrics: the archive command's own session is the
-  // last reliable capture point, and metrics must not depend on a previous
-  // create/propose having run in the same session.
-  bindCurrentSession(ws, task, agent);
+  // 归档会话只在「任务从未绑定」时补登（2026-12-09：人在老 PM 会话里补敲归档，
+  // 覆盖式绑定把 21 天历史的旧会话抢成主会话，指标整棵树串进本任务）。
+  // 已有绑定保持不动，指标仍按任务创建会话采集。
+  bindCurrentSessionIfUnbound(ws, task, agent);
   const archiveDir = path.join(harnessDir(ws), 'deliverables', '_archive', task);
   fs.mkdirSync(archiveDir, { recursive: true });
   const date = new Date().toISOString().slice(0, 10);
@@ -1117,7 +1124,7 @@ async function hkArchive({ agent, rawInput, ctx }) {
   clearAdvanceMarks(ws, task);
   clearTaskArchiveConflict(ws, task);
   clearDecision(ws, task);
-  bindCurrentSession(ws, task, agent);
+  bindCurrentSessionIfUnbound(ws, task, agent);
   let assetCommit = null;
   try { assetCommit = await commitArchiveAssets(ws, task, tag); } catch (cause) {
     assetCommit = { error: String(cause?.message || cause).replace(/\s+/g, ' ').slice(0, 160) };

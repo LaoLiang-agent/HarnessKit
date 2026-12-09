@@ -14,6 +14,21 @@ export function readTaskSessions(ws) {
   } catch { return {}; }
 }
 
+/**
+ * 只在任务还没有主会话时登记（返回是否写入）。
+ *
+ * 2026-12-09 事故（phm-fix-ai-dignosis-R2）：人在 11-18 开的老 PM 会话里补敲
+ * `/hk-archive`，覆盖式绑定把「归档命令落在哪个窗口」当成任务主会话；指标随后
+ * 展开老会话的整棵树，把 21 天历史、别的任务的 13 个子代理全算进本任务。
+ * 归档是任务的最后一条命令，不该改变「任务属于哪个会话」。
+ */
+export function recordTaskSessionIfUnbound(ws, task, sessionId) {
+  const prev = readTaskSessions(ws)[task];
+  if (prev && typeof prev.sessionId === 'string' && prev.sessionId) return false;
+  recordTaskSession(ws, task, sessionId);
+  return true;
+}
+
 /** 登记/覆盖任务→会话绑定，并保留历史会话（统计归档用；同一会话去重）。 */
 export function recordTaskSession(ws, task, sessionId) {
   const file = localStatePath(ws, 'sessions.json', 'tasks/sessions.json');

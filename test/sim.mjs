@@ -370,11 +370,14 @@ section('hk-archive 归档与预检');
   // 归档命令自己的会话是最后采集点：即使任务创建/归档前没有绑定，也要写真实 token，而不是 0 stub。
   await run('hk-fix', 't-metrics 统计采集', ws);
   fs.appendFileSync(path.join(ws, '.harness/deliverables/t-metrics/bugfix.md'), '\n\n裁决：轻量\n');
+  // 任务时间窗按任务目录创建时间起算：事件时间必须是真实 epoch（比任务创建晚），
+  // 否则会被当成「任务开始前的历史」裁掉（2026-12-09 加窗口裁剪后的测试修正）。
+  const metricT0 = Date.now();
   const metricEvents = [
-    { type: 'request/header', time: 1000, data: { header: { config: { provider: 'deepseek', model: 'flash', reasoningEffort: 'high' } } } },
-    { type: 'turn/start', time: 1000, data: { turn: 1 } },
-    { type: 'assistant/message', time: 2000, data: { message: { source: { provider: 'deepseek', model: 'flash' } }, usage: { inputTokens: 7, outputTokens: 3 } } },
-    { type: 'turn/end', time: 3000, data: { turn: 1 } },
+    { type: 'request/header', time: metricT0, data: { header: { config: { provider: 'deepseek', model: 'flash', reasoningEffort: 'high' } } } },
+    { type: 'turn/start', time: metricT0, data: { turn: 1 } },
+    { type: 'assistant/message', time: metricT0 + 1000, data: { message: { source: { provider: 'deepseek', model: 'flash' } }, usage: { inputTokens: 7, outputTokens: 3 } } },
+    { type: 'turn/end', time: metricT0 + 2000, data: { turn: 1 } },
   ];
   const archivedBySession = await handlers.get('hk-archive')({
     agent: { session: { id: 's-archive', header: { id: 's-archive', cwd: ws }, events: metricEvents }, steer: () => {} },
@@ -3698,6 +3701,59 @@ section('任务运行统计：会话树、token、覆盖率、归档快照');
   ok('零 usage 回退 → unavailable + 可执行说明（不写 partial 空壳）',
     shell.coverage === 'unavailable' && shell.totals.totalTokens === 0
     && shell.notes.some((x) => x.includes('重跑 `/hk-archive`')));
+}
+// --------------------------------- 任务时间窗：老会话串任务（2026-12-09 事故）
+section('任务运行统计：任务时间窗裁剪、PM 归属与归档不抢绑定');
+{
+  const { collectTaskMetrics, taskWindowStart, eventsInTaskWindow, pickPmSessionId } = await import(path.join(bundleRoot, 'kernel/metrics.js'));
+  const { recordTaskSession, recordTaskSessionIfUnbound, readTaskSessions } = await import(path.join(bundleRoot, 'kernel/bindings.js'));
+  const ws = mkws();
+  cleanups.push(ws);
+  const T0 = Date.parse('2026-12-09T01:28:15.232Z');
+  fake(ws, '.harness/tasks/claims.json', `${JSON.stringify({ task: 'win-task', by: 'leo', ts: '2026-12-09T01:28:15.232Z' })}\n`);
+  ok('任务时间窗优先取 claims 首次认领时间', taskWindowStart(ws, 'win-task') === T0);
+  ok('窗口裁剪丢弃创建前事件、保留无时间事件',
+    eventsInTaskWindow([{ time: T0 - 1 }, { time: T0 }, { type: 'x' }], T0).length === 2);
+  ok('归档不覆盖已有主会话（只在未绑定时登记）',
+    recordTaskSessionIfUnbound(ws, 'fresh-task', 's1') === true
+    && readTaskSessions(ws)['fresh-task'].sessionId === 's1'
+    && recordTaskSessionIfUnbound(ws, 'fresh-task', 's2') === false
+    && readTaskSessions(ws)['fresh-task'].sessionId === 's1');
+  // 事故现场：任务创建在 s-real（09:28），归档命令落在 11-18 开的老会话 s-old（主绑定被覆盖），
+  // s-old 还带 13 个历史子代理。若只按绑定表统计，会把 21 天历史全算进本次任务。
+  recordTaskSession(ws, 'win-task', 's-real');
+  recordTaskSession(ws, 'win-task', 's-old');
+  const day = 86_400_000;
+  const events = {
+    's-old': [
+      { seq: 1, type: 'assistant/message', time: T0 - 5 * day, data: { usage: { inputTokens: 1000, outputTokens: 1000 } } },
+      { seq: 2, type: 'command/run', time: T0 + 800, data: { name: 'hk-archive' } },
+    ],
+    's-old-child': [
+      { seq: 1, type: 'assistant/message', time: T0 - 4 * day, data: { usage: { inputTokens: 500, outputTokens: 500 } } },
+    ],
+    's-real': [
+      { seq: 1, type: 'assistant/message', time: T0 + 60_000, data: { usage: { inputTokens: 10, outputTokens: 5 } } },
+      { seq: 2, type: 'tool/call', time: T0 + 61_000, data: { name: 'read' } },
+      { seq: 3, type: 'tool/result', time: T0 + 62_000, data: {} },
+    ],
+  };
+  const sessionQuery = {
+    traceSession: async (id) => {
+      if (id === 's-old') return { target: { header: { id: 's-old' } }, descendants: [{ session: { header: { id: 's-old-child' } }, descendants: [] }] };
+      return { target: { header: { id } }, descendants: [] };
+    },
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: events[id] ?? [] }),
+  };
+  const m = await collectTaskMetrics(ws, { sources: [] }, 'win-task', { sessionQuery });
+  ok('老会话的历史不计入任务（只剩窗口内用量）',
+    m.totals.totalTokens === 15 && m.totals.steps === 1 && m.totals.toolCalls === 1);
+  ok('窗口内无活动的旧会话与历史子代理整行丢弃', m.agents.length === 1);
+  ok('主绑定窗口内无活动时，真正的任务会话认作 PM', m.agents[0].label === 'PM' && m.agents[0].totalTokens === 15);
+  ok('快照记录时间窗与裁剪会话数', m.window?.start === '2026-12-09T01:28:15.232Z' && m.window?.clippedSessions === 2);
+  ok('pm 选择：主绑定活跃则保持', pickPmSessionId({ primaryId: 'a', rows: [{ id: 'a', firstTime: 2 }, { id: 'b', firstTime: 1 }], catalogIds: new Set() }) === 'a');
+  ok('pm 选择：主绑定被裁掉取最早的非子代理会话',
+    pickPmSessionId({ primaryId: 'x', rows: [{ id: 'b', firstTime: 5 }, { id: 'c', firstTime: 3 }], catalogIds: new Set(['c']) }) === 'b');
 }
 // ------------------------------------------------- 上下文成本诊断（面板只读卡）
 section('上下文成本诊断：峰值/平均/超预算步数/压缩阈值');

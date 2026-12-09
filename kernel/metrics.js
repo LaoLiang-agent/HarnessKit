@@ -83,6 +83,57 @@ function snapshotFromLive(session) {
   } catch { return null; }
 }
 
+/** 任务创建时间（ms）：优先任务目录创建时间（重建任务会得到新目录），退回首次认领时间。 */
+export function taskWindowStart(ws, task) {
+  try {
+    const st = fs.statSync(path.join(harnessDir(ws), 'deliverables', task));
+    if (Number.isFinite(st.birthtimeMs) && st.birthtimeMs > 0) return st.birthtimeMs;
+  } catch { /* 已归档 / 尚未创建 */ }
+  return readTaskClaimMs(ws, task);
+}
+
+/** 读 claims.json（追加式 JSONL）里某任务最早一次认领的毫秒时间戳；读不到返回 null。 */
+export function readTaskClaimMs(ws, task) {
+  try {
+    const file = path.join(harnessDir(ws), 'tasks', 'claims.json');
+    const text = fs.readFileSync(file, 'utf8');
+    let ms = null;
+    for (const line of text.split('\n')) {
+      const t = line.trim();
+      if (!t) continue;
+      let j = null;
+      try { j = JSON.parse(t); } catch { continue; /* 合并冲突标记等坏行 */ }
+      if (!j || j.task !== task || typeof j.ts !== 'string') continue;
+      const value = Date.parse(j.ts);
+      if (!Number.isFinite(value)) continue;
+      ms = ms == null ? value : Math.min(ms, value);
+    }
+    return ms;
+  } catch { return null; }
+}
+
+/** 任务时间窗裁剪：丢弃创建前的事件；没有 time 的事件无法判断，保留。 */
+export function eventsInTaskWindow(events, windowStart) {
+  const list = Array.isArray(events) ? events : [];
+  if (!Number.isFinite(windowStart)) return list;
+  return list.filter((e) => {
+    const time = Number(e?.time);
+    return !Number.isFinite(time) || time >= windowStart;
+  });
+}
+
+/**
+ * 指标里的「PM」：主绑定在窗口内有活动就是它；否则取窗口内最早开始、且不是子代理的会话。
+ * （2026-12-09：归档命令误落在老会话 → 主绑定指向 11-18 的老 PM，真正的任务会话沦为「子会话」。）
+ */
+export function pickPmSessionId({ primaryId, rows, catalogIds }) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (list.some((r) => r.id === primaryId)) return primaryId;
+  const userRows = list.filter((r) => !catalogIds?.has?.(r.id));
+  if (userRows.length === 0) return primaryId;
+  return [...userRows].sort((a, b) => (a.firstTime ?? Number.POSITIVE_INFINITY) - (b.firstTime ?? Number.POSITIVE_INFINITY))[0].id;
+}
+
 /**
  * 采集一个任务的运行统计。
  * services: { sessionQuery?, tokenMeter?, sessions?, currentSession? }
@@ -99,6 +150,10 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
   ].filter((x) => typeof x === 'string' && x))];
 
   const ids = new Set(boundIds);
+  // 任务时间窗：任务创建前的历史属于别的任务/上一轮（老 PM 会话连续做多个任务、
+  // 或归档命令误落在旧会话时，绑定表会把整段历史带进来）。
+  const windowStart = taskWindowStart(ws, task);
+  const taskWindow = { start: windowStart == null ? null : new Date(windowStart).toISOString(), clippedSessions: 0 };
   const { sessionQuery, tokenMeter, sessions, currentSession } = services;
   const currentId = sessionIdOf(currentSession);
   const canTrace = !!sessionQuery && typeof sessionQuery.traceSession === 'function';
@@ -128,7 +183,7 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
   const idList = [...ids];
   if (idList.length === 0) {
     return {
-      schemaVersion: 1, generatedAt, coverage: 'unavailable',
+      schemaVersion: 1, generatedAt, coverage: 'unavailable', window: taskWindow,
       agents: [], totals: totalOf([]), notes: ['任务没有可读的会话绑定'],
     };
   }
@@ -186,10 +241,13 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
   // 跨会话墙钟跨度（最早事件→最晚事件）：多 Agent 并行时对各自 wallClockMs 求和会重复计。
   let spanStart = null;
   let spanEnd = null;
+  const rows = [];
   for (const [id, snap] of snapshots.entries()) {
     // 子会话可能继承父会话事件；只统计自身的 seq，避免 token 重复计算。
     const inherited = Number.isFinite(snap.inherited) ? snap.inherited : 0;
-    const events = (snap.events ?? []).filter((e) => !Number.isFinite(Number(e?.seq)) || Number(e.seq) >= inherited);
+    const own = (snap.events ?? []).filter((e) => !Number.isFinite(Number(e?.seq)) || Number(e.seq) >= inherited);
+    const events = eventsInTaskWindow(own, windowStart);
+    if (events.length < own.length) taskWindow.clippedSessions += 1;
     const usage = emptyUsage();
     let hasUsage = false;
     // 供应商是否上报过缓存字段：区分「命中率 0%」与「根本不上报缓存」。
@@ -262,7 +320,8 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
       }
     }
     if (turns === 0 && steps > 0) turns = steps;
-    if (!hasUsage) notes.push(`${sessionLabel(id, primaryId, catalog, currentId)} 未返回 usage`);
+    // 窗口内没有任何活动：这条会话不属于本任务（历史子代理、误绑的旧会话），整行丢弃。
+    if (steps === 0 && !hasUsage && turns === 0 && toolCalls === 0) continue;
 
     const live = liveSessions.get(id);
     if (tokenMeter && typeof tokenMeter.contextPressure === 'function') {
@@ -284,8 +343,8 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
       : 0;
     if (firstTime != null && (spanStart == null || firstTime < spanStart)) spanStart = firstTime;
     if (lastTime != null && (spanEnd == null || lastTime > spanEnd)) spanEnd = lastTime;
-    agents.push({
-      label: sessionLabel(id, primaryId, catalog, currentId),
+    const agent = {
+      label: null,
       provider: provider || null,
       model: model || null,
       reasoningEffort: effort || null,
@@ -336,7 +395,17 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
           };
         } catch { return null; }
       })(),
-    });
+    };
+    rows.push({ id, firstTime, hasUsage, agent });
+  }
+
+  // 标签在全部会话跑完后确定：主绑定窗口内无活动（旧会话/被裁掉）时，把窗口内最早
+  // 开始的非子代理会话认作 PM，否则真正的任务会话会一直显示成「子会话」。
+  const pmId = pickPmSessionId({ primaryId, rows, catalogIds: new Set(catalog.keys()) });
+  for (const row of rows) {
+    row.agent.label = sessionLabel(row.id, pmId, catalog, currentId);
+    if (!row.hasUsage) notes.push(`${row.agent.label} 未返回 usage`);
+    agents.push(row.agent);
   }
 
   agents.sort((a, b) => (a.label === 'PM' ? -1 : b.label === 'PM' ? 1 : a.label.localeCompare(b.label)));
@@ -378,6 +447,7 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
     schemaVersion: 1,
     generatedAt,
     coverage,
+    window: taskWindow,
     agents,
     totals,
     // 面板诊断用：阈值改在哪个文件、本任务最近一次 HK 压缩的结果

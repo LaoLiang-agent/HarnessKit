@@ -8,6 +8,11 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ### Fixed
 
+- **任务运行统计按任务时间窗采集**：同一会话连续做多个任务、或 `/hk-archive` 在别的老会话里补敲时，
+  指标不再把该会话的整段历史算进本任务。窗口起点取任务目录创建时间（退回 `claims.json` 首次认领时间），
+  窗口内没有活动的会话整行丢弃；主绑定窗口内无活动时，真正的任务会话才标 PM。归档也不再覆盖已有
+  会话绑定（只在任务从未绑定时登记）。修复 `phm-fix-ai-dignosis-R2` 归档快照把 11-18 老会话的
+  21 天历史、别的任务 13 个子代理串进本任务（19 行/3330 步/9.4M token → 4 行/349 步/74.3 万 token）。
 - **归档收尾的门禁失败不再吞掉真因**：`/hk-archive <任务> --finish` 在 `spec_lint` / memory 索引检查
   未通过时，文案引用了从未定义的 `pythonFailureDetail`，`ReferenceError` 顶替了真实失败原因，收尾记录
   也来不及写 `waiting`（Windows 用户归档时只看到 `pythonFailureDetail is not defined`）。现已补齐该
