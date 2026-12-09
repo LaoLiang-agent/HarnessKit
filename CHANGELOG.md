@@ -6,6 +6,8 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-12-09
+
 ### Fixed
 
 - **任务运行统计按任务时间窗采集**：同一会话连续做多个任务、或 `/hk-archive` 在别的老会话里补敲时，
@@ -768,7 +770,8 @@ First public release.
 - Screenshots of the war-room panel, the new-workspace wizard and the task dialog, rendered from a
   sample workspace; declared in `screenshots.json` for marketplace storefronts.
 
-[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.9...HEAD
+[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.11...HEAD
+[0.3.11]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.11
 [0.3.10]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.10
 [0.3.9]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.9
 [0.3.8]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.8

@@ -1,6 +1,6 @@
 {
   "name": "dsh-harness-kit",
-  "version": "0.3.10",
+  "version": "0.3.11",
   "description": "Multi-agent engineering workflow for DeepSeek Harness: roles, flows, guards and workspace assets.",
   "private": false,
   "license": "MIT",
@@ -57,9 +57,8 @@
     "screenshots.json"
   ],
   "highlights": [
-    "人审批通过后归档不再被拦：结论标题带日期也识别",
-    "定稿后看板保持 PENDING，自动续接不再静默停住",
-    "提交身份红线：禁止 --author、禁止改 git 身份"
+    "归档收尾门禁失败时回显真实原因，不再吞错",
+    "收尾异常统一落成可重试记录，面板可继续重跑"
   ],
   "dsh": {
     "bundle": {
