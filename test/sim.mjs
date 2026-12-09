@@ -79,7 +79,8 @@ section('hk-init 骨架/物化/幂等/编排');
   ok('codebase-guide/overview.md 预置骨架', fs.readFileSync(path.join(ws, '.harness/codebase-guide/overview.md'), 'utf8').includes('项目架构总览'));
   ok('specs/_index.md 预置骨架（含跨域流程节）', (() => { const t = fs.readFileSync(path.join(ws, '.harness/specs/_index.md'), 'utf8'); return t.includes('系统能力索引') && t.includes('跨域流程'); })());
   ok('specs/spec-template.md 物化（frontmatter 契约）', fs.readFileSync(path.join(ws, '.harness/specs/spec-template.md'), 'utf8').includes('id_max_r'));
-  ok('memory/index.md 预置 hot 索引（scope/tags/症状/entry）', (() => { const t = fs.readFileSync(path.join(ws, '.harness/memory/index.md'), 'utf8'); return t.includes('hot') && t.includes('scope') && t.includes('症状') && t.includes('entry'); })());
+  ok('memory/index.md 预置路由表（通用法则 + 按域入口）', (() => { const t = fs.readFileSync(path.join(ws, '.harness/memory/index.md'), 'utf8'); return t.includes('通用法则') && t.includes('按域查看') && t.includes('views/backend.md'); })());
+  ok('memory/views 六个域骨架与 rules/engineering.md 物化', ['backend', 'frontend', 'mobile', 'tooling', 'infra', 'shared'].every((x) => fs.existsSync(path.join(ws, `.harness/memory/views/${x}.md`))) && fs.existsSync(path.join(ws, '.harness/rules/engineering.md')));
   ok('memory/cold.md 与 README 预置', fs.existsSync(path.join(ws, '.harness/memory/cold.md')) && fs.readFileSync(path.join(ws, '.harness/memory/README.md'), 'utf8').includes('hot / cold'));
   ok('memory_index.py 物化', fs.existsSync(path.join(ws, '.harness/scripts/memory_index.py')));
   ok('memory/templates/entry.md 物化（含流程优化排除节）', fs.readFileSync(path.join(ws, '.harness/memory/templates/entry.md'), 'utf8').includes('流程优化排除'));
@@ -440,10 +441,10 @@ section('归档收尾自动处理 memory hot 超限');
   }
   execFileSync('python3', ['.harness/scripts/memory_index.py', 'sync'], { cwd: ws, encoding: 'utf8' });
   const rerun = await run('hk-archive', 'hot-over --finish', ws);
-  ok('hot 超限 → 自动冷藏后收尾通过', rerun.kind === 'success' && rerun.text.includes('自动冷藏'));
+  ok('hot 超配额 → 自动降温后收尾通过', rerun.kind === 'success' && rerun.text.includes('自动降温'));
   let postCheck = '';
   try { postCheck = execFileSync('python3', ['.harness/scripts/memory_index.py', 'check'], { cwd: ws, encoding: 'utf8' }); } catch { postCheck = 'FAILED'; }
-  ok('冷藏后 check 通过且 hot=30', postCheck.includes('hot=30'));
+  ok('降温后 check 通过且 backend hot=12', postCheck.includes('PASS') && postCheck.includes('hot=12'));
 }
 
 // ---------------------------------------------------------------- guards
@@ -696,18 +697,21 @@ section('memory hot/cold 索引与自动降温');
     'tags: [Vue, new]', 'pinned: false', '---', '', '# 新条目：Vue 响应式', '',
   ].join('\n'));
   const py = (args) => execSync(`python3 ${script} ${args}`, { cwd: ws, encoding: 'utf8' });
+  const view = (scope) => fs.readFileSync(path.join(memory, `views/${scope}.md`), 'utf8');
   py('sync');
-  const hot1 = fs.readFileSync(path.join(memory, 'index.md'), 'utf8');
+  const router1 = fs.readFileSync(path.join(memory, 'index.md'), 'utf8');
   const cold1 = fs.readFileSync(path.join(memory, 'cold.md'), 'utf8');
-  ok('memory sync：三条均在 hot', hot1.includes('M-20260801-backend-old') === false && hot1.includes('entries/2026-08-01_backend_old.md') && hot1.includes('entries/2026-11-01_frontend_new.md') && !cold1.includes('entries/2026-08-01_backend_old.md'));
+  ok('memory sync：按域生成视图（backend 2 / frontend 1）',
+    view('backend').includes('entries/2026-08-01_backend_old.md') && view('backend').includes('entries/2026-08-01_backend_pinned.md')
+    && view('frontend').includes('entries/2026-11-01_frontend_new.md') && !cold1.includes('entries/2026-08-01_backend_old.md'));
+  ok('index.md 是路由表：含通用法则与按域入口，不铺条目表',
+    router1.includes('通用法则') && router1.includes('views/backend.md') && !router1.includes('| scope | tags |'));
   const cool = py('cool --days 60 --apply');
-  const hot2 = fs.readFileSync(path.join(memory, 'index.md'), 'utf8');
   const cold2 = fs.readFileSync(path.join(memory, 'cold.md'), 'utf8');
-  ok('自动降温：未 pin 旧条目进 cold', cool.includes('applied') && !hot2.includes('entries/2026-08-01_backend_old.md') && cold2.includes('entries/2026-08-01_backend_old.md'));
-  ok('自动降温：pinned 旧条目保持 hot', hot2.includes('entries/2026-08-01_backend_pinned.md') && !cold2.includes('entries/2026-08-01_backend_pinned.md'));
+  ok('自动降温：未 pin 旧条目进 cold', cool.includes('applied') && !view('backend').includes('entries/2026-08-01_backend_old.md') && cold2.includes('entries/2026-08-01_backend_old.md'));
+  ok('自动降温：pinned 旧条目保持 hot', view('backend').includes('entries/2026-08-01_backend_pinned.md') && !cold2.includes('entries/2026-08-01_backend_pinned.md'));
   const touch = py('touch M-20260801-backend-old');
-  const hot3 = fs.readFileSync(path.join(memory, 'index.md'), 'utf8');
-  ok('touch：cold 条目提升回 hot', touch.includes('touched') && hot3.includes('entries/2026-08-01_backend_old.md'));
+  ok('touch：cold 条目提升回 hot', touch.includes('touched') && view('backend').includes('entries/2026-08-01_backend_old.md'));
   ok('memory check 通过', py('check').includes('PASS'));
 
   // Windows 上 PowerShell 重定向/Add-Content 写出的 markdown 不是 UTF-8：check 必须点名文件，而不是抛 traceback
@@ -752,8 +756,8 @@ section('memory hot/cold 索引与自动降温');
   }
   py('sync');
   const over = checkFail('check');
-  ok('hot 超限 → 报错并给出 cool 命令', over.code === 1 && over.out.includes('hot index has') && over.out.includes('memory_index.py cool --days 60'));
-  py('cool --days 60 --max-hot 30 --apply');
+  ok('hot 超配额 → check 点名并给出 cool 命令', over.code === 1 && /hot \d+ > quota 12/.test(over.out) && over.out.includes('cool --apply'));
+  py('cool --apply');
   ok('降温后 check 通过', py('check').includes('PASS'));
 }
 

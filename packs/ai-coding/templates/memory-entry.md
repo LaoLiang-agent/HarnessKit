@@ -3,19 +3,23 @@ id: M-YYYYMMDD-scope-slug               # 稳定 id，不随文件名改
 date: YYYY-MM-DD
 scope: backend|frontend|mobile|tooling|infra|shared
 tags: [keyword1, keyword2]              # 3-5 个关键词，检索辅助
-areas: []                               # 可选：模块/路径 glob，如 [phm/**, kafka-common/**]
-symptoms: []                            # 可选：错误文本/方法名/配置键
-pinned: false                           # 高风险条目置 true，不自动降温
+areas: []                               # 建议填：模块/路径 glob，如 [phm/**, kafka-common/**]
+symptoms: []                            # 建议填：错误文本/方法名/配置键（可复制的那一段）
+symptom_key:                            # 建议填：归一化关键词（小写、去版本号），同一 scope 内唯一
+pinned: false                           # 高风险条目置 true，不自动降温（上限 6 条）
 last_used:                              # 由 memory_index.py touch 维护
 use_count: 0
-status: hot                             # hot | cold | retired
+status: cold                            # 新条目默认 cold；被实际读取/复现后由 touch 升 hot
+confidence: single                      # single=一人一次；team=第二个任务或第二台机器也命中
+supersedes:                             # 合并旧条目时填旧 id，旧条目自动 retired
+source_task:                            # 产出这条记忆的任务（metrics 用）
 ---
 
 # <标题：一句话描述根因机制>
 
 ## 症状（怎么爆的）
 
-- 关键报错/日志片段：
+- 关键报错/日志片段（可复制）：
 - 触发条件（操作序列/环境特征）：
 
 ## 根因（为什么会发生）
@@ -28,14 +32,11 @@ status: hot                             # hot | cold | retired
 - 关键改动点：
 - 取舍与约束：
 
-## 流程优化排除（为何不能改 harness 消除）
+## 适用范围（团队通用还是个人环境）
 
-> **仅 scope = `tooling` / `infra` / `shared` 需要本节**（backend / frontend / mobile 可整节删除）。
-> 记忆流程优先纪律：这三类坑多为 harness 自身可改——**改得动就改流程（脚本·门禁·模板·命令·规则），
-> 不记记忆**；只有真改不掉的才写条目，并在此说明原因。
-
-- **已尝试的流程优化**：<改了/该改哪个脚本·门禁·模板·命令·规则；确无可行改动写「无」>
-- **不可流程化的理由**：<外部依赖 / 第三方行为 / 平台固有语义，具体到是什么>
+- **影响谁**：<整个仓库 / 某个模块 / 只有我这台机器>
+- **能否复现**：<换一个人按上面的命令能否复现；只有本机设置才复现的，不写共享记忆>
+- **流程优化排除**：<tooling/infra/shared 必填：改了/该改哪个脚本·门禁·模板·命令·规则；确无可行改动写「无」+ 理由>
 
 ## 防复发措施（怎么防复发）
 

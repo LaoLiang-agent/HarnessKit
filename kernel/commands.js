@@ -1222,10 +1222,11 @@ async function hkArchive({ agent, rawInput, ctx }) {
       '## 2. Memory Merge',
       `- 从 \`_archive/${task}/\` 本轮各文档（dev-log / test-report / code-review）提取可复用踩坑与经验，并入 \`.harness/memory/\``,
       '- **每条新条目必须遵循 `.harness/memory/templates/entry.md`**：文件名 `YYYY-MM-DD_<scope>_<slug>.md`，frontmatter 含 id/date/scope/tags（建议补 areas/symptoms/pinned），正文含症状/根因/修复/防复发/复发检测；tooling/infra/shared 类必须含「流程优化排除」节',
-      '- 不再手写 `memory/index.md`：新增/修改 entry 后运行 `python3 .harness/scripts/memory_index.py sync` 重建 hot/cold 索引；默认 hot 只读，cold 仅在 hot 无匹配时搜索',
-      '- 归档时执行一次自动降温：`python3 .harness/scripts/memory_index.py cool --days 60 --max-hot 30 --apply`，再运行 `check`；cold 只移出默认上下文，不删除条目',
+      '- **新条目一律走写入口**：`python3 .harness/scripts/memory_index.py add --file <草稿> --task <任务>`（校验 frontmatter + 查重 + 默认 `status: cold` + 重建索引）。判「疑似重复」时把新信息合并进现有条目或 `--supersedes <旧 id>`，不要新建；确属新问题才 `--force`',
+      '- 不要手写 `memory/index.md` / `views/*.md` / `cold.md`：它们由 `memory_index.py sync` 生成；`index.md` 是「通用法则 + 按域路由」，分域视图在 `memory/views/<scope>.md`',
+      '- 本轮实际读取并起作用的 memory：`python3 .harness/scripts/memory_index.py touch --from-reads` 批量保活/升 hot（读过的 entry 已记录在本机 `local/memory-reads.jsonl`）；高风险条目在 frontmatter 标 `pinned: true`',
+      '- 归档时执行一次自动降温：`python3 .harness/scripts/memory_index.py cool --apply`，再运行 `check`（配额/视图/重复/编码）；cold 只移出默认上下文，不删除条目',
       '- `check` 报「非 UTF-8 编码 / 无法解码」时，先跑 `python3 .harness/scripts/memory_index.py encode` 转成 UTF-8 再重跑 `check`（Windows 上用 PowerShell 重定向/Add-Content 写的文件默认不是 UTF-8）；不要手工改索引',
-      '- 本轮实际读取并起作用的 memory，运行 `python3 .harness/scripts/memory_index.py touch <id>` 提升/保活；高风险条目在 frontmatter 标 `pinned: true`',
       '- 流程优先决策门：若经验属于 tooling/infra/shared 级，应改 harness 资产本身（模板/角色/流程定义），而不是只写记忆',
       '',
       '完成后向人汇报两个合并的结果清单（含 hot/cold 数量）。',
@@ -1328,20 +1329,23 @@ async function finishArchivedTask(ws, task) {
   }
   const mem = path.join(hd, 'scripts', 'memory_index.py');
   if (fs.existsSync(mem)) {
+    // 先重建索引（幂等）：老工作区可能还没有 views/ 或索引落后于条目，
+    // 直接 check 会把「没 sync」误报成门禁失败。
+    await runPython([mem, 'sync'], { cwd: ws, timeoutMs: 120_000 });
     let r = await runPython([mem, 'check'], { cwd: ws, timeoutMs: 120_000 });
-    // hot 超限不该堵死收尾：并行任务各加一条记忆、合并取并集后必然越过上限
-    // （2026-12-09 连续两次：31→30、33→30）。脚本自己的补救办法就是 cool，
-    // 这里按它给的 max 值自动冷藏最老的非 pinned 条目再复核，结果写进输出。
-    const over = r.code !== 0 && /hot index has \d+ entries \(max (\d+)\)/.test(`${r.stdout}${r.stderr}`);
+    // hot 超配额不该堵死收尾：并行任务各加一条记忆、合并取并集后必然越过某域配额
+    // （2026-12-09 两次：31→30、33→30）。脚本自己的补救办法就是 cool（年龄 + 配额），
+    // 这里自动降温再复核，结果写进输出。
+    const over = r.code !== 0 && /hot \d+ > quota \d+/.test(`${r.stdout}${r.stderr}`);
     if (over) {
-      const maxHot = Number(`${r.stdout}${r.stderr}`.match(/hot index has \d+ entries \(max (\d+)\)/)[1]) || 30;
-      const cool = await runPython([mem, 'cool', '--days', '60', '--max-hot', String(maxHot), '--apply'], { cwd: ws, timeoutMs: 120_000 });
-      const cooled = (String(cool.stdout ?? '').match(/^COOL .+$/gm) ?? []).length;
+      const cool = await runPython([mem, 'cool', '--apply'], { cwd: ws, timeoutMs: 120_000 });
+      const moved = String(cool.stdout ?? '').match(/applied: moved (\d+) entries to cold/);
+      const cooled = moved ? Number(moved[1]) : (String(cool.stdout ?? '').match(/^COOL .+$/gm) ?? []).length;
       r = await runPython([mem, 'check'], { cwd: ws, timeoutMs: 120_000 });
       if (r.code !== 0) {
-        return fail('gates', 'memory_index check 未通过', `Memory 索引检查未通过（已自动冷藏 ${cooled} 条仍未达标），收尾未完成：\n${pythonFailureDetail(r)}\n\n修复后重跑 \`/hk-archive ${task} --finish\`。`);
+        return fail('gates', 'memory_index check 未通过', `Memory 索引检查未通过（已自动降温 ${cooled} 条仍未达标），收尾未完成：\n${pythonFailureDetail(r)}\n\n修复后重跑 \`/hk-archive ${task} --finish\`。`);
       }
-      checks.push(`memory hot 超限 → 自动冷藏 ${cooled} 条（hot ≤ ${maxHot}）`);
+      checks.push(`memory hot 超配额 → 自动降温 ${cooled} 条`);
     }
     if (r.code !== 0) {
       return fail('gates', 'memory_index check 未通过', `Memory 索引检查未通过，收尾未完成：\n${pythonFailureDetail(r)}\n\n修复后重跑 \`/hk-archive ${task} --finish\`。`);

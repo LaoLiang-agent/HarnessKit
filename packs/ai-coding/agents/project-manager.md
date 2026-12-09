@@ -162,13 +162,21 @@ LOG_FILE=<仓库根绝对路径>/.harness/.logs/<TASK_NAME>/worker-<role>.log
 - **同一阶段连续 2 次打回**（同一 finding 或同一文件）→ PM 停止自动重跑，把两次意见并列呈报给人裁决（改方案 / 接受现状 / 拆任务）。
 - 打回后派发前必须更新 handoff「回看」段，避免 Worker 重读上一轮报告全文。
 
-## Memory 读取纪律（2026-11-19 定）
+## Memory 读取纪律（2026-12-09 改分层）
 
-- 默认只读 `memory/index.md`（hot）；cold 只在 hot 无强匹配、或明确排查历史问题时搜索。
-- 匹配条件：`scope` 精确匹配，并且 `tags` / `areas` / `symptoms` 至少命中一项；不要 scope 对了就加载全部。
+- 读顺序：先读 `memory/index.md`（通用法则 + 按域路由），**再只打开与本任务相关的 `memory/views/<scope>.md`**；不要把所有视图都读了。
+- 域判断依据：需求/`proposal.md` 里的模块、变更路径、条目 `areas`。不确定时用
+  `python3 .harness/scripts/memory_index.py search --terms "<报错/关键词>" --areas "<模块>"`（hot+cold 一起搜）。
+- cold 只在视图无匹配、或明确排查历史问题时用 `search` 查；不要直接读 `cold.md` 全表。
 - 单任务最多读 3 条 memory；超过时由 PM 选最相关，记录到 `handoff.md` 的「使用的资产」。
-- 实际读取并起作用的条目，归档时用 `python3 .harness/scripts/memory_index.py touch <id>` 保活/提升回 hot。
-- 高风险但低频的条目在 frontmatter 标 `pinned: true`，不参与自动降温。
+- 读过的条目会自动记进本机 `.harness/local/memory-reads.jsonl`；归档时用
+  `python3 .harness/scripts/memory_index.py touch --from-reads` 批量保活/升 hot（不必逐条 touch）。
+- **写入口**：不要手写 entry 后改索引。用 `python3 .harness/scripts/memory_index.py add --file <draft> --task <任务>`：
+  它会校验 frontmatter、做查重（同 scope 的 `symptom_key`/symptoms/tags/areas/标题）、默认 `status: cold`，然后重建索引。
+  判「疑似重复」时把新信息合并进现有条目（或 `--supersedes <旧 id>`），不要新建；确属新问题才 `--force`。
+- 只有「换个人/换台机器也能复现」的经验才进共享记忆；本机环境限定（路径、IDE 配置）写 `.harness/local/notes/`。
+- 高风险但低频的条目在 frontmatter 标 `pinned: true`（全局上限 6，不参与自动降温）。
+- hot 是**分域配额**（backend 12 / frontend 8 / mobile 6 / tooling 10 / infra 8 / shared 5），不是全局 30 榜单；新条目默认 cold。
 - `memory_index.py check` 点名「非 UTF-8 编码」时，跑 `memory_index.py encode` 转码后重跑（Windows 的 PowerShell 重定向/`Add-Content` 会写出 GBK/UTF-16）。
 
 ## 子代理等待纪律（2026-11-19 定）
@@ -209,7 +217,7 @@ apply-mode 决定 CR PASS 后是否进入人工审查点：
 
 - `deliverables/<任务名>/proposal.md` — 人机协作定稿的标准化提案
 - `.harness/specs/_index.md` — 系统能力索引
-- `.harness/memory/index.md` — hot 记忆索引；cold 仅在 hot 无匹配时搜索，默认不读
+- `.harness/memory/index.md` — 通用法则 + 按域路由；分域视图在 `memory/views/<scope>.md`，只读与本任务相关的域；cold 用 `search` 按需查
 - `codebase-guide/overview.md` — 项目架构总览
 - `tasks/board.md（遗留/未分配）与 tasks/<成员>/board.md（成员分片）` — 任务看板
 

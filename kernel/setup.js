@@ -837,34 +837,54 @@ export async function runInit(ws, { assets, branch, sources = [], onProgress } =
   }
 
   // 1. .harness skeleton (idempotent)
-  for (const dir of ['deliverables/_archive', 'specs', 'memory/entries', 'tasks', 'codebase-guide', 'agents', 'flows', 'rules']) {
+  for (const dir of ['deliverables/_archive', 'specs', 'memory/entries', 'memory/views', 'tasks', 'codebase-guide', 'agents', 'flows', 'rules']) {
     const abs = path.join(hd, dir);
     if (!fs.existsSync(abs)) {
       fs.mkdirSync(abs, { recursive: true });
       created.push(`.harness/${dir}/`);
     }
   }
+  // memory/views/<scope>.md：分域视图骨架（memory_index.py sync 会重建；这里保证
+  // 刚 init、还没 sync 的工作区也能通过 memory_index.py check 的视图完整性校验）。
+  for (const scope of ['backend', 'frontend', 'mobile', 'tooling', 'infra', 'shared']) {
+    const rel = `memory/views/${scope}.md`;
+    const abs = path.join(hd, rel);
+    if (fs.existsSync(abs)) continue;
+    fs.writeFileSync(abs, `# 记忆视图 — ${scope}\n\n> 由 memory_index.py sync 生成；只在本任务涉及该域时读本文件。\n\n本域暂无 hot 条目。\n`, 'utf8');
+    created.push(`.harness/${rel}`);
+  }
   for (const [file, content] of [
     ['tasks/board.md', boardTemplate()],
-    // memory/index.md 只是 hot 路由表；规则/写入纪律在 memory/README.md，cold 默认不读。
+    // memory/index.md 是路由表（通用法则 + 按域入口）；分域视图在 memory/views/，cold 默认不读。
     ['memory/index.md', [
-      '# 工程记忆索引（hot）',
+      '# 工程记忆索引（hot 路由表）',
       '',
-      '> 默认只读本文件；cold 索引见 `cold.md`，仅在 hot 无匹配时按需搜索。',
-      '> 规则、写入纪律与降温阈值见 `README.md`；条目全文在 `entries/`。',
+      '> 默认只读本文件：先看「通用法则」，再按任务涉及的域打开 `views/<scope>.md`；',
+      '> cold 用 `memory_index.py search --terms …` 按需查。',
+      '> 写入纪律、配额与命令见 `README.md`；条目全文在 `entries/`。',
       '',
-      '## hot 条目',
+      '## 通用法则（每次必读）',
       '',
-      '| scope | tags | 症状 / 触发 | entry |',
-      '|---|---|---|---|',
+      '（`.harness/rules/engineering.md` 尚未填写：跨模块必守的工程经验写在那里）',
+      '',
+      '## 按域查看（只读与任务相关的域）',
+      '',
+      '| scope | hot | 配额 | areas 摘要 | 视图 |',
+      '|---|---|---|---|---|',
+      '| backend | 0 | 12 | — | [views/backend.md](views/backend.md) |',
+      '| frontend | 0 | 8 | — | [views/frontend.md](views/frontend.md) |',
+      '| mobile | 0 | 6 | — | [views/mobile.md](views/mobile.md) |',
+      '| tooling | 0 | 10 | — | [views/tooling.md](views/tooling.md) |',
+      '| infra | 0 | 8 | — | [views/infra.md](views/infra.md) |',
+      '| shared | 0 | 5 | — | [views/shared.md](views/shared.md) |',
       '<!-- 由 memory_index.py sync 生成/更新，勿手写 -->',
       '',
     ].join('\n')],
     ['memory/cold.md', [
       '# 工程记忆冷索引（cold）',
       '',
-      '> 默认不读。hot 无匹配时，按 scope/tags/symptom 搜索本文件，再读命中的 entry。',
-      '> 条目文件仍在 `entries/`，不删除；使用后运行 `memory_index.py touch <id>` 提升回 hot。',
+      '> 默认不读。用 `memory_index.py search` 按 scope/areas/症状关键词检索后再读命中的 entry。',
+      '> 条目文件仍在 `entries/`，不删除；读过并起作用的条目用 `touch` 提升回 hot。',
       '',
       '## cold 条目',
       '',
@@ -1033,16 +1053,19 @@ export async function runInit(ws, { assets, branch, sources = [], onProgress } =
     fs.copyFileSync(src, abs);
     created.push(`.harness/${file}`);
   }
-  // .harness/rules/code-standards.md：CR/Dev 契约引用的跨端底线，随包分发（create-only，工程可自行加严）
-  {
-    const abs = path.join(hd, 'rules/code-standards.md');
-    if (fs.existsSync(abs)) kept.push('.harness/rules/code-standards.md');
+  // .harness/rules/code-standards.md：CR/Dev 契约引用的跨端底线；
+  // .harness/rules/engineering.md：跨模块「每次必读」的工程法则（memory/index.md 会内联它）。
+  // 两者都随包分发（create-only，工程可自行加严）。
+  for (const ruleFile of ['code-standards.md', 'engineering.md']) {
+    const rel = `rules/${ruleFile}`;
+    const abs = path.join(hd, rel);
+    if (fs.existsSync(abs)) kept.push(`.harness/${rel}`);
     else {
-      const src = path.join(packDir(readKit(ws) ?? undefined), 'rules', 'code-standards.md');
+      const src = path.join(packDir(readKit(ws) ?? undefined), 'rules', ruleFile);
       if (fs.existsSync(src)) {
         fs.mkdirSync(path.dirname(abs), { recursive: true });
         fs.copyFileSync(src, abs);
-        created.push('.harness/rules/code-standards.md');
+        created.push(`.harness/${rel}`);
       }
     }
   }
