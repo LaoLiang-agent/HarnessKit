@@ -6,6 +6,14 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **归档收尾的门禁失败不再吞掉真因**：`/hk-archive <任务> --finish` 在 `spec_lint` / memory 索引检查
+  未通过时，文案引用了从未定义的 `pythonFailureDetail`，`ReferenceError` 顶替了真实失败原因，收尾记录
+  也来不及写 `waiting`（Windows 用户归档时只看到 `pythonFailureDetail is not defined`）。现已补齐该
+  辅助函数（stdout/stderr 尾部，限 20 行），并给 `--finish` 加兜底：任何意外异常都落成
+  `waiting: error` 的可重试记录，会话里给出原文。
+
 ## [0.3.10] - 2026-12-08
 
 ### Fixed

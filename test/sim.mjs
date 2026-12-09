@@ -386,6 +386,33 @@ section('hk-archive 归档与预检');
   ok('归档前绑定当前会话并采集真实 token', archivedBySession.kind === 'success' && metricData?.totals?.totalTokens === 10 && metricData?.agents?.[0]?.label === 'PM');
 }
 
+section('归档收尾门禁失败不吞真因');
+{
+  // Windows 用户报告 `pythonFailureDetail is not defined`：门禁失败分支调用未定义函数，
+  // ReferenceError 覆盖了 spec_lint / memory_index 的真实失败原因，收尾记录也没写 waiting。
+  const { readTaskArchiveFinalize } = await import(path.join(bundleRoot, 'kernel/archive-finalize.js'));
+  const ws = mkws();
+  cleanups.push(ws);
+  fake(ws, 'services/backend/.git/HEAD', 'x');
+  await run('hk-init', '', ws);
+  await setMember(ws);
+  await run('hk-fix', 'gate-fin 描述 --light', ws);
+  fs.appendFileSync(path.join(ws, '.harness/deliverables/gate-fin/bugfix.md'), '\n\n裁决：轻量\n');
+  const archived = await run('hk-archive', 'gate-fin', ws);
+  ok('前置：归档成功并留收尾记录', archived.kind === 'success' && !!readTaskArchiveFinalize(ws, 'gate-fin'));
+  fake(ws, '.harness/specs/bad.md', '# 没有 frontmatter 的 spec\n');
+  const blocked = await run('hk-archive', 'gate-fin --finish', ws);
+  ok('spec_lint 失败 → 回显真实门禁原因（不再 ReferenceError）',
+    blocked.kind === 'error'
+      && blocked.text.includes('Spec 门禁未通过')
+      && blocked.text.includes('缺少 YAML frontmatter')
+      && !blocked.text.includes('is not defined'));
+  ok('失败落盘 waiting=gates（引擎/面板可据此重试）', readTaskArchiveFinalize(ws, 'gate-fin')?.waiting === 'gates');
+  fs.rmSync(path.join(ws, '.harness/specs/bad.md'));
+  const rerun = await run('hk-archive', 'gate-fin --finish', ws);
+  ok('门禁修复后 --finish 通过并清记录', rerun.kind === 'success' && !readTaskArchiveFinalize(ws, 'gate-fin'));
+}
+
 // ---------------------------------------------------------------- guards
 section('红线护栏');
 {

@@ -910,7 +910,17 @@ async function hkArchive({ agent, rawInput, ctx }) {
   const mergeOpts = { syncTarget: targetSync, dryRun };
 
   const taskDir = path.join(harnessDir(ws), 'deliverables', task);
-  if (finishTask) return finishArchivedTask(ws, task);
+  if (finishTask) {
+    try {
+      return await finishArchivedTask(ws, task);
+    } catch (e) {
+      // 收尾是引擎自动接力的最后一环：任何意外异常都要落成可重试的收尾记录，
+      // 而不是把一段栈抛进会话——否则面板/记录都看不出停在哪一步。
+      const detail = `收尾异常：${e?.message ?? e}`;
+      try { updateTaskArchiveFinalize(ws, task, { waiting: 'error', waitingDetail: detail }); } catch { /* 记录也写不进时至少让调用方看到原文 */ }
+      return err(`${detail}\n\n修复后重跑 \`/hk-archive ${task} --finish\`。`);
+    }
+  }
   // 归档冲突恢复：冲突现场是本机临时工作树，文档尚未归档，任务保持活跃。
   // 选项由 buildConflictDecision 生成，面板读 decisions.json 渲染为按钮。
   let pendingConflict = readTaskArchiveConflict(ws, task);
@@ -1197,6 +1207,28 @@ function hkTe({ agent, rawInput }) {
   }
   if (sub === 'status') return ok(describeTestEnv(ws));
   return err('用法：/hk-te [acquire|release <任务名> | status]');
+}
+
+/**
+ * 把 Python 脚本的失败输出压成一段可读详情（stdout + stderr 尾部，限行限长）。
+ *
+ * 这是**报错路径上的辅助函数，自己绝不能抛**：0.3.10 曾在门禁失败分支里调用从未定义的
+ * `pythonFailureDetail`，ReferenceError 把 spec_lint / memory_index 的真实失败原因整个吞掉，
+ * 收尾记录连 `waiting` 都没写（Windows 用户归档时只看到 `pythonFailureDetail is not defined`）。
+ */
+function pythonFailureDetail(r, { maxLines = 20, maxChars = 1600 } = {}) {
+  const norm = (v) => String(v ?? '').replace(/\r\n/g, '\n').trim();
+  const out = norm(r?.stdout);
+  const errOut = norm(r?.stderr);
+  let text = [out, errOut].filter(Boolean).join('\n');
+  if (!text) {
+    if (Number(r?.code) === 127) return '未找到可用的 Python 3（退出码 127）；请确认 `python3 --version` 可用后重试。';
+    return `脚本无输出（退出码 ${r?.code ?? '未知'}）。`;
+  }
+  const lines = text.split('\n');
+  if (lines.length > maxLines) text = `…（省略前 ${lines.length - maxLines} 行）\n${lines.slice(-maxLines).join('\n')}`;
+  if (text.length > maxChars) text = `…${text.slice(-maxChars)}`;
+  return text;
 }
 
 /**
