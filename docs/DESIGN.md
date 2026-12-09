@@ -546,6 +546,8 @@ harness-kit/
 
 **2026-12-09 补漏**：`/hk-archive <任务> --finish` 的门禁失败分支引用了从未定义的 `pythonFailureDetail`（0.3.10 注册时带入），`spec_lint` / memory 索引一旦不通就抛 ReferenceError，把真实失败原因顶掉，收尾记录连 `waiting` 都没写（Windows 用户看到 `pythonFailureDetail is not defined`，误以为是环境问题）。修复：① 补上该辅助函数（stdout+stderr 尾部，限 20 行 / 1600 字，Python 缺失时给 127 提示），且报错路径上自身绝不抛；② `--finish` 调用处整体兜底——任何意外异常写 `waiting: 'error'` 的可重试记录并在会话里给出原文，不再把栈抛给用户；③ sim 增「门禁失败回显真因」回归（去掉该函数即失败）。
 
+**2026-12-09 补漏二（claims 冲突与空行）**：资产仓库 `tasks/claims.json` 出现「一堆空行」+ 三行冲突标记，且被提交进了共享历史（12-07 `969f4c2` 起，`cea0832`/`e0371ec` 继续），导致所有人拉取时反复在同一位置冲突。根因两条：① `mergeAppendText` 用 `split('\n')` 时每个输入的尾空串被当内容拼进去，每合并一次就在追加行之间插一个空行（实测 `A\nB` + 两侧各追加一行 → `A\nB\n\nC\n\nD`）；② 拉取冲突是「全有或全无」——同批只要有一个文件解不了（如某个 `proposal.md`），能确定性合并的 claims 也跟着整批转人工，而 autostash pop 冲突那条分支只认 `kit.json`。再加上提交前 `git add -A` 不检查未解决冲突，手解没收尾的标记就被写进历史。修复（`7e5911b`）：合并改为「base 定版面、追加侧不引入空行」，JSONL 一律不留空行、Markdown 索引只保留 base 的段落分隔，冲突标记行直接当噪声丢弃；拉取冲突逐文件确定性合并并暂存已解部分；提交前扫描暂存区，追加日志类文件就地按行并集修好再提交，其余文件阻止提交并撤销暂存。
+
 **2026-11-13 继续推进定向化（修复「点继续推进打开无工作区窗口」）**：「继续推进」「归档」按钮此前走 legacy `run()`——不带 sessionId，host 路由用「最近注册的活动会话」启发式挑目标，sessions.json 里的任务绑定完全不参与；跳转发用 `uiWorkspace.openSession()` 只切当前窗口的选中会话、不切窗口的工作区上下文，面板窗口不在任务工作区时便呈现「没有工作区的窗口」。实测 iot-harness 工作区同时挂着 4 个活会话（含一个 14:37 被旧 openFallback/openWorkspace 路径造出的空会话），启发式随时可能挑错。修复：新增 `runTask(t)`——`hasLiveSession(t)` 为真时 `POST /harness-kit/command` 携带绑定 `sessionId` 定向注入（复用路由既有 300ms×≤15s 就绪轮询），成功后 `openSession(t.sessionId)` 直达绑定会话，**命令目标=跳转目标=绑定会话**；无存活绑定时回落 legacy `run()`（用户既有裁决保留）。绑定存在但 agent 不在线时 host 返回「目标会话尚未就绪」如实报错，不再悄悄劫持别的会话。纯 client.js 改动，Cmd+R 生效。
 
 ---
