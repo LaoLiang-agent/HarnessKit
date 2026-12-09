@@ -1024,12 +1024,25 @@ window.__ModuleLoader__.load({
         const directed = hasLiveSession(t);
         dbgClient({ step: 'runTask', task: t?.task, directed, bound: t?.sessionId ?? null,
           wsSessions: (ws.sessions ?? []).map((s) => s.id) });
-        if (!directed) { run(line); return; }
+        // 2026-12-09：绑定会话不在线时不再回落到「当前窗口」——那正是把 /hk-archive
+        // 打进别的会话、Spec/Memory 收尾剧本跟错窗口的路径。改为先打开绑定会话再执行；
+        // 真正没有绑定的老任务才沿用当前会话（归档时由 if-unbound 补登记）。
+        if (!directed && !t?.sessionId) { run(line); return; }
         setBusy(true);
-        fetch('/harness-kit/command', {
+        const post = (attempt) => fetch('/harness-kit/command', {
           method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ workspace: ws.id, line, sessionId: t.sessionId }),
-        }).then((r) => r.json()).then(async (j) => {
+        }).then((r) => r.json()).then((j) => {
+          // 刚打开（取消归档后重开）的会话可能还没注册成 live agent：等一次再重试。
+          if (!j.ok && attempt > 0 && String(j.error ?? '').includes('尚未就绪')) {
+            return new Promise((r) => setTimeout(r, 800)).then(() => post(attempt - 1));
+          }
+          return j;
+        });
+        const ready = directed
+          ? Promise.resolve()
+          : unarchiveThenOpen(t.sessionId).then(() => new Promise((r) => setTimeout(r, 600)));
+        ready.then(() => post(directed ? 0 : 1)).then(async (j) => {
           dbgClient({ step: 'resp', ok: !!j.ok, sid: j.sessionId ?? null, err: j.error ?? null });
           if (j.ok && uiWorkspace?.openSession) {
             try {

@@ -6,6 +6,12 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **归档不再在错窗口收尾**：`/hk-archive` 的执行会话 ≠ 任务主会话时，结果明确提示；全流程的
+  Spec/Memory 收尾剧本改发到任务主会话（主会话未打开时留在本窗口并带醒目警告）。面板任务动作在
+  绑定会话不在线时改为「先打开绑定会话再执行」，不再回落到当前打开的窗口。
+
 ## [0.3.11] - 2026-12-09
 
 ### Fixed

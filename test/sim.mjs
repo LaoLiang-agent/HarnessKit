@@ -22,7 +22,12 @@ const { addSource, runInit, inspectDir, formatInitReport, syncRootAgents, verify
 const { lockedSourcePaths, planningTasks } = await import(path.join(bundleRoot, 'kernel/state.js'));
 
 const handlers = new Map();
-registerCommands({ commands: { register: (d) => handlers.set(d.name, d.handler) } });
+// 模拟 host 服务表：命令 handler 用注册时的 ctx.get('agents') 找绑定会话的 live agent。
+const liveAgents = new Map();
+registerCommands({
+  commands: { register: (d) => handlers.set(d.name, d.handler) },
+  get: (name) => (name === 'agents' ? liveAgents : undefined),
+});
 
 const results = [];
 const ok = (name, cond) => results.push({ name, cond: !!cond });
@@ -848,6 +853,43 @@ section('全流程 propose/apply/archive');
     steered[steered.length - 1].includes('流程优化排除'));
   ok('看板转 DONE（保留 Profile/分支等既有列）', (() => { const t = fs.readFileSync(path.join(ws, '.harness/tasks/tester/board.md'), 'utf8'); return t.includes('| feat-x | DONE |') && t.includes('| feat-x | DONE | standard | — | feat/harness-feat-x (backend) |'); })());
   ok('看板上次活动为分钟级时间戳', /\| feat-x \| DONE \| standard \| — \| feat\/harness-feat-x \(backend\) \| \d{4}-\d{2}-\d{2} \d{2}:\d{2} \|/.test(fs.readFileSync(path.join(ws, '.harness/tasks/tester/board.md'), 'utf8')));
+
+  // 2026-12-09：归档命令落错窗口（老 PM 会话）时，收尾剧本必须改发主会话，且不改绑主会话。
+  {
+    const { recordTaskSession, readTaskSessions } = await import(path.join(bundleRoot, 'kernel/bindings.js'));
+    const setup = (task) => {
+      fake(ws, `.harness/deliverables/${task}/proposal.md`, '# p\n\n审批 1：通过（2026-12-09）\n');
+      fake(ws, `.harness/deliverables/${task}/test-report.md`, '# 测试报告\n\n## 结论\n\nPASS\n');
+    };
+    setup('t-mismatch');
+    recordTaskSession(ws, 't-mismatch', 's-bound');
+    const wrongSteered = [];
+    const boundSteered = [];
+    const wrongAgent = { session: { id: 's-other', header: { id: 's-other', cwd: ws }, events: [] }, steer: (m) => wrongSteered.push(m.content[0].text) };
+    const boundAgent = { session: { id: 's-bound', header: { id: 's-bound', cwd: ws } }, steer: (m) => boundSteered.push(m.content[0].text) };
+    liveAgents.set('s-bound', boundAgent);
+    const res = await handlers.get('hk-archive')({ agent: wrongAgent, rawInput: 't-mismatch --no-merge' });
+    ok('错窗口归档：结果明确提示本窗口不是主会话',
+      res.kind === 'success' && res.text.includes('不是该任务的主会话') && res.text.includes('已改发到主会话'));
+    ok('错窗口归档：收尾剧本改发主会话，不留在错窗口',
+      boundSteered.some((x) => x.includes('Spec Merge')) && !wrongSteered.some((x) => x.includes('Spec Merge')));
+    ok('错窗口归档：任务主会话不被改绑', readTaskSessions(ws)['t-mismatch'].sessionId === 's-bound');
+    // 主会话不在线：不能静默把剧本留在错窗口，剧本带醒目前缀、结果提示先打开主会话
+    setup('t-mismatch-dead');
+    recordTaskSession(ws, 't-mismatch-dead', 's-bound-dead');
+    const deadSteered = [];
+    const deadAgent = { session: { id: 's-other2', header: { id: 's-other2', cwd: ws }, events: [] }, steer: (m) => deadSteered.push(m.content[0].text) };
+    const res2 = await handlers.get('hk-archive')({ agent: deadAgent, rawInput: 't-mismatch-dead --no-merge' });
+    ok('主会话未打开：结果提示先打开主会话',
+      res2.kind === 'success' && res2.text.includes('当前未打开'));
+    ok('主会话未打开：剧本留在本窗口但带醒目前缀',
+      deadSteered.some((x) => x.startsWith('⚠️') && x.includes('Spec Merge')));
+    const clientSrc = fs.readFileSync(path.join(bundleRoot, 'client.js'), 'utf8');
+    ok('面板任务动作不再回落到当前窗口（先打开绑定会话再执行）',
+      !clientSrc.includes('if (!directed) { run(line); return; }')
+      && clientSrc.includes('先打开绑定会话再执行'));
+    liveAgents.delete('s-bound');
+  }
 }
 
 // ---------------------------------------------------------------- 看板防漂移（破列容错）

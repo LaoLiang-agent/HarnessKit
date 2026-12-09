@@ -19,7 +19,7 @@ import { readTaskArchiveConflict, setTaskArchiveConflict, clearTaskArchiveConfli
 import { readArchiveFinalizes, readTaskArchiveFinalize, setTaskArchiveFinalize, updateTaskArchiveFinalize, clearTaskArchiveFinalize } from './archive-finalize.js';
 import { acquireTestEnv, releaseTestEnv, describeTestEnv } from './te.js';
 import { discoverAll, discoverSource, readLocalFiles, writeLocalFiles, provisionAllSlots } from './local-files.js';
-import { recordTaskSession, recordTaskSessionIfUnbound } from './bindings.js';
+import { recordTaskSession, recordTaskSessionIfUnbound, readTaskSessions } from './bindings.js';
 import { ensurePackFiles, packScriptDrift, materializedTemplates, templateOverrides, templateRootsOk, templateDirReady, addSource, runInit, formatInitReport, guessRole, boardTemplate } from './setup.js';
 import { dispatchSection, describeWorkerModel } from './models.js';
 import { readLocalModels } from './local-models.js';
@@ -74,6 +74,12 @@ function bindCurrentSessionIfUnbound(ws, task, agent) {
   const sid = agent?.session?.id ?? agent?.id;
   if (typeof sid !== 'string' || sid.length === 0) return;
   try { recordTaskSessionIfUnbound(ws, task, sid); } catch { /* 绑定失败不阻断命令 */ }
+}
+
+/** 会话 id 的短形式（命令结果文案用，避免整段 uuid 刷屏）。 */
+function shortSessionId(id) {
+  const text = String(id ?? '');
+  return text.length > 20 ? `${text.slice(0, 19)}…` : text;
 }
 
 /** Record the local operator as task owner. Called at creation, not only at
@@ -1070,6 +1076,13 @@ async function hkArchive({ agent, rawInput, ctx }) {
   // 覆盖式绑定把 21 天历史的旧会话抢成主会话，指标整棵树串进本任务）。
   // 已有绑定保持不动，指标仍按任务创建会话采集。
   bindCurrentSessionIfUnbound(ws, task, agent);
+  // 归档会话 ≠ 任务主会话（2026-12-09 事故）：结果里说清楚，全流程的 Spec/Memory 收尾
+  // 剧本改发到主会话，避免人继续在错窗口做合并、团队路由指向错窗口。
+  const execSessionId = agent?.session?.id ?? agent?.id ?? null;
+  const boundSessionId = readTaskSessions(ws)[task]?.sessionId ?? null;
+  const sessionMismatch = typeof execSessionId === 'string' && execSessionId
+    && typeof boundSessionId === 'string' && boundSessionId
+    && execSessionId !== boundSessionId ? boundSessionId : null;
   const archiveDir = path.join(harnessDir(ws), 'deliverables', '_archive', task);
   fs.mkdirSync(archiveDir, { recursive: true });
   const date = new Date().toISOString().slice(0, 10);
@@ -1152,6 +1165,18 @@ async function hkArchive({ agent, rawInput, ctx }) {
 
   // full flow: steer PM to do Spec Merge + Memory Merge from the archived R<N> docs
   let mergeNote = '提示：Memory/Spec Merge 由 PM 在归档前完成；';
+  let sessionNote = '';
+  let steerTarget = agent;
+  if (sessionMismatch) {
+    const short = shortSessionId(sessionMismatch);
+    const target = ctx?.get?.('agents')?.get?.(sessionMismatch);
+    if (target && typeof target.steer === 'function') {
+      steerTarget = target;
+      sessionNote = `⚠️ 本窗口不是该任务的主会话：收尾剧本已改发到主会话（${short}）。`;
+    } else {
+      sessionNote = `⚠️ 本窗口不是该任务的主会话（${short} 当前未打开）：收尾剧本留在本窗口，建议打开主会话继续。`;
+    }
+  }
   if (isFullFlow) {
     const pm = resolveRole(ws, kit, 'project-manager');
     const mergePrompt = [
@@ -1178,8 +1203,11 @@ async function hkArchive({ agent, rawInput, ctx }) {
       '- **再把本轮资产落成本地提交**（仅 `.harness` 是独立资产仓库时，即存在 `.harness/.git`）：`git -C .harness add -A`，`git -C .harness commit -m "harness: archive <任务> spec/memory"`。提交后不要再写看板/索引/文档。不要手工 push，也不要跑 `/hk-sync`。',
       '- **最后一步：留收尾信号**（必须在资产提交之后）：`mkdir -p .harness/local/finish-ready && touch .harness/local/finish-ready/<任务>`。自动续接引擎看到信号会立即运行 `/hk-archive <任务> --finish`（资产提交/推送、工作树解绑、`spec_lint` 与 memory 门禁）；自动续接被关闭时，面板会出现一条 `--finish` 提醒。',
     ].join('\n');
-    steer(agent, mergePrompt);
-    mergeNote = 'Spec/Memory Merge 收尾剧本已提交 PM（基于归档段执行）；';
+    const promptText = steerTarget === agent && sessionNote ? `${sessionNote}\n\n${mergePrompt}` : mergePrompt;
+    steer(steerTarget, promptText);
+    mergeNote = sessionNote && steerTarget !== agent
+      ? 'Spec/Memory Merge 收尾剧本已提交主会话 PM（基于归档段执行）；'
+      : 'Spec/Memory Merge 收尾剧本已提交 PM（基于归档段执行）；';
   }
 
   const commitNote = assetCommit?.message
@@ -1192,7 +1220,7 @@ async function hkArchive({ agent, rawInput, ctx }) {
     : fs.existsSync(path.join(harnessDir(ws), '.git'))
       ? `收尾：PM 合并完 Spec/Memory 会留信号，自动续接引擎随即运行 \`/hk-archive ${task} --finish\`（不再需要 \`/hk-sync\` 和 \`--finalize\`）`
       : `收尾：PM 合并完 Spec/Memory 会留信号，自动续接引擎随即运行 \`/hk-archive ${task} --finish\`（embedded/本地布局不推资产，只解绑工作树与跑门禁）`;
-  return ok(`任务 **${task}** 已归档为 ${tag}：\n- 追加归档：${appended.map((f) => `\`_archive/${task}/${f}\``).join('、') || '（无）'}\n- 轮次摘要追加到 \`_archive/${task}/rounds.md\`\n- 活目录已清空${commitNote ? `\n- ${commitNote}` : ''}${archiveNote ? `\n- ${archiveNote}` : ''}${metricsNote}\n\n${mergeNote}${syncHint}。`);
+  return ok(`任务 **${task}** 已归档为 ${tag}：\n- 追加归档：${appended.map((f) => `\`_archive/${task}/${f}\``).join('、') || '（无）'}\n- 轮次摘要追加到 \`_archive/${task}/rounds.md\`\n- 活目录已清空${commitNote ? `\n- ${commitNote}` : ''}${archiveNote ? `\n- ${archiveNote}` : ''}${metricsNote}${sessionNote ? `\n- ${sessionNote}` : ''}\n\n${mergeNote}${syncHint}。`);
 }
 
 // ---------------------------------------------------------------- /hk-te
