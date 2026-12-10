@@ -4266,6 +4266,31 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
     return t?.bound === 1 && t?.owned === 2 && t?.over === 2 && t?.compacted === 2
       && typeof t?.at === 'string' && !JSON.stringify(t).includes('s-live');
   })());
+  // 空闲巡检同样按会话取服务：根上下文没有也照压，心跳里记「会话级命中」
+  {
+    const scopedAgent = {
+      session: { id: 's-live', header: {} },
+      ctx: {
+        get: (k) => ({
+          compaction: { compactNow: async () => ({ shadowedTokenCount: 55_000, summarySeq: 9 }) },
+          tokenMeter: { contextPressure: () => ({ pressureTokens: 300_000, contextWindow: 1_048_576 }) },
+        })[k],
+      },
+    };
+    const bareCtx = {
+      get: (k) => ({
+        agents: { list: () => [scopedAgent], get: () => scopedAgent },
+        sessions: { get: () => undefined },
+      })[k],
+    };
+    const scoped = await compactIdleSessions({ ctx: bareCtx, registry, now: 2_000_000, attempts: new Map() });
+    const t = readCompactionTick(ws);
+    ok('根上下文没有 compaction 时，用会话级服务照样压',
+      scoped.length === 1 && scoped[0].folded === 55_000);
+    ok('心跳记根级可见性 + 会话级命中数',
+      t?.services?.agents === true && t?.services?.compaction === false
+      && t?.agentServices?.compaction === 1 && t?.agentServices?.meter === 1);
+  }
   const r2 = await compactIdleSessions({ ctx: makeCtx(), registry, now: 1_000_000 + 60_000, attempts });
   ok('冷却期内不重复压缩', calls.length === 2 && r2.length === 0);
   const r3 = await compactIdleSessions({ ctx: makeCtx(), registry, now: 1_000_000 + 11 * 60_000, attempts, maxPerTick: 1 });
@@ -4418,6 +4443,42 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
         goneRec?.lastAttempt?.reason === 'no-session'
         && String(goneKey).startsWith('session:')
         && !JSON.stringify(goneRec).includes('s-gone'));
+    }
+
+    // 服务只在「会话自己的 ctx」可见（compaction 按上下文加载）：根上下文取不到时
+    // 旧版 inject 门控会让钩子永不注册（2026-12-09 复盘：心跳一直 services:false）。
+    {
+      const { resolveServices } = await import(path.join(bundleRoot, 'kernel/compact.js'));
+      const agentScope = {
+        get: (k) => ({
+          compaction: { compactRegion: async () => ({ shadowedTokenCount: 77_000 }) },
+          tokenMeter: { contextPressure: () => ({ pressureTokens: 260_000, contextWindow: 1_048_576 }) },
+        })[k],
+      };
+      const bareRoot = { get: () => undefined };
+      const svc = resolveServices(bareRoot, { session: { header: { cwd: ws } }, ctx: agentScope });
+      const none = resolveServices(bareRoot, {});
+      ok('resolveServices 两个作用域都没有时返回全 null',
+        none.compaction === null && none.meter === null && none.agents === null);
+      ok('根上下文取不到、会话上下文取得到 → 走会话服务',
+        !!svc.compaction && !!svc.meter);
+      const res = await compactAtTurnStart({
+        ctx: bareRoot,
+        agent: { session: { id: 's-live', header: { cwd: ws }, surface: { nodes: [1, 2, 3, 4, 5, 6] }, ownEvents: () => [{ type: 'turn/start', seq: 5 }] }, ctx: agentScope },
+        ws,
+      });
+      ok('根上下文没有 compaction 也能压缩（会话级服务）',
+        res?.shadowedTokenCount === 77_000 && readCompactionRecord(ws, 't-ctx')?.lastAttempt?.reason === 'compacted');
+
+      // 两个上下文都没有时，记录里点名缺哪个服务
+      await compactAtTurnStart({
+        ctx: { get: () => undefined },
+        agent: { session: { id: 's-live', header: { cwd: ws }, surface: { nodes: [1, 2, 3, 4, 5, 6] }, ownEvents: () => [{ type: 'turn/start', seq: 5 }] } },
+        ws,
+      });
+      const miss = readCompactionRecord(ws, 't-ctx')?.lastAttempt;
+      ok('服务全缺时记 service-missing 并点名 compaction/meter',
+        miss?.reason === 'service-missing' && miss?.services?.compaction === false && miss?.services?.meter === false);
     }
 
     // 未超预算 / 出错也要留痕，不能只有成功时才有记录
@@ -4584,9 +4645,14 @@ section('M4b 面板：lane/claims/注意力/团队动态/配置更新');
     const panelSrc = fs.readFileSync(path.join(bundleRoot, 'kernel/panel.js'), 'utf8');
     ok('所有面板路由统一经 guardPanelHandler', panelSrc.includes('handler: guardPanelHandler(route.handler, connection)'));
     ok('宿主在 agent/pre-step 做运行时脚本自愈', indexSrc.includes("'agent/pre-step'") && indexSrc.includes('ensurePackFiles(cwd)'));
-    ok('轮首压缩 hook 把 id-only Agent 换回完整 Agent（agents → sessions 两级兜底）',
-      indexSrc.includes("compactCtx.get('agents')?.get?.(id)")
-      && indexSrc.includes("compactCtx.get('sessions')?.get?.(id)"));
+    // 2026-12-09 复盘：整段钩子被 ctx.inject(['compaction','tokenMeter']) 门控，
+    // 服务在插件根上下文取不到时 inject 永不回调 → 钩子从未注册，链路全静默。
+    ok('轮首压缩 hook 不再被 compaction 服务门控（无条件注册）',
+      indexSrc.includes("ctx.on('agent/pre-step'")
+      && !indexSrc.includes("ctx.inject(['compaction', 'tokenMeter']"));
+    ok('会话解析 agents → sessions 两级兜底',
+      indexSrc.includes("ctx.get('agents')?.get?.(id)")
+      && indexSrc.includes("ctx.get('sessions')?.get?.(id)"));
     ok('面板轮询也触发运行时脚本自愈', panelSrc.includes('healRuntimeScripts(w.path)'));
     ok('历史任务统计优先归档快照', panelSrc.includes('readLatestTaskMetrics') && panelSrc.includes("!fs.existsSync(path.join(harnessDir(ws.path), 'deliverables', task))"));
     ok('本机配置 POST 从 body 解析工作区', panelSrc.includes("const { workspace, repo, action, paths } = JSON.parse") && panelSrc.includes('const targetWs = findWs(registry, workspace)'));

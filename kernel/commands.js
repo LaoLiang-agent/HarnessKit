@@ -1815,7 +1815,13 @@ async function hkDoctor({ agent, rawInput, ctx }) {
         case 'no-range': return '⚠️ 没有可折叠的区间';
         case 'no-pressure': return '⚠️ 取不到上下文压力（模型还没报 usage）';
         case 'pressure-error': return '⚠️ 读上下文压力失败';
-        case 'service-missing': return '⚠️ compaction/tokenMeter 服务不可用';
+        case 'service-missing': {
+          const svc = a.services;
+          const miss = svc && typeof svc === 'object'
+            ? Object.entries(svc).filter(([, v]) => !v).map(([k]) => k)
+            : [];
+          return `⚠️ ${miss.length ? miss.join(' / ') : 'compaction / tokenMeter'} 服务在会话上下文里不可用`;
+        }
         default: return '⚠️ 压缩出错（看宿主日志）';
       }
     };
@@ -1826,12 +1832,21 @@ async function hkDoctor({ agent, rawInput, ctx }) {
       : '；最近检查：无记录';
     const tickText = (() => {
       if (!tick?.at) return '；30s 巡检：❌ 无心跳（定时器没跑或面板未挂载）';
+      if (tick.off) return '；30s 巡检：自动压缩已关';
       const at = Date.parse(tick.at);
       const ageMin = Number.isFinite(at) ? Math.max(0, Math.round((Date.now() - at) / 60000)) : null;
-      if (tick.services === false) return '；30s 巡检：⚠️ compaction/tokenMeter 服务不可用';
-      if (tick.off) return '；30s 巡检：自动压缩已关';
       const head = `绑定 ${tick.bound ?? 0} / 在线 ${tick.owned ?? 0} / 超预算 ${tick.over ?? 0} / 已压 ${tick.compacted ?? 0}`;
-      return `；30s 巡检：${ageMin === null ? '刚跑过' : `${ageMin} 分钟前`}（${head}）`;
+      const svc = tick.services;
+      const svcText = (() => {
+        if (svc === false) return '；服务 ❌（旧版心跳只记了「不可用」）';
+        if (!svc || typeof svc !== 'object') return '';
+        const flag = (v) => (v ? '✅' : '❌');
+        const ag = tick.agentServices ?? {};
+        // 根级看不到但会话级能看到 → 这是「按上下文加载」的正常形态，单独标出来
+        const scoped = (n, root) => (root || !n ? '' : `（会话级 ${n}）`);
+        return `；服务 agents${flag(svc.agents)} sessions${flag(svc.sessions)} compaction${flag(svc.compaction)}${scoped(ag.compaction, svc.compaction)} meter${flag(svc.meter)}${scoped(ag.meter, svc.meter)}`;
+      })();
+      return `；30s 巡检：${ageMin === null ? '刚跑过' : `${ageMin} 分钟前`}（${head}${svcText}）`;
     })();
     lines.push(
       `- 上下文压缩：${on

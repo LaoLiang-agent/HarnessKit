@@ -6,6 +6,20 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **轮首压缩钩子其实从未注册过**：整段被 `ctx.inject(['compaction','tokenMeter'])` 门控，
+  而 `compaction` 是「按上下文加载一个」的实现，从插件根上下文取不到时 inject 永不回调——
+  钩子没注册、`services:false` 心跳照写，于是 11-30 ~ 12-09 的每个任务都是 0 次压缩，
+  却看不出任何异常。现在**无条件注册** `agent/pre-step` 钩子，服务改为在调用时用
+  `resolveServices` 从「会话自己的 `agent.ctx`」取、取不到再退回插件根。
+  实测依据：最近一周 14 个任务 1.95B 缓存读取里，22%（435M）是「平均上下文超出 20% 预算」
+  的部分，正是压缩该吃掉的开销；同期 DSH 自己的压缩事件自 11-24 起为 0。
+- **巡检心跳能指出是哪个服务不可见**：`compact-tick.json` 的 `services` 从布尔改成
+  `{agents,sessions,compaction,meter}`，并新增 `agentServices` 记录「根级看不到、会话级能看到」
+  的命中数；`/hk-doctor` 的巡检行同步显示（如 `compaction❌（会话级 2）`），
+  压缩记录里的 `service-missing` 也会点名缺的是哪个服务。
+
 ### Added
 
 - **门禁判定改为结构化记录（`/hk verdict`）**：`/hk apply` 的就绪门禁与 `/hk close` 的测试报告门禁

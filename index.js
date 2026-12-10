@@ -62,44 +62,49 @@ export function apply(ctx) {
   // 第一步之前介入（此时 agent 不是空闲态，只能用 compactRegion）。默认关闭，
   // 由工作区设置 .harness/local/context.json 的 turnStartCompact 打开。
   //
-  // payload.agent 只保证 { id }（契约里 Agent 就是 `{ readonly id }`）：必须从
-  // agents 注册表换回完整 Agent，否则 compactAtTurnStart 读不到 session，
-  // 压缩永远静默跳过（2026-11-30 实测：PM 406K / 预算 209K，0 次压缩）。
-  ctx.inject(['compaction', 'tokenMeter'], (compactCtx) => {
-    const logger = compactCtx.get('logger');
+  // 两个历史坑（都已修，别再踩回去）：
+  // 1) payload.agent 只保证 { id }（契约里 Agent 就是 `{ readonly id }`），必须换成完整
+  //    Agent，否则读不到 session——2026-11-30 实测 PM 406K / 预算 209K、0 次压缩。
+  // 2) 不要包 ctx.inject(['compaction','tokenMeter'])：compaction 是「按上下文加载一个」，
+  //    从插件根上下文取不到时 inject 永不回调 → 钩子根本没注册。2026-11-30 ~ 12-09 整段
+  //    链路全静默（心跳一直 services:false、DSH 压缩事件自 11-24 起为 0）就是它。
+  // 现在无条件注册，服务在调用时用 resolveServices 从「会话自己的 ctx」取。
+  {
+    const logger = ctx.get('logger');
     // 会话解析的三级兜底：payload 自带 session → agents 注册表 → sessions 会话库。
-    // 2026-11-30~12-03 三次任务实测轮首压缩 0 次、连记录都没有：只要这条链在任一环
-    // 断掉（agent 未注册 / 契约只给 id），钩子就等于不存在。会话库只按 id 就能取，
-    // 是最后一道保险；都取不到时仍会把 id 传给 compactAtTurnStart，由它决定能否留痕。
+    // agent/pre-step 的 payload 只保证 { id }；都取不到时仍把 id 交下去，由被调方留痕。
     const resolve = (payload) => {
       const agent = payload?.agent;
       if (!agent) return null;
       if (agent.session) return agent;
       const id = agent.id;
       if (typeof id !== 'string' || id === '') return null;
-      const live = compactCtx.get('agents')?.get?.(id);
+      const live = ctx.get('agents')?.get?.(id);
       if (live?.session) return live;
-      const session = compactCtx.get('sessions')?.get?.(id);
+      const session = ctx.get('sessions')?.get?.(id);
       return session ? { id, session } : null;
     };
-    const dispose = compactCtx.on('agent/pre-step', async (payload, next) => {
-      try {
-        if (payload?.step === 1 && payload?.agent) {
-          const live = resolve(payload);
-          await compactAtTurnStart({
-            ctx: compactCtx,
-            agent: live ?? payload.agent,
-            logger,
-            ws: live?.session?.header?.cwd ?? payload.agent.session?.header?.cwd,
-          });
+    try {
+      ctx.on('agent/pre-step', async (payload, next) => {
+        try {
+          if (payload?.step === 1 && payload?.agent) {
+            const live = resolve(payload);
+            await compactAtTurnStart({
+              ctx,
+              agent: live ?? payload.agent,
+              logger,
+              ws: live?.session?.header?.cwd ?? payload.agent.session?.header?.cwd,
+            });
+          }
+        } catch (cause) { /* 压缩失败绝不阻塞本轮 */
+          logger?.warn?.(`harness-kit 轮首压缩钩子异常：${cause?.message ?? cause}`);
         }
-      } catch (cause) { /* 压缩失败绝不阻塞本轮 */
-        logger?.warn?.(`harness-kit 轮首压缩钩子异常：${cause?.message ?? cause}`);
-      }
-      return next();
-    }, { global: true });
-    return () => dispose();
-  });
+        return next();
+      }, { global: true });
+    } catch (cause) {
+      logger?.warn?.(`harness-kit 轮首压缩钩子注册失败：${cause?.message ?? cause}`);
+    }
+  }
 
   // 运行时脚本自愈：任何会话在当前工作区开跑前检查脚本是否与当前插件版本对齐
   // （版本记在 .harness/local/packfiles.json：同版本只补被删的脚本，版本变化/首次才全量对齐，

@@ -137,6 +137,9 @@ export function recordCompactionAttempt(ws, task, attempt) {
         ...(Number.isFinite(attempt.budget) ? { budget: attempt.budget } : {}),
         ...(Number.isFinite(attempt.folded) ? { folded: attempt.folded } : {}),
         ...(typeof attempt.error === 'string' && attempt.error !== '' ? { error: attempt.error } : {}),
+        ...(attempt.services && typeof attempt.services === 'object'
+          ? { services: Object.fromEntries(Object.entries(attempt.services).map(([k, v]) => [k, Boolean(v)])) }
+          : {}),
         at: new Date().toISOString(),
       },
     };
@@ -265,6 +268,36 @@ export function resolveLiveAgent(ctx, agent) {
   return live?.session ? live : null;
 }
 
+/**
+ * 取压缩 / 计量服务：**先看会话自己的上下文**，再退回插件根上下文。
+ *
+ * 为什么：`compaction` 的实现是「按上下文加载一个」（服务契约原文），在插件根上下文
+ * `ctx.get('compaction')` 可能取不到——2026-12-09 巡检心跳一直是
+ * `{"services":false}`，而 DSH 全局压缩事件自 11-24 起再没出现过，两者的共同解释
+ * 就是这条服务在根上下文不可见。Agent 带 `ctx`（agentPresets.serviceFor 的契约就是
+ * `{ ctx: Context }`），从那里取才是会话真正的可见范围。
+ * @returns {{agents:object|null, sessions:object|null, compaction:object|null, meter:object|null}}
+ */
+export function resolveServices(ctx, agent) {
+  const fromAgent = agent?.ctx && typeof agent.ctx === 'object' ? agent.ctx : null;
+  const pick = (name) => {
+    for (const scope of [fromAgent, ctx]) {
+      if (!scope) continue;
+      try {
+        const hit = typeof scope.get === 'function' ? scope.get(name) : scope[name];
+        if (hit) return hit;
+      } catch { /* 取不到就试下一个作用域 */ }
+    }
+    return null;
+  };
+  return {
+    agents: pick('agents'),
+    sessions: pick('sessions'),
+    compaction: pick('compaction'),
+    meter: pick('tokenMeter'),
+  };
+}
+
 function writeCompactionRecord(ws, task, entry) {
   try {
     const file = localStatePath(ws, RECORD_FILE);
@@ -330,11 +363,10 @@ export async function compactIdleSessions({
   ctx, registry, logger, now = Date.now(), attempts = new Map(), maxPerTick = MAX_PER_TICK,
 } = {}) {
   const agents = ctx?.get?.('agents');
-  const compaction = ctx?.get?.('compaction');
-  const meter = ctx?.get?.('tokenMeter');
+  const sessionsSvc = ctx?.get?.('sessions');
+  const rootCompaction = ctx?.get?.('compaction') ?? null;
+  const rootMeter = ctx?.get?.('tokenMeter') ?? null;
   if (!registry) return [];
-  // 服务缺失也留心跳：否则「压缩一次没跑」和「服务根本不存在」看不出区别。
-  const servicesOk = !!agents && !!compaction && !!meter;
   const done = [];
   for (const w of registry.list()) {
     if (done.length >= maxPerTick) break;
@@ -342,8 +374,24 @@ export async function compactIdleSessions({
     if (!ws || !fs.existsSync(path.join(harnessDir(ws), 'kit.json'))) continue;
     // 每轮对每个工作区留一条心跳：定时器是否在跑、看到几个绑定/在线/超预算会话。
     // 没有这行，「空闲压缩一次都没触发」和「定时器根本没注册」在磁盘上无法区分。
-    const tick = { bound: 0, owned: 0, checked: 0, over: 0, compacted: 0 };
-    if (!servicesOk) { recordCompactionTick(ws, { ...tick, services: false }); continue; }
+    const tick = {
+      bound: 0,
+      owned: 0,
+      checked: 0,
+      over: 0,
+      compacted: 0,
+      // 根级可见性 + 会话级命中数：compaction/tokenMeter 可能是「按上下文加载」，
+      // 根上下文取不到但会话上下文取得到（2026-12-09 心跳只有 services:false，
+      // 分不清是哪个服务、也看不出是作用域问题）。
+      services: {
+        agents: !!agents,
+        sessions: !!sessionsSvc,
+        compaction: !!rootCompaction,
+        meter: !!rootMeter,
+      },
+      agentServices: { compaction: 0, meter: 0 },
+    };
+    if (!agents) { recordCompactionTick(ws, tick); continue; }
     let kit = null;
     try { kit = readKit(ws); } catch { continue; }
     const settings = readContextSettings(ws);
@@ -372,10 +420,24 @@ export async function compactIdleSessions({
     }
     for (const [sessionId, owner] of owned) {
       if (done.length >= maxPerTick) break;
+      // 服务按会话取：每个 Agent 自己的 ctx 才是它真实的可见范围。
+      const svc = resolveServices(ctx, owner.agent);
+      if (svc.compaction) tick.agentServices.compaction += 1;
+      if (svc.meter) tick.agentServices.meter += 1;
       const key = `${ws}|${owner.task}|${sessionId}`;
       if (now - (attempts.get(key) ?? 0) < RETRY_COOLDOWN_MS) continue;
+      if (!svc.compaction || !svc.meter) {
+        attempts.set(key, now);
+        recordCompactionAttempt(ws, owner.task, {
+          kind: 'idle',
+          reason: 'service-missing',
+          services: { compaction: !!svc.compaction, meter: !!svc.meter },
+        });
+        continue;
+      }
+      const compaction = svc.compaction;
       let pressure = null;
-      try { pressure = meter.contextPressure(owner.agent.session); } catch { continue; }
+      try { pressure = svc.meter.contextPressure(owner.agent.session); } catch { continue; }
       const before = Number(pressure?.pressureTokens);
       if (!Number.isFinite(before)) continue;
       const budget = readContextBudget(kit, Number(pressure?.contextWindow), settings);
@@ -495,9 +557,14 @@ export async function compactAtTurnStart({ ctx, agent, logger, ws } = {}) {
     if (settings.turnStartCompact !== true) { note('disabled'); return null; }
     const kit = readKit(state.dir);
     if (!autoCompactEnabled(kit, settings)) { note('auto-off'); return null; }
-    const compaction = ctx?.get?.('compaction');
-    const meter = ctx?.get?.('tokenMeter');
-    if (!compaction || !meter) { note('service-missing'); return null; }
+    // 服务从会话自己的上下文取（compaction 按上下文加载），再退回插件根。
+    const svc = resolveServices(ctx, live ?? agent);
+    const compaction = svc.compaction;
+    const meter = svc.meter;
+    if (!compaction || !meter) {
+      note('service-missing', { services: { compaction: !!compaction, meter: !!meter } });
+      return null;
+    }
     let pressure = null;
     try { pressure = meter.contextPressure(session); } catch { note('pressure-error'); return null; }
     const before = Number(pressure?.pressureTokens);
