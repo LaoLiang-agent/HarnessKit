@@ -175,6 +175,7 @@ def load_entries(root: Path, normalize: bool = False):
         if encoding != "utf-8" and not normalize:
             problems.append(f"非 UTF-8 编码：entries/{path.name}（{encoding}）")
         fm, body = split_frontmatter(text)
+        has_frontmatter = bool(re.match(r"^---\s*\n.*?\n---", text, re.S))
         title = ""
         for line in body.splitlines():
             if line.startswith("# "):
@@ -207,6 +208,7 @@ def load_entries(root: Path, normalize: bool = False):
             "supersedes": (fm.get("supersedes") or "").strip(),
             "source_task": (fm.get("source_task") or "").strip(),
             "has_status": "status" in fm,
+            "has_frontmatter": has_frontmatter,
             "has_areas": bool(parse_list(fm.get("areas", ""))),
             "has_symptoms": bool(parse_list(fm.get("symptoms", ""))),
             "title": title or (fm.get("id") or path.stem),
@@ -806,6 +808,9 @@ def cmd_check(args):
     if len(pinned) > PINNED_MAX:
         warnings.append(f"pinned 条目 {len(pinned)} 条，超过建议上限 {PINNED_MAX}")
 
+    missing_frontmatter = [e for e in entries if not e["has_frontmatter"]]
+    if missing_frontmatter:
+        warnings.append(f"{len(missing_frontmatter)} 条缺 frontmatter（无法参与检索/排序），例：{missing_frontmatter[0]['file']}")
     missing_status = [e for e in entries if not e["has_status"]]
     missing_areas = [e for e in entries if not e["has_areas"]]
     missing_symptoms = [e for e in entries if not e["has_symptoms"]]
@@ -901,6 +906,7 @@ def collect_stats(root: Path):
         "views": views,
         "rules": {"exists": rules_exists, "chars": len(rules_text)},
         "contractGaps": {
+            "missingFrontmatter": len([e for e in entries if not e["has_frontmatter"]]),
             "missingStatus": len([e for e in entries if not e["has_status"]]),
             "missingAreas": len([e for e in entries if not e["has_areas"]]),
             "missingSymptoms": len([e for e in entries if not e["has_symptoms"]]),

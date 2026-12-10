@@ -749,6 +749,16 @@ section('memory hot/cold 索引与自动降温');
   fs.rmSync(path.join(memory, 'entries/2026-12-03_backend_binary.md'));
   py('sync');
   ok('删除坏文件后 check 恢复 PASS', py('check').includes('PASS'));
+  // 无 frontmatter 的裸笔记（手工丢进 entries/）：能解析但无法检索/排序 → check 只警告，不阻断归档
+  fake(ws, '.harness/memory/entries/2026-12-09_frontend_raw-note.md', '# 裸笔记：没有 frontmatter\n\n- 一段随手记\n');
+  py('sync');
+  const rawCheck = py('check');
+  const rawStats = JSON.parse(py('stats --json'));
+  ok('缺 frontmatter → check 警告且不 FAIL', rawCheck.includes('PASS') && rawCheck.includes('缺 frontmatter'));
+  ok('stats 统计缺 frontmatter 的条目', rawStats.contractGaps.missingFrontmatter === 1);
+  fs.rmSync(path.join(memory, 'entries/2026-12-09_frontend_raw-note.md'));
+  py('sync');
+  ok('移走裸笔记后契约缺口归零', JSON.parse(py('stats --json')).contractGaps.missingFrontmatter === 0);
 
   // hot 超限（归档时漏跑 cool）：报错必须给出降温命令，而不是只报数字
   for (let i = 0; i < 31; i += 1) {

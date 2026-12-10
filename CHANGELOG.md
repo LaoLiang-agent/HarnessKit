@@ -73,6 +73,23 @@ All notable changes to Harness Kit are documented here. The format follows
   「添加所选」高亮为主按钮并提示「已勾选 N 项，还没加入」；参考材料区区分「已加入 N 项」与空状态
   引导；收起浏览会先提示未加入的勾选，直接立项也会兜底带上，不再静默丢参考材料。
 
+### Changed
+
+- **记忆改分层：通用法则 + 按域视图 + 分域配额**（替换「全局 30 条 hot 榜单」）：`.harness/rules/engineering.md`
+  放跨模块必守的通用法则（每次必读、不参与排名），`memory/index.md` 变成路由表，分域视图在
+  `memory/views/<scope>.md`——任务只读相关域，PHM 这类模块专有记忆不再挤占全局槽位。hot 配额按使用密度
+  分配（backend 12 / frontend 8 / mobile 6 / tooling 10 / infra 8 / shared 5），新条目默认 cold，
+  排序分 = pinned > 使用次数 > 新鲜度 > confidence > 有 areas；`memory_index.py add` 强制校验 + 确定性查重
+  （symptom_key/symptoms/tags/areas/标题，疑似重复给合并建议或 `--supersedes`），`search` 在 hot+cold 上打分，
+  `touch --from-reads` 从读取记录批量保活。`/hk-init` 会物化 `memory/views` 骨架与 `rules/engineering.md`。
+
+### Added
+
+- **记忆指标（只收数字）**：归档快照新增 `memory` 段（注入字符 = 通用法则 + 路由表、引用条目数、本任务新增
+  条目、读数），面板任务洞察摘要显示「记忆注入 N 字符 · 引用 M 条」，`/hk-doctor` 增「记忆资产」行
+  （hot/配额、零使用率、超配额点名），`memory_index.py stats --json` 输出资产级指标并可选写入本机趋势
+  `.harness/local/memory-stats.jsonl`；读过的条目只记文件名到本机 `local/memory-reads.jsonl`，不进共享资产。
+
 ## [0.3.11] - 2026-12-09
 
 ### Fixed
