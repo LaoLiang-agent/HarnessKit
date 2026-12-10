@@ -6,6 +6,8 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.12] - 2026-12-10
+
 ### Fixed
 
 - **轮首压缩钩子其实从未注册过**：整段被 `ctx.inject(['compaction','tokenMeter'])` 门控，
@@ -81,7 +83,7 @@ All notable changes to Harness Kit are documented here. The format follows
   分配（backend 12 / frontend 8 / mobile 6 / tooling 10 / infra 8 / shared 5），新条目默认 cold，
   排序分 = pinned > 使用次数 > 新鲜度 > confidence > 有 areas；`memory_index.py add` 强制校验 + 确定性查重
   （symptom_key/symptoms/tags/areas/标题，疑似重复给合并建议或 `--supersedes`），`search` 在 hot+cold 上打分，
-  `touch --from-reads` 从读取记录批量保活。`/hk-init` 会物化 `memory/views` 骨架与 `rules/engineering.md`。
+  `touch --from-reads` 从读取记录批量保活。`/hk-init` 会物化 `memory/views` 骨架与 `rules/engineering.md`。 `memory/README.md` 增「升级须知」：≤0.3.11 的旧脚本只认平表索引，升级前必须先 `sync` 再归档，否则 `--finish` 会报 `entry missing from indexes`。
 
 ### Added
 
@@ -854,7 +856,8 @@ First public release.
 - Screenshots of the war-room panel, the new-workspace wizard and the task dialog, rendered from a
   sample workspace; declared in `screenshots.json` for marketplace storefronts.
 
-[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.11...HEAD
+[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.12...HEAD
+[0.3.12]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.12
 [0.3.11]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.11
 [0.3.10]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.10
 [0.3.9]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.9

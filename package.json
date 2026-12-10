@@ -1,6 +1,6 @@
 {
   "name": "dsh-harness-kit",
-  "version": "0.3.11",
+  "version": "0.3.12",
   "description": "Multi-agent engineering workflow for DeepSeek Harness: roles, flows, guards and workspace assets.",
   "private": false,
   "license": "MIT",
@@ -57,8 +57,9 @@
     "screenshots.json"
   ],
   "highlights": [
-    "归档收尾门禁失败时回显真实原因，不再吞错",
-    "收尾异常统一落成可重试记录，面板可继续重跑"
+    "记忆改分域视图：模块专有经验不再挤占全局",
+    "新条目默认冷记忆，读过自动升热并可查重",
+    "任务快照新增记忆指标：注入成本与引用"
   ],
   "dsh": {
     "bundle": {

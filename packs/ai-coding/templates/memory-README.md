@@ -6,6 +6,18 @@
 > - `memory/index.md`：**路由表**（通用法则 + 按域入口 + 最近新增），`memory/views/<scope>.md`：**分域视图**（只读与任务相关的域）。
 > - `memory/cold.md`：cold 全量表，默认不读，用 `search` 按需查。
 
+## 升级须知（0.3.12+ 分层记忆）
+
+> 本仓库记忆从 0.3.12 起是**分层格式**：`index.md` 是路由表，hot 条目只在 `views/<scope>.md`。
+> **旧版插件（≤0.3.11）**的 `memory_index.py check` 只认 `index.md` / `cold.md` 里的条目表，
+> 拉到本仓库后 `/hk-archive <任务> --finish` 会报 `entry missing from indexes` 并卡住。
+
+- **升级后**：跑一次 `/hk-init`（或 `/hk-doctor --fix`）刷新 `.harness/scripts/`，再执行
+  `python3 .harness/scripts/memory_index.py sync`；之后正常用 `search` / `add` / `touch`。
+- **升级前必须归档**：先用**旧脚本**手动 `python3 .harness/scripts/memory_index.py sync`
+  把 `index.md` 临时改回平表，再 `--finish`；升级后再 `sync` 一次恢复分层（旧索引会被覆盖，不丢条目）。
+- 旧版不读 `views/` 与 `rules/engineering.md`，知识仍在 `entries/`，**不会丢数据**，只是看不到。
+
 ## 命名与字段
 
 | 字段 | 格式 | 示例 | 约束 |
