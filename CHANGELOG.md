@@ -6,6 +6,17 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **压缩服务被 `isolate` 隔离在预设作用域，根上下文永远取不到**：DSH 的 standard 预设把
+  `compaction-basic` / `command-compact` / `tool-result-pruner` 放在
+  `isolate: { compaction: true, toolResultPruner: true }` 的组里
+  （`dsh-web-app/presets/standard.patch.yml`），隔离后的实例只对预设内的消费者可见——插件根
+  `ctx.get('compaction')` 恒为 undefined，所以设置页显示「已启用」而 HK 一直记 `service-missing`。
+  `resolveServices` 现在优先走 `agentPresets.serviceFor(agent, name)`（专为隔离服务准备的解析入口），
+  再退回 `agent.ctx`、插件根；记录里新增 `serviceSource`（preset/agent/root）说明这次从哪一级拿到，
+  `/hk-doctor` 的 service-missing 行会写「已试作用域」。
+
 ## [0.3.12] - 2026-12-10
 
 ### Fixed

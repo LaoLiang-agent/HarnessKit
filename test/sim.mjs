@@ -4470,6 +4470,60 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
       const none = resolveServices(bareRoot, {});
       ok('resolveServices 两个作用域都没有时返回全 null',
         none.compaction === null && none.meter === null && none.agents === null);
+
+      // DSH standard 预设把 compaction 放在 isolate 组里：根上下文和 agent.ctx 都看不到，
+      // 只有 agentPresets.serviceFor(agent, 'compaction') 能拿到。实测依据见
+      // dsh-web-app/presets/standard.patch.yml 的 isolate: { compaction: true }。
+      {
+        const presetCompaction = { compactRegion: async () => ({ shadowedTokenCount: 66_000 }) };
+        const scopedRoot = {
+          get: (k) => ({
+            agents: { get: () => ({ session: { id: 's-live' }, ctx: { get: () => undefined } }) },
+            agentPresets: { serviceFor: (a, name) => (name === 'compaction' ? presetCompaction : undefined) },
+            tokenMeter: { contextPressure: () => ({ pressureTokens: 260_000, contextWindow: 1_048_576 }) },
+          })[k],
+        };
+        const agentWithCtx = { session: { id: 's-live', header: { cwd: ws } }, ctx: { get: () => undefined } };
+        const viaPreset = resolveServices(scopedRoot, agentWithCtx);
+        ok('预设作用域的 compaction 经 serviceFor 取到，并记下来源',
+          viaPreset.compaction === presetCompaction && viaPreset.source.compaction === 'preset');
+        const res2 = await compactAtTurnStart({
+          ctx: scopedRoot,
+          agent: {
+            session: {
+              id: 's-live', header: { cwd: ws }, surface: { nodes: [1, 2, 3, 4, 5, 6] },
+              ownEvents: () => [{ type: 'turn/start', seq: 5 }],
+            },
+            ctx: { get: () => undefined },
+          },
+          ws,
+        });
+        ok('只有预设作用域有 compaction 时也能压缩',
+          res2?.shadowedTokenCount === 66_000
+          && readCompactionRecord(ws, 't-ctx')?.lastAttempt?.reason === 'compacted');
+      }
+      {
+        // 服务全缺时记录带「试过哪些作用域」，便于下次定位
+        const onlyMeter = {
+          get: (k) => ({
+            agentPresets: { serviceFor: () => undefined },
+            tokenMeter: { contextPressure: () => ({ pressureTokens: 260_000, contextWindow: 1_048_576 }) },
+          })[k],
+        };
+        await compactAtTurnStart({
+          ctx: onlyMeter,
+          agent: {
+            session: {
+              id: 's-live', header: { cwd: ws }, surface: { nodes: [1, 2, 3, 4, 5, 6] },
+              ownEvents: () => [{ type: 'turn/start', seq: 5 }],
+            },
+          },
+          ws,
+        });
+        const rec = readCompactionRecord(ws, 't-ctx')?.lastAttempt;
+        ok('service-missing 记录试过的作用域',
+          rec?.reason === 'service-missing' && rec?.serviceSource?.meter === 'root');
+      }
       ok('根上下文取不到、会话上下文取得到 → 走会话服务',
         !!svc.compaction && !!svc.meter);
       const res = await compactAtTurnStart({

@@ -1820,7 +1820,11 @@ async function hkDoctor({ agent, rawInput, ctx }) {
           const miss = svc && typeof svc === 'object'
             ? Object.entries(svc).filter(([, v]) => !v).map(([k]) => k)
             : [];
-          return `⚠️ ${miss.length ? miss.join(' / ') : 'compaction / tokenMeter'} 服务在会话上下文里不可用`;
+          const tried = a.serviceSource && typeof a.serviceSource === 'object'
+            ? Object.values(a.serviceSource).filter((v) => typeof v === 'string')
+            : [];
+          const where = tried.length ? `（已试作用域：${[...new Set(tried)].join(' / ')}）` : '';
+          return `⚠️ ${miss.length ? miss.join(' / ') : 'compaction / tokenMeter'} 服务在会话上下文里不可用${where}`;
         }
         default: return '⚠️ 压缩出错（看宿主日志）';
       }
@@ -1843,7 +1847,9 @@ async function hkDoctor({ agent, rawInput, ctx }) {
         const flag = (v) => (v ? '✅' : '❌');
         const ag = tick.agentServices ?? {};
         // 根级看不到但会话级能看到 → 这是「按上下文加载」的正常形态，单独标出来
-        const scoped = (n, root) => (root || !n ? '' : `（会话级 ${n}）`);
+        const scoped = (n, root) => (root || !n
+          ? ''
+          : `（${ag.presetCompaction ? `预设作用域 ${ag.presetCompaction}` : `会话级 ${n}`}）`);
         return `；服务 agents${flag(svc.agents)} sessions${flag(svc.sessions)} compaction${flag(svc.compaction)}${scoped(ag.compaction, svc.compaction)} meter${flag(svc.meter)}${scoped(ag.meter, svc.meter)}`;
       })();
       return `；30s 巡检：${ageMin === null ? '刚跑过' : `${ageMin} 分钟前`}（${head}${svcText}）`;

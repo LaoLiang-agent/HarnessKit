@@ -140,6 +140,9 @@ export function recordCompactionAttempt(ws, task, attempt) {
         ...(attempt.services && typeof attempt.services === 'object'
           ? { services: Object.fromEntries(Object.entries(attempt.services).map(([k, v]) => [k, Boolean(v)])) }
           : {}),
+        ...(attempt.serviceSource && typeof attempt.serviceSource === 'object'
+          ? { serviceSource: Object.fromEntries(Object.entries(attempt.serviceSource).filter(([, v]) => typeof v === 'string')) }
+          : {}),
         at: new Date().toISOString(),
       },
     };
@@ -280,21 +283,42 @@ export function resolveLiveAgent(ctx, agent) {
  */
 export function resolveServices(ctx, agent) {
   const fromAgent = agent?.ctx && typeof agent.ctx === 'object' ? agent.ctx : null;
+  // 预设作用域优先：DSH 的 standard 预设把 compaction / toolResultPruner 放在
+  // `isolate: { compaction: true }` 的组里（见 dsh-web-app/presets/standard.patch.yml），
+  // 隔离后的实例只有预设内的消费者可见——根插件 `ctx.get('compaction')` 永远是 undefined。
+  // agentPresets.serviceFor 就是为这种隔离服务准备的解析入口。
+  const presets = (() => {
+    try { return ctx?.get?.('agentPresets') ?? null; } catch { return null; }
+  })();
+  const viaPreset = (name) => {
+    if (!fromAgent || typeof presets?.serviceFor !== 'function') return null;
+    try { return presets.serviceFor(agent, name) ?? null; } catch { return null; }
+  };
   const pick = (name) => {
-    for (const scope of [fromAgent, ctx]) {
-      if (!scope) continue;
+    for (const [scope, label] of [[fromAgent, 'agent'], [ctx, 'root']]) {
+      if (!scope || typeof scope !== 'object') continue;
       try {
         const hit = typeof scope.get === 'function' ? scope.get(name) : scope[name];
-        if (hit) return hit;
+        if (hit) return { value: hit, source: label };
       } catch { /* 取不到就试下一个作用域 */ }
     }
-    return null;
+    return { value: null, source: null };
   };
+  const scoped = (name) => {
+    const fromPreset = viaPreset(name);
+    return fromPreset ? { value: fromPreset, source: 'preset' } : pick(name);
+  };
+  const agents = pick('agents');
+  const sessions = pick('sessions');
+  const compaction = scoped('compaction');
+  const meter = scoped('tokenMeter');
   return {
-    agents: pick('agents'),
-    sessions: pick('sessions'),
-    compaction: pick('compaction'),
-    meter: pick('tokenMeter'),
+    agents: agents.value,
+    sessions: sessions.value,
+    compaction: compaction.value,
+    meter: meter.value,
+    // 服务是从哪一级拿到的（preset / agent / root）；诊断用，不含路径与内容
+    source: { compaction: compaction.source, meter: meter.source },
   };
 }
 
@@ -389,7 +413,7 @@ export async function compactIdleSessions({
         compaction: !!rootCompaction,
         meter: !!rootMeter,
       },
-      agentServices: { compaction: 0, meter: 0 },
+      agentServices: { compaction: 0, meter: 0, presetCompaction: 0 },
     };
     if (!agents) { recordCompactionTick(ws, tick); continue; }
     let kit = null;
@@ -424,6 +448,7 @@ export async function compactIdleSessions({
       const svc = resolveServices(ctx, owner.agent);
       if (svc.compaction) tick.agentServices.compaction += 1;
       if (svc.meter) tick.agentServices.meter += 1;
+      if (svc.compaction && svc.source?.compaction === 'preset') tick.agentServices.presetCompaction += 1;
       const key = `${ws}|${owner.task}|${sessionId}`;
       if (now - (attempts.get(key) ?? 0) < RETRY_COOLDOWN_MS) continue;
       if (!svc.compaction || !svc.meter) {
@@ -432,6 +457,7 @@ export async function compactIdleSessions({
           kind: 'idle',
           reason: 'service-missing',
           services: { compaction: !!svc.compaction, meter: !!svc.meter },
+          serviceSource: svc.source,
         });
         continue;
       }
@@ -562,7 +588,10 @@ export async function compactAtTurnStart({ ctx, agent, logger, ws } = {}) {
     const compaction = svc.compaction;
     const meter = svc.meter;
     if (!compaction || !meter) {
-      note('service-missing', { services: { compaction: !!compaction, meter: !!meter } });
+      note('service-missing', {
+        services: { compaction: !!compaction, meter: !!meter },
+        serviceSource: svc.source,
+      });
       return null;
     }
     let pressure = null;
