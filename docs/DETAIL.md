@@ -90,6 +90,8 @@ Windows 上如果装了 ipguard / wintsd 一类的**终端透明加密**客户�
 
 处置：**把工作区目录（或 `git.exe`、`node.exe`）加入加密客户端的白名单/排除目录**，这是唯一根治办法。插件侧另有三层兜底：`/hk-doctor` 的「透明加密」行会扫描 `.harness` 里以 `%TSD-Header-###%` 开头的共享文件并点名，「看板完整性」行会报密文 / NUL / 相对 HEAD 丢行；`/hk-sync` 在提交前拒绝这类看板（确需删行加 `--allow-board-loss`），归档的资产提交同样不提交坏看板；写入侧（`/hk-fix`、`/hk-new`、`/hk-propose`、`/hk-archive`）读到坏看板时**拒绝覆盖**并把原因回显在命令结果里，空文件/无表头分片会按 7 列模板重建。恢复：`git -C .harness show HEAD:<路径> > <路径>`，或从最近一次正常提交取回；被截断的提交也能从父提交取回原文（`git -C .harness show <坏提交>^:<路径>`）。
 
+验证（Windows 没有 `head`，用下面任一条）：PowerShell `git -C .harness show HEAD:tasks/<成员>/board.md | Select-Object -First 1`；cmd `git -C .harness show HEAD:tasks/<成员>/board.md | more`；只找特征 `git -C .harness show HEAD:tasks/<成员>/board.md | findstr /B /C:"%TSD-Header"`（有输出=密文）。正常输出首行是 `# 任务看板`（cmd 代码页下中文可能显示为乱码，不影响判断）。插件更新后 `/hk-doctor` 的「透明加密」行会自动做这件事，不必记命令。
+
 ## 要求
 
 - DeepSeek Harness 0.2.x，带 Web 客户端
