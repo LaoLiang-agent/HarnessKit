@@ -552,6 +552,8 @@ harness-kit/
 
 **2026-11-13 继续推进定向化（修复「点继续推进打开无工作区窗口」）**：「继续推进」「归档」按钮此前走 legacy `run()`——不带 sessionId，host 路由用「最近注册的活动会话」启发式挑目标，sessions.json 里的任务绑定完全不参与；跳转发用 `uiWorkspace.openSession()` 只切当前窗口的选中会话、不切窗口的工作区上下文，面板窗口不在任务工作区时便呈现「没有工作区的窗口」。实测 iot-harness 工作区同时挂着 4 个活会话（含一个 14:37 被旧 openFallback/openWorkspace 路径造出的空会话），启发式随时可能挑错。修复：新增 `runTask(t)`——`hasLiveSession(t)` 为真时 `POST /harness-kit/command` 携带绑定 `sessionId` 定向注入（复用路由既有 300ms×≤15s 就绪轮询），成功后 `openSession(t.sessionId)` 直达绑定会话，**命令目标=跳转目标=绑定会话**；无存活绑定时回落 legacy `run()`（用户既有裁决保留）。绑定存在但 agent 不在线时 host 返回「目标会话尚未就绪」如实报错，不再悄悄劫持别的会话。纯 client.js 改动，Cmd+R 生效。
 
+**2026-12-11 看板被透明加密写坏（8 行 → 1 行）**：`tasks/liangjingjie/board.md` 在 Windows 机器的 `hk-sync` 里从 4576 字节被提交成 80 字节单行，6 条 DONE 历史从全队看板消失。根因不在看板逻辑：该机器装了企业透明加密（文件头 `%TSD-Header-###%`），git/node 不在受信进程里，读盘拿到密文或半写入内容（12-04 已实测把整批文件当密文提交、18 秒后又变回明文；12-09/12-10 的看板是「明文 + 2078 个 NUL」的补零形态；git 因此把该文件当 binary）。08:55 归档 `apps-component-phm-device` 时 `updateBoard` 读到 0 字节文件，走「新行」分支只追加一行、没有表头；08:56 `/hk-sync` 的 `git add -A` 把结果提交推送，10:22 归档 alarm-2 又往这个裸行文件里追加一行。修复三层：① 环境——工作区（或 `git.exe`/`node.exe`）加入加密客户端白名单/排除目录；② 写入侧——`updateBoard` 拒绝写密文/NUL 看板（错误回显到命令结果），空文件按模板重建、无表头分片先补表头；③ 同步侧——`syncAssets` 在 `git add` 前用 `kernel/board-guard.js` 校验加密/NUL/相对 HEAD 丢行，命中即拒绝提交（`--allow-board-loss` 显式放行），`commitArchiveAssets` 同样不提交坏看板；`/hk-doctor` 增加「看板完整性」「透明加密」两行。丢失的 6 行已从 `b72e582^` 明文段恢复（资产提交 `04d6a2f`）。
+
 ---
 
 ## 附录 A：可行性核验记录（2026-11-09，DSH 0.2.1-rc.5）

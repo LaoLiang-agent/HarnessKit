@@ -31,6 +31,7 @@ import { readDupStats, mergeReadDup, formatReadDup } from './readwatch.js';
 import { readMemoryStats } from './memory-stats.js';
 import { GATE_VALUES, VERDICT_GATES, verdictFile, writeVerdict, writeLocalAudit, resolveVerdict, lastVerdict, gateValue } from './verdicts.js';
 import { splitBoardRow } from './board.js';
+import { isEncryptedText, hasNulBytes, hasAnyHeaderLine, ensureBoardHeader, boardProblems, scanEncryptedAssets } from './board-guard.js';
 import { legacyApproval1, legacyProposalApproved, qualityGateState } from './gates.js';
 
 const ok = (text) => ({ kind: 'success', text });
@@ -295,13 +296,29 @@ function buildWorkerContext(ws, kit, flow, phase) {
 export function updateBoard(ws, task, status, opts = {}) {
   const board = writeBoardTarget(ws);
   fs.mkdirSync(path.dirname(board), { recursive: true });
-  if (!fs.existsSync(board)) {
-    fs.writeFileSync(board, boardTemplate(), 'utf8');
+  let text = '';
+  if (fs.existsSync(board)) {
+    try {
+      text = fs.readFileSync(board, 'utf8');
+    } catch (cause) {
+      return { ok: false, error: `读不出来（${String(cause?.message ?? cause).split('\n')[0]}）` };
+    }
   }
+  // 写坏的看板不能再当「新看板」追加：加密密文/二进制说明读到的是坏内容，
+  // 追加会覆盖历史（2026-12-11 事故：8 行被写成 1 行）。
+  if (isEncryptedText(text) || hasNulBytes(text)) {
+    return {
+      ok: false,
+      error: `看板内容疑似被透明加密或二进制污染（%TSD-Header / NUL 字节），已拒绝写入以免覆盖历史；`
+        + `先按 /hk-doctor 提示恢复：\`git -C .harness show HEAD:${path.relative(harnessDir(ws), board).split(path.sep).join('/')} > ${path.relative(harnessDir(ws), board).split(path.sep).join('/')}\``,
+    };
+  }
+  const repairedHeader = text.trim() !== '' && !hasAnyHeaderLine(text);
+  if (text.trim() === '') text = boardTemplate();
+  else if (repairedHeader) text = ensureBoardHeader(text); // 半截分片：先补 7 列表头，不让它继续裸奔
   const d = new Date();
   const p2 = (n) => String(n).padStart(2, '0');
   const date = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
-  const text = fs.readFileSync(board, 'utf8');
   const rowRe = new RegExp(`^\\| ${task} \\|.*$`, 'm');
   if (rowRe.test(text)) {
     const updated = text.replace(rowRe, (line) => {
@@ -316,7 +333,7 @@ export function updateBoard(ws, task, status, opts = {}) {
     // 新行：fix 直通三态可直接定档并写初始链（全 … 待做），其余 profile — 待 propose 定档。
     // 必须插到表格末尾（最后一个表格行之后）而非盲 appendFileSync——文件尾部有
     // 「续接提示编写规范」引用块，盲追加会把行落到表格外（2026-11-13 cluster-monitor 踩中）。
-    const newRow = `| ${task} | ${status} | ${opts.profile ?? '—'} | ${opts.apply ?? '—'} | — | ${date} | — |`;
+    const newRow = `| ${task} | ${status} | ${opts.profile ?? '—'} | ${opts.apply ?? '—'} | — | ${date} | ${opts.hint !== undefined ? opts.hint : '—'} |`;
     const lines = text.split('\n');
     let lastRow = -1;
     for (let i = 0; i < lines.length; i++) if (/^\s*\|/.test(lines[i])) lastRow = i;
@@ -327,6 +344,12 @@ export function updateBoard(ws, task, status, opts = {}) {
       fs.appendFileSync(board, `${newRow}\n`, 'utf8');
     }
   }
+  return { ok: true, repairedHeader };
+}
+
+/** updateBoard 被守卫拒绝时，把原因贴到命令结果里（不能静默丢行）。 */
+function boardWriteNote(result) {
+  return result && result.ok === false ? `\n- ⚠️ 看板未写入：${result.error}` : '';
 }
 
 /** Infer the task name when omitted: exactly one active task wins. */
@@ -551,7 +574,7 @@ async function hkFix({ agent, rawInput }) {
   // fix 直通三态定档：--full → fix-full；--light → fix-light（CR/TE 直接标 —）；未声明 → fix（直通·裁决未定，质量门裁决后 PM 改写）
   const fixProfile = flags.full ? 'fix-full' : flags.light ? 'fix-light' : 'fix';
   const initChain = flags.light ? 'R1：质量门▶ Dev… CR— TE— 验证…' : 'R1：质量门▶ Dev… CR… TE… 验证…';
-  updateBoard(ws, task, 'PENDING', { profile: fixProfile, apply: initChain });
+  const boardNote = boardWriteNote(updateBoard(ws, task, 'PENDING', { profile: fixProfile, apply: initChain }));
   clearAdvanceMarks(ws, task);
   bindCurrentSession(ws, task, agent);
   await claimCurrentUser(ws, task);
@@ -559,7 +582,7 @@ async function hkFix({ agent, rawInput }) {
   const materialNote = materials.indexRel
     ? `\n- 参考材料已拷入：\`inputs/\`（${materials.files.length} 个文件${materials.imageCount ? `，其中图片 ${materials.imageCount} 张` : ''}），索引见 \`inputs/INDEX.md\``
     : '';
-  return ok(`fix 任务 **${task}** 已启动：\n- 活目录 \`.harness/deliverables/${task}/bugfix.md\` 已生成${autoNamed ? '\n- 任务名由描述自动生成；如需更名请现在告诉我' : ''}${materialNote}\n- 看板已登记（PENDING，profile=${fixProfile}）\n- 执行剧本已提交给 PM（本会话），从「分支准备」阶段开始${wtSummary}${preVerdict ? `\n- 质量门已预声明：${preVerdict}（已写门禁记录；要改裁用 \`/hk approve quality-gate --task ${task} --light|--full\`）` : '\n- 质量门将由 PM 评估后交你裁决（裁决后运行 `/hk approve quality-gate --task <任务> --light|--full`，并把看板 profile 改写为 fix-full / fix-light）'}${packNote ? `\n- ${packNote}` : ''}`);
+  return ok(`fix 任务 **${task}** 已启动：\n- 活目录 \`.harness/deliverables/${task}/bugfix.md\` 已生成${autoNamed ? '\n- 任务名由描述自动生成；如需更名请现在告诉我' : ''}${materialNote}\n- 看板已登记（PENDING，profile=${fixProfile}）\n- 执行剧本已提交给 PM（本会话），从「分支准备」阶段开始${wtSummary}${preVerdict ? `\n- 质量门已预声明：${preVerdict}（已写门禁记录；要改裁用 \`/hk approve quality-gate --task ${task} --light|--full\`）` : '\n- 质量门将由 PM 评估后交你裁决（裁决后运行 `/hk approve quality-gate --task <任务> --light|--full`，并把看板 profile 改写为 fix-full / fix-light）'}${packNote ? `\n- ${packNote}` : ''}${boardNote}`);
 }
 
 // ------------------------------------------------------------------ /hk-new
@@ -656,7 +679,7 @@ async function hkNew({ agent, rawInput }) {
       baseNote = `\n- ${parts.join('\n- ')}`;
     }
   }
-  updateBoard(ws, task, 'PENDING');
+  const boardNote = boardWriteNote(updateBoard(ws, task, 'PENDING'));
   bindCurrentSession(ws, task, agent);
   await claimCurrentUser(ws, task);
 
@@ -688,7 +711,7 @@ async function hkNew({ agent, rawInput }) {
 
   steer(agent, prompt);
   return ok(
-    `新任务 **${task}** 已创建：\n- 提案草稿 \`.harness/deliverables/${task}/proposal.md\` 已生成（状态 draft）${autoNamed ? '\n- 任务名由描述自动生成；如需更名请现在告诉我' : ''}${materials.indexRel ? `\n- 参考材料已拷入：\`inputs/\`（${materials.files.length} 个文件${materials.imageCount ? `，其中图片 ${materials.imageCount} 张` : ''}），索引见 \`inputs/INDEX.md\`` : ''}\n- 看板已登记（PENDING）${baseNote}\n- Bootstrap 剧本已提交 PM：解读输入 → 起草 → Profile 判定 → ⛔模糊点反问 → ⛔定稿（\`/hk approve proposal\`）→ 交接${packNote ? `\n- ${packNote}` : ''}\n\n红线生效：定稿+审批 1 前，源码区（${protectedSourcePaths(kit).join('、')}）禁写。`,
+    `新任务 **${task}** 已创建：\n- 提案草稿 \`.harness/deliverables/${task}/proposal.md\` 已生成（状态 draft）${autoNamed ? '\n- 任务名由描述自动生成；如需更名请现在告诉我' : ''}${materials.indexRel ? `\n- 参考材料已拷入：\`inputs/\`（${materials.files.length} 个文件${materials.imageCount ? `，其中图片 ${materials.imageCount} 张` : ''}），索引见 \`inputs/INDEX.md\`` : ''}\n- 看板已登记（PENDING）${baseNote}\n- Bootstrap 剧本已提交 PM：解读输入 → 起草 → Profile 判定 → ⛔模糊点反问 → ⛔定稿（\`/hk approve proposal\`）→ 交接${packNote ? `\n- ${packNote}` : ''}\n\n红线生效：定稿+审批 1 前，源码区（${protectedSourcePaths(kit).join('、')}）禁写。${boardNote}`,
   );
 }
 
@@ -739,7 +762,7 @@ async function hkPropose({ agent, rawInput }) {
     dispatchSection: dispatchSection(kit, wctx.modelRows, wctx.localModels),
   });
 
-  updateBoard(ws, task, 'IN_PROGRESS');
+  const boardNote = boardWriteNote(updateBoard(ws, task, 'IN_PROGRESS'));
   bindCurrentSession(ws, task, agent);
   // M4b 自动认领：追加式 claims.json（sync 白名单，随 /hk-sync 全队可见）
   let claimHint = '';
@@ -751,7 +774,7 @@ async function hkPropose({ agent, rawInput }) {
     : '';
   const basisWarn = (mirrors.notes ?? []).slice(0, 4).map((n) => `\n- ⚠️ ${n}`).join('');
   steer(agent, prompt);
-  return ok(`propose 阶段已启动（任务 **${task}**，profile=${profile}）：${basisLine}${basisWarn}\n- 执行剧本已提交 PM：${flowWorkers(loaded.flow, 'propose').map((w) => w.role).join(' → ') || 'PM 自行执行'} → ⛔审批 1\n- 审批 1 通过后 PM 运行 \`/hk approve approval-1 --task ${task}\`（写入 proposal.md 并解锁红线），随后自动续接引擎会接力执行 \`/hk-apply ${task}\`（无需人再手动运行）${claimHint}`);
+  return ok(`propose 阶段已启动（任务 **${task}**，profile=${profile}）：${basisLine}${basisWarn}\n- 执行剧本已提交 PM：${flowWorkers(loaded.flow, 'propose').map((w) => w.role).join(' → ') || 'PM 自行执行'} → ⛔审批 1\n- 审批 1 通过后 PM 运行 \`/hk approve approval-1 --task ${task}\`（写入 proposal.md 并解锁红线），随后自动续接引擎会接力执行 \`/hk-apply ${task}\`（无需人再手动运行）${claimHint}${boardNote}`);
 }
 
 // ---------------------------------------------------------------- /hk-apply
@@ -1164,7 +1187,7 @@ async function hkArchive({ agent, rawInput, ctx }) {
 
   // clear the active dir
   fs.rmSync(taskDir, { recursive: true, force: true });
-  updateBoard(ws, task, 'DONE', { hint: `已归档 ${tag}` });
+  const boardNote = boardWriteNote(updateBoard(ws, task, 'DONE', { hint: `已归档 ${tag}` }));
   clearAdvanceMarks(ws, task);
   clearTaskArchiveConflict(ws, task);
   clearDecision(ws, task);
@@ -1252,7 +1275,7 @@ async function hkArchive({ agent, rawInput, ctx }) {
     : fs.existsSync(path.join(harnessDir(ws), '.git'))
       ? `收尾：PM 合并完 Spec/Memory 会留信号，自动续接引擎随即运行 \`/hk-archive ${task} --finish\`（不再需要 \`/hk-sync\` 和 \`--finalize\`）`
       : `收尾：PM 合并完 Spec/Memory 会留信号，自动续接引擎随即运行 \`/hk-archive ${task} --finish\`（embedded/本地布局不推资产，只解绑工作树与跑门禁）`;
-  return ok(`任务 **${task}** 已归档为 ${tag}：\n- 追加归档：${appended.map((f) => `\`_archive/${task}/${f}\``).join('、') || '（无）'}\n- 轮次摘要追加到 \`_archive/${task}/rounds.md\`\n- 活目录已清空${commitNote ? `\n- ${commitNote}` : ''}${archiveNote ? `\n- ${archiveNote}` : ''}${metricsNote}${gateNote}${sessionNote ? `\n- ${sessionNote}` : ''}\n\n${mergeNote}${syncHint}。`);
+  return ok(`任务 **${task}** 已归档为 ${tag}：\n- 追加归档：${appended.map((f) => `\`_archive/${task}/${f}\``).join('、') || '（无）'}\n- 轮次摘要追加到 \`_archive/${task}/rounds.md\`\n- 活目录已清空${commitNote ? `\n- ${commitNote}` : ''}${archiveNote ? `\n- ${archiveNote}` : ''}${metricsNote}${gateNote}${sessionNote ? `\n- ${sessionNote}` : ''}\n\n${mergeNote}${syncHint}。${boardNote}`);
 }
 
 // ---------------------------------------------------------------- /hk-te
@@ -1419,6 +1442,15 @@ async function commitArchiveAssets(ws, task, tag) {
   ];
   const st = await runGit(['status', '--porcelain', '--', ...paths], { cwd: hd, timeoutMs: 30_000 });
   if (st.code !== 0 || !st.stdout.trim()) return null;
+  // 看板内容被写坏（加密/二进制/丢行）时不提交看板：本地仍可继续，但别把坏内容落进历史。
+  const boardAbs = path.join(hd, boardRel);
+  if (fs.existsSync(boardAbs)) {
+    const headText = await runGit(['show', `HEAD:${boardRel}`], { cwd: hd, timeoutMs: 15_000 });
+    const issues = boardProblems(fs.readFileSync(boardAbs, 'utf8'), { headText: headText.code === 0 ? headText.stdout : null });
+    if (issues.length > 0) {
+      return { error: `看板完整性校验未通过（${issues.join('；')}），本次未提交看板；按 /hk-doctor 提示恢复后重跑 /hk-sync` };
+    }
+  }
   const add = await runGit(['add', '-A', '--', ...paths], { cwd: hd, timeoutMs: 30_000 });
   if (add.code !== 0) return { error: `暂存失败：${(add.stderr || '').trim().split('\n')[0]}` };
   const message = `archive(${task}): ${tag} 归档文档与看板`;
@@ -1516,7 +1548,12 @@ async function hkSync({ agent, rawInput }) {
   }
   const { flags } = parseArgs(rawInput ?? '');
   await reconcileArchivedQuiet(ws, kit);
-  const r = await syncAssets(ws, kit, { allowDeletions: flags['allow-deletions'] === true, allowWindowsPaths: flags['allow-windows-paths'] === true, notes: recoveredNotes });
+  const r = await syncAssets(ws, kit, {
+    allowDeletions: flags['allow-deletions'] === true,
+    allowWindowsPaths: flags['allow-windows-paths'] === true,
+    allowBoardLoss: flags['allow-board-loss'] === true,
+    notes: recoveredNotes,
+  });
   if (r.kind === 'success') {
     for (const [task, d] of Object.entries(readDecisions(ws))) {
       if (d?.code === 'asset-sync-failed') clearDecision(ws, task);
@@ -1959,6 +1996,30 @@ async function hkDoctor({ agent, rawInput, ctx }) {
     if (fs.existsSync(ub)) {
       const chk = await runPython([ub, '--check'], { cwd: ws, timeoutMs: 15_000 });
       lines.push(`- 看板体检：${chk.code === 0 ? '✅ 全行合规' : `❌ 列格式违规 → python3 .harness/scripts/update_board.py --repair --write 修复\n${(chk.stdout || '').trim().split('\n').map((l) => `  ${l}`).join('\n')}`}`);
+    }
+    // 内容本身被写坏（透明加密/二进制/比 HEAD 少行）→ 恢复命令在这条里给全。
+    // 表头单独由上面的「看板契约」报，这里不重复。
+    const hdBoard = harnessDir(ws);
+    const corrupt = [];
+    for (const f of boardFiles) {
+      const rel = path.relative(hdBoard, f).split(path.sep).join('/');
+      let text = '';
+      try { text = fs.readFileSync(f, 'utf8'); } catch { corrupt.push(`${rel}：读不出来`); continue; }
+      const head = await runGit(['show', `HEAD:${rel}`], { cwd: hdBoard, timeoutMs: 15_000 });
+      const issues = boardProblems(text, { headText: head.code === 0 ? head.stdout : null, headerCheck: false });
+      if (issues.length > 0) corrupt.push(`${rel}：${issues.join('；')}`);
+    }
+    lines.push(corrupt.length === 0
+      ? '- 看板完整性：✅ 无密文/二进制/丢行'
+      : `- 看板完整性：❌ ${corrupt.length} 个看板内容不可信\n${corrupt.map((c) => `  - ${c}`).join('\n')}`
+        + '\n  → 恢复：`git -C .harness show HEAD:<路径> > <路径>`（或从正常提交取回）；`/hk-sync` 也会拒绝提交这类看板');
+    // 企业透明加密（%TSD-Header-###%）：非受信进程（git / node）读到密文 → 提交的就是密文
+    {
+      const enc = scanEncryptedAssets(ws);
+      lines.push(enc.count === 0
+        ? '- 透明加密：✅ 未发现 `%TSD-Header-###%` 封装文件'
+        : `- 透明加密：❌ 共享资产里有 ${enc.count}${enc.truncated ? '+' : ''} 个文件是密文（如 ${enc.sample.map((x) => `\`${x}\``).join('、')}）`
+          + ' → 把这些文件所在工作区（或 `git.exe`、`node.exe`）加入企业加密客户端白名单/排除目录，否则 git 提交的是密文、看板可能被截断');
     }
     // 重复归属：同一任务出现在多个看板分片（认领迁移残留/手工复制），需人工删除多余行。
     const seen = new Map();

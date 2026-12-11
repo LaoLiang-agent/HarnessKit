@@ -84,6 +84,12 @@ fix 直通的质量门裁决同样走 `/hk approve quality-gate --task <任务> 
 
 `.harness/local/` 存放会话绑定、worktree 台账、决策点、TE 租约、本机配置确认和 Worker 模型本机覆盖（`models.json`）等本机状态，整体被 `.gitignore` 排除；旧 `tasks/*.json` 会在首次读取或 `/hk init` 时自动迁移。团队默认模型映射仍在 `kit.json`，本机覆盖优先且不共享。
 
+### 企业透明加密（`%TSD-Header-###%`）
+
+Windows 上如果装了 ipguard / wintsd 一类的**终端透明加密**客户端，白名单进程看到的是明文，其它进程（git、node、python）读盘拿到的是密文（文件头 `%TSD-Header-###%`）或半写入内容。2026-12-11 实测：一台 Windows 上同批共享文件先被当密文提交、18 秒后又变回明文；看板分片一度变成「明文 + 2078 个 NUL」，最后在归档时被当成空文件只写了一行（8 行 → 1 行），`/hk-sync` 又把它推给了全队。
+
+处置：**把工作区目录（或 `git.exe`、`node.exe`）加入加密客户端的白名单/排除目录**，这是唯一根治办法。插件侧另有三层兜底：`/hk-doctor` 的「透明加密」行会扫描 `.harness` 里以 `%TSD-Header-###%` 开头的共享文件并点名，「看板完整性」行会报密文 / NUL / 相对 HEAD 丢行；`/hk-sync` 在提交前拒绝这类看板（确需删行加 `--allow-board-loss`），归档的资产提交同样不提交坏看板；写入侧（`/hk-fix`、`/hk-new`、`/hk-propose`、`/hk-archive`）读到坏看板时**拒绝覆盖**并把原因回显在命令结果里，空文件/无表头分片会按 7 列模板重建。恢复：`git -C .harness show HEAD:<路径> > <路径>`，或从最近一次正常提交取回；被截断的提交也能从父提交取回原文（`git -C .harness show <坏提交>^:<路径>`）。
+
 ## 要求
 
 - DeepSeek Harness 0.2.x，带 Web 客户端

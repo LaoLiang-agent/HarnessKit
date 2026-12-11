@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { splitBoardRow, isBoardHeaderOrSeparator } from './board.js';
+import { boardProblems } from './board-guard.js';
 import { runGit } from './exec.js';
 
 const APPEND_ONLY_FILES = new Set(['memory/index.md', 'specs/_index.md', 'tasks/board.md', 'tasks/claims.json']);
@@ -360,6 +361,36 @@ export function isAppendOnly(rel) {
 /** 成员看板分片：冲突时按看板行三路合并（不是纯追加）。 */
 export function isMemberBoard(rel) {
   return MEMBER_BOARD_RE.test(rel);
+}
+
+/**
+ * 提交前的看板完整性预检：加密密文/二进制/比 HEAD 少行，都在 `git add` 之前拦住。
+ * 2026-12-11：Windows 机器上的透明加密让看板被读成空文件，`add -A` 把「8 行 → 1 行」
+ * 的截断直接提交推送；这里让同步失败并给出恢复命令，而不是把坏内容推给全队。
+ */
+export async function boardIntegrityProblems(g, hd, rels = null) {
+  const scoped = Array.isArray(rels) ? new Set(rels) : null;
+  const changed = (await g(['status', '--porcelain']))
+    .stdout.split('\n')
+    .map((line) => line.slice(3).trim())
+    .filter(Boolean);
+  const boards = changed.filter((rel) => (rel === 'tasks/board.md' || isMemberBoard(rel)) && (!scoped || scoped.has(rel)));
+  const problems = [];
+  for (const rel of boards) {
+    const abs = path.join(hd, rel);
+    if (!fs.existsSync(abs)) continue; // 删除看板不在这里拦（doctor 会提示）
+    let text = '';
+    try {
+      text = fs.readFileSync(abs, 'utf8');
+    } catch (cause) {
+      problems.push(`${rel}：读不出来（${String(cause?.message ?? cause).split('\n')[0]}）`);
+      continue;
+    }
+    const head = await g(['show', `HEAD:${rel}`]);
+    const issues = boardProblems(text, { headText: head.code === 0 ? head.stdout : null });
+    if (issues.length > 0) problems.push(`${rel}：${issues.join('；')}`);
+  }
+  return problems;
 }
 
 const ok = (text, extra) => ({ kind: 'success', text, ...(extra ?? {}) });
@@ -826,7 +857,7 @@ async function resolveArchivedProposal(g, hd, conflicts, unresolved, merged) {
   }
 }
 
-export async function syncAssets(ws, kit, { allowDeletions = false, paths = null, notes = [], allowWindowsPaths = false } = {}) {
+export async function syncAssets(ws, kit, { allowDeletions = false, paths = null, notes = [], allowWindowsPaths = false, allowBoardLoss = false } = {}) {
   const hd = path.join(ws, '.harness');
   const g = (args) => runGit(args, { cwd: hd, timeoutMs: 300_000 });
 
@@ -905,6 +936,16 @@ export async function syncAssets(ws, kit, { allowDeletions = false, paths = null
     stageArgs = ['add', '-A'];
   }
   if (stageArgs && (await g(['status', '--porcelain'])).stdout.trim()) {
+    const scopedPaths = Array.isArray(paths) && paths.length > 0 ? safePaths(hd, paths).paths : null;
+    const boardIssues = allowBoardLoss ? [] : await boardIntegrityProblems(g, hd, scopedPaths);
+    if (boardIssues.length > 0) {
+      return fail(
+        '看板完整性预检未通过，已停止同步（避免把被截断/加密的看板推给全队）：\n' +
+          boardIssues.map((item) => `- ${item}`).join('\n') +
+          '\n\n恢复：`git -C .harness show HEAD:<路径> > <路径>`，或从正常提交取回后再重跑 `/hk-sync`；' +
+          '确认要删除历史行时加 `--allow-board-loss`。',
+      );
+    }
     await g(stageArgs);
     // 冲突标记绝不能进历史：追加日志类文件就地修，其余停止提交并撤销暂存。
     const markerFix = await repairStagedConflictMarkers(g, hd);

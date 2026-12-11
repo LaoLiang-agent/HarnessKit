@@ -6,6 +6,27 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **看板完整性守卫（`kernel/board-guard.js`）**：写入、同步、体检共用一套规则识别「被写坏的看板」——
+  透明加密密文（`%TSD-Header-###%`）、NUL 字节/二进制、以及相对 HEAD 丢行。`/hk-doctor` 新增
+  「看板完整性」与「透明加密」两行：后者扫描 `.harness` 里以 `%TSD-Header-###%` 开头的共享文件，
+  直接指出这台机器需要把工作区（或 `git.exe`/`node.exe`）加入企业加密客户端白名单。
+
+### Fixed
+
+- **企业透明加密让看板从 8 行变成 1 行，`/hk-sync` 把截断推给全队**：`b72e582` 里
+  `tasks/liangjingjie/board.md` 从 4576 字节（表头 + 8 行）被提交成 80 字节单行。根因是
+  Windows 机器的透明加密客户端（文件头 `%TSD-Header-###%`，ipguard/wintsd 一类）让 git/node
+  读到密文或半写入内容：12-04 曾把 22 个文件当密文提交、18 秒后又变回明文；12-09/12-10 的看板
+  则是「明文 + 2078 个 NUL」。08:55 归档 `apps-component-phm-device` 时 `updateBoard` 读到的是
+  0 字节文件，走「新行」分支只追加一行、没有表头，08:56 的 `git add -A` 把它提交推送。
+  现在：`updateBoard` 遇到密文/NUL 看板**拒绝写入**（错误回显到 `/hk-fix`、`/hk-new`、`/hk-propose`、
+  `/hk-archive` 的结果里），空文件按 7 列模板重建、无表头分片先补表头再写；`syncAssets` 在
+  `git add` 之前校验看板（加密/NUL/丢行），命中即拒绝提交并给恢复命令（确需删行用
+  `--allow-board-loss`），`commitArchiveAssets` 同样不提交坏看板。丢掉的 6 行已从 `b72e582^`
+  明文段恢复。
+
 ## [0.3.13] - 2026-12-11
 
 ### Fixed

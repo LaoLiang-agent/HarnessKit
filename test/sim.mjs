@@ -2854,6 +2854,78 @@ section('hk-sync 资产同步');
   const { isMemberBoard, isAppendOnly } = await import(path.join(bundleRoot, 'kernel/sync.js'));
   ok('成员分片识别为看板合并对象', isMemberBoard('tasks/leo/board.md') && !isAppendOnly('tasks/leo/board.md'));
 }
+
+// ------------------------------------------------ 看板完整性：密文/二进制/丢行
+section('看板完整性：密文、NUL、丢行都能识别');
+{
+  const { boardProblems, ensureBoardHeader, hasBoardHeader, isEncryptedText, hasNulBytes, scanEncryptedAssets } = await import(path.join(bundleRoot, 'kernel/board-guard.js'));
+  const head = '# 任务看板\n\n| 任务名 | 状态 | Profile | Apply进度 | 分支 | 上次活动 | 续接提示 |\n|---|---|---|---|---|---|---|\n| a | DONE | — | — | — | 2026-12-11 08:00 | — |\n| b | DONE | — | — | — | 2026-12-11 09:00 | — |\n';
+  ok('完整看板无问题', boardProblems(head).length === 0);
+  ok('密文看板被识别', isEncryptedText('%TSD-Header-###%\u0000x') && boardProblems('%TSD-Header-###%xx').some((p) => p.includes('加密')));
+  ok('NUL 字节被识别', hasNulBytes('a\u0000b'));
+  const trunc = '| a | DONE | — | — | — | 2026-12-11 08:00 | — |\n';
+  const lost = boardProblems(trunc, { headText: head });
+  ok('丢行点名任务', lost.some((p) => p.includes('行数从 2 降到 1')) && lost.some((p) => p.includes('b')));
+  ok('无表头单独报', boardProblems(trunc, { headerCheck: true }).some((p) => p.includes('表头')));
+  ok('补表头幂等', hasBoardHeader(ensureBoardHeader(trunc)) && boardProblems(ensureBoardHeader(trunc)).length === 0);
+  const ws = mkws();
+  cleanups.push(ws);
+  fake(ws, '.harness/deliverables/x/bugfix.md', '%TSD-Header-###%\u0000\u0000密文');
+  fake(ws, '.harness/tasks/tester/board.md', '# ok\n');
+  const enc = scanEncryptedAssets(ws);
+  ok('透明加密扫描点名文件', enc.count === 1 && enc.sample[0].includes('deliverables/x/bugfix.md'));
+}
+
+section('updateBoard：坏看板不覆盖，空文件/无表头自动补');
+{
+  const ws = mkws();
+  cleanups.push(ws);
+  fake(ws, 'services/backend/.git/HEAD', 'x');
+  await run('hk-init', '', ws);
+  await setMember(ws);
+  const { updateBoard } = await import(path.join(bundleRoot, 'kernel/commands.js'));
+  const boardFile = path.join(ws, '.harness/tasks/tester/board.md');
+  fs.mkdirSync(path.dirname(boardFile), { recursive: true });
+  fs.writeFileSync(boardFile, '');
+  const r1 = updateBoard(ws, 't1', 'PENDING');
+  const t1 = fs.readFileSync(boardFile, 'utf8');
+  ok('空文件 → 写模板+表头再落行', r1.ok === true && t1.includes('| 任务名 | 状态 | Profile |') && t1.includes('| t1 | PENDING |'));
+  const dirty = '%TSD-Header-###%\u0000\u0000garbage';
+  fs.writeFileSync(boardFile, dirty);
+  const r2 = updateBoard(ws, 't2', 'PENDING');
+  ok('密文看板 → 拒绝写入且内容不变', r2.ok === false && /加密|二进制/.test(r2.error) && fs.readFileSync(boardFile, 'utf8') === dirty);
+  fs.writeFileSync(boardFile, '| t3 | DONE | — | — | — | 2026-12-11 08:00 | — |\n');
+  const r3 = updateBoard(ws, 't3', 'DONE', { hint: '已归档 R0' });
+  ok('无表头 → 补表头后写入（不再产出裸行看板）', r3.ok === true && r3.repairedHeader === true && fs.readFileSync(boardFile, 'utf8').includes('| 任务名 | 状态 | Profile |'));
+  fake(ws, '.harness/deliverables/y/bugfix.md', '%TSD-Header-###%\u0000\u0000密文');
+  const doc = await run('hk-doctor', '', ws);
+  ok('体检显示看板完整性与透明加密两行', /看板完整性/.test(doc.text) && /透明加密/.test(doc.text));
+  ok('体检点名加密文件', /透明加密：❌/.test(doc.text) && doc.text.includes('deliverables/y/bugfix.md'));
+}
+
+section('hk-sync：被截断/加密的看板拦在提交前');
+{
+  const { syncAssets } = await import(path.join(bundleRoot, 'kernel/sync.js'));
+  const tmp = mkws();
+  cleanups.push(tmp);
+  const bare = path.join(tmp, 'remote.git');
+  const seed = path.join(tmp, 'seed');
+  const fullBoard = '# 任务看板\n\n| 任务名 | 状态 | Profile | Apply进度 | 分支 | 上次活动 | 续接提示 |\n|---|---|---|---|---|---|---|\n| a | DONE | — | — | — | 2026-12-11 08:00 | — |\n| b | DONE | — | — | — | 2026-12-11 09:00 | — |\n';
+  fs.mkdirSync(path.join(seed, 'tasks/tester'), { recursive: true });
+  fs.writeFileSync(path.join(seed, 'tasks/tester/board.md'), fullBoard);
+  fs.writeFileSync(path.join(seed, 'kit.json'), JSON.stringify({ version: 1, pack: 'ai-coding', sources: [], assets: { mode: 'clone', url: bare, branch: 'main' } }));
+  git('init -q -b main && git add -A && git commit -qm seed', seed);
+  git(`clone -q --bare ${seed} ${bare}`, tmp);
+  const ws = mkws();
+  cleanups.push(ws);
+  git(`clone -q ${bare} .harness`, ws);
+  git('config user.email t@t && git config user.name t', path.join(ws, '.harness'));
+  fake(ws, '.harness/kit.json', JSON.stringify({ version: 1, pack: 'ai-coding', sources: [], assets: { mode: 'clone', url: bare, branch: 'main' } }));
+  fs.writeFileSync(path.join(ws, '.harness/tasks/tester/board.md'), '| a | DONE | — | — | — | 2026-12-11 08:00 | — |\n');
+  const r = await syncAssets(ws, readKitJson(ws), {});
+  ok('截断看板 → 同步被拦', r.kind === 'error' && /看板完整性预检/.test(r.text) && r.text.includes('行数从 2 降到 1'));
+  ok('截断看板 → 未提交未推送', git('log -1 --format=%s', bare).includes('seed') && git('show main:tasks/tester/board.md', bare).includes('| b |'));
+}
 const { pullAssets, syncAssets, previewSync } = await import(path.join(bundleRoot, 'kernel/sync.js'));
 {
   // 未绑定 git → 指引
