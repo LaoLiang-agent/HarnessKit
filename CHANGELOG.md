@@ -6,6 +6,8 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.13] - 2026-12-11
+
 ### Fixed
 
 - **轮首压缩的区间把系统提示算进去，每次都抛错**：`selectTurnStartRange` 取「最后一个
@@ -891,7 +893,8 @@ First public release.
 - Screenshots of the war-room panel, the new-workspace wizard and the task dialog, rendered from a
   sample workspace; declared in `screenshots.json` for marketplace storefronts.
 
-[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.12...HEAD
+[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.13...HEAD
+[0.3.13]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.13
 [0.3.12]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.12
 [0.3.11]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.11
 [0.3.10]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.10
