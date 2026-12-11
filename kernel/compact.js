@@ -379,12 +379,46 @@ export function collectOwnedAgents(agents, bound) {
 }
 
 /**
+ * 当前 surface 的实测压力（tokens），取不到返回 null。
+ *
+ * `contextPressure` 读的是**上一次请求**的用量：压缩完成到下一次请求之间它仍是旧的高值。
+ * 2026-12-10 R5 实测：09:14 压完 222K → 75K，09:24（冷却一到）守卫仍看到 222K，又调了一次
+ * `compactNow`，可折叠的只剩上一份摘要本身（folded 3,393 ≈ 13,000 字符的摘要）——摘要再摘要。
+ * `measure()` 按当前 surface 现算，才是「下一次请求会花多少」。
+ */
+export function surfacePressureTokens(meter, session) {
+  if (typeof meter?.measure !== 'function') return null;
+  try {
+    const total = Number(meter.measure(session)?.totalTokens);
+    return Number.isFinite(total) ? total : null;
+  } catch { return null; }
+}
+
+/**
+ * 会话里最后一条 assistant 消息的 seq（没有则 0）。
+ * 用于判断「上次压缩之后有没有新的产出」：没有就不该再压——那只会把摘要再摘一遍。
+ */
+export function lastAssistantSeq(session) {
+  const events = typeof session?.ownEvents === 'function' ? session.ownEvents() : [];
+  let last = 0;
+  for (const e of events) {
+    if (e?.type !== 'assistant/message') continue;
+    const seq = Number(e?.seq);
+    if (Number.isFinite(seq) && seq > last) last = seq;
+  }
+  return last;
+}
+
+/**
  * 扫一遍所有已初始化工作区，对「属于活动任务 + 空闲 + 超预算」的会话压缩一次。
  * services 全部按可选读取：非 web 组成下静默跳过。
+ * @param {Map<string, number>} [lastCompacted] 每个会话上次压缩时的「最后 assistant seq」。
+ *   跨轮保存在调用方（panel 的定时器）里；跨进程重启丢失也无妨，实测压力仍能兜住。
  * @returns {Promise<Array<{ws:string,task:string,at:string,before:number,folded:number,root:boolean}>>}
  */
 export async function compactIdleSessions({
   ctx, registry, logger, now = Date.now(), attempts = new Map(), maxPerTick = MAX_PER_TICK,
+  lastCompacted = new Map(),
 } = {}) {
   const agents = ctx?.get?.('agents');
   const sessionsSvc = ctx?.get?.('sessions');
@@ -451,6 +485,11 @@ export async function compactIdleSessions({
       if (svc.compaction && svc.source?.compaction === 'preset') tick.agentServices.presetCompaction += 1;
       const key = `${ws}|${owner.task}|${sessionId}`;
       if (now - (attempts.get(key) ?? 0) < RETRY_COOLDOWN_MS) continue;
+      // 刚压过、还没有新的 assistant 产出：再压只能折上一份摘要（R5 实测的 3,393 tokens）。
+      // 人工门禁停一小时会重复 6 次，摘要每轮被重写一次，纯浪费。
+      const compactedMarker = lastCompacted.get(key);
+      if (Number.isFinite(compactedMarker)
+        && lastAssistantSeq(owner.agent.session) <= compactedMarker) continue;
       if (!svc.compaction || !svc.meter) {
         attempts.set(key, now);
         recordCompactionAttempt(ws, owner.task, {
@@ -464,7 +503,8 @@ export async function compactIdleSessions({
       const compaction = svc.compaction;
       let pressure = null;
       try { pressure = svc.meter.contextPressure(owner.agent.session); } catch { continue; }
-      const before = Number(pressure?.pressureTokens);
+      // 优先用 surface 实测：压缩后 contextPressure 仍是上一次请求的旧值（见函数头注释）。
+      const before = surfacePressureTokens(svc.meter, owner.agent.session) ?? Number(pressure?.pressureTokens);
       if (!Number.isFinite(before)) continue;
       const budget = readContextBudget(kit, Number(pressure?.contextWindow), settings);
       tick.checked += 1;
@@ -512,6 +552,8 @@ export async function compactIdleSessions({
         root: owner.root,
       };
       writeCompactionRecord(ws, owner.task, entry);
+      const marker = lastAssistantSeq(owner.agent.session);
+      if (marker > 0) lastCompacted.set(key, marker);
       recordCompactionAttempt(ws, owner.task, {
         kind: 'idle', reason: 'compacted', before, budget, folded: entry.folded,
       });
@@ -525,9 +567,37 @@ export async function compactIdleSessions({
 }
 
 /**
+ * surface 节点 0 是系统提示时返回它的 seq，否则 null。
+ *
+ * DSH 只允许用 `system/message` 覆盖 node 0（`dsh-session/src/surface.ts`
+ * 的 `assertSystemHeadRewrite`），摘要不是 system/message，所以把 node 0 算进
+ * `compactRegion` 的区间会直接抛
+ * `surface replace: node 0 holds the system prompt and may be rewritten only by a
+ * system/message over exactly that node`。2026-12-10 09:42 R5 的子会话上实测抛过，
+ * 结果是「轮首压缩的区间选择永远失败、却一直有人在开」。
+ */
+function systemHeadSeq(session, nodes, events) {
+  const head = Number(nodes?.[0]);
+  if (!Number.isFinite(head)) return null;
+  let event = null;
+  try {
+    if (typeof session?.eventAt === 'function') event = session.eventAt(head) ?? null;
+  } catch { event = null; }
+  if (!event) {
+    for (const e of events) {
+      if (Number(e?.seq) === head) { event = e; break; }
+    }
+  }
+  // 事件读不到时按系统提示处理：宁可少折一个节点，也不让 compactRegion 抛错。
+  return event === null || event?.type === 'system/message' ? head : null;
+}
+
+/**
  * 选「当前轮之前」的 surface 区间，用于轮首压缩。
  * 以最后一个 turn/start 的 seq 为界：seq 更小的节点属于已完成的轮。
  * 压缩检查点（summary）的 seq 很新但位置在前，因此会被自然排除在候选之外。
+ * 系统提示所在的 node 0 永远不进区间（见 systemHeadSeq）。对齐 DSH 自己的
+ * `selectCompactableRange`：`firstIdx = systemHead ? 1 : 0`。
  * @returns {{start:number,end:number}|null}
  */
 export function selectTurnStartRange(session) {
@@ -541,7 +611,8 @@ export function selectTurnStartRange(session) {
     if (Number.isFinite(seq) && seq > lastTurnStart) lastTurnStart = seq;
   }
   if (!Number.isFinite(lastTurnStart)) return null;
-  const candidates = nodes.filter((seq) => Number(seq) < lastTurnStart);
+  const head = systemHeadSeq(session, nodes, events);
+  const candidates = nodes.filter((seq) => Number(seq) < lastTurnStart && Number(seq) !== head);
   if (candidates.length < 4) return null;
   const start = candidates[0];
   const end = candidates[candidates.length - 1];
@@ -596,7 +667,8 @@ export async function compactAtTurnStart({ ctx, agent, logger, ws } = {}) {
     }
     let pressure = null;
     try { pressure = meter.contextPressure(session); } catch { note('pressure-error'); return null; }
-    const before = Number(pressure?.pressureTokens);
+    // surface 实测优先：上一轮刚被压过时，上一请求的用量已经不代表这一轮要花多少。
+    const before = surfacePressureTokens(meter, session) ?? Number(pressure?.pressureTokens);
     if (!Number.isFinite(before)) { note('no-pressure'); return null; }
     const budget = readContextBudget(kit, Number(pressure?.contextWindow), settings);
     if (!budget || before <= budget) { note('below-budget', { before, budget }); return null; }

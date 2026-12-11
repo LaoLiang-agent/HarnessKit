@@ -8,6 +8,22 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ### Fixed
 
+- **轮首压缩的区间把系统提示算进去，每次都抛错**：`selectTurnStartRange` 取「最后一个
+  turn/start 之前的全部节点」，首个节点就是系统提示；DSH 只允许用 `system/message`
+  覆盖 surface node 0（`dsh-session` 的 `assertSystemHeadRewrite`），摘要不是
+  `system/message`，于是 `compactRegion` 直接抛
+  `surface replace: node 0 holds the system prompt …`，被 catch 成 `lastAttempt=error`。
+  工作区里 `turnStartCompact: true` 一直开着，但这条路径实际 0 次成功。
+  现在对齐 DSH 自己的 `selectCompactableRange`：node 0 是系统提示（或事件读不到）时不进区间，
+  区间从它之后开始；忙时回退的区间压缩走同一条路径，一并修好。
+
+- **压缩完 10 分钟又把摘要再摘要一遍**：空闲看门狗的超预算判断读的是
+  `contextPressure`（上一次请求的用量），压缩后到下一次请求之间它一直是旧的高值。
+  2026-12-10 R5 实测：09:14 压完 222K → 75K，09:24 冷却一到守卫仍看到 222K，又调了一次
+  `compactNow`，可折叠的只剩上一份摘要本身（folded 3,393 ≈ 13,000 字符的摘要）。
+  现在超预算判断优先用 `measure()` 的 surface 实测值，并记住「上次压缩时最后一条
+  assistant 消息的 seq」——没有新产出就不再压；轮首压缩用同一条判断。
+
 - **压缩服务被 `isolate` 隔离在预设作用域，根上下文永远取不到**：DSH 的 standard 预设把
   `compaction-basic` / `command-compact` / `tool-result-pruner` 放在
   `isolate: { compaction: true, toolResultPruner: true }` 的组里

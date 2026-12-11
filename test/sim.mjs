@@ -4372,7 +4372,7 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
         id: 's-live',
         header: {},
         surface: { nodes: [1, 2, 3, 4, 5, 6] },
-        ownEvents: () => [{ type: 'turn/start', seq: 5 }],
+        ownEvents: () => [{ type: 'system/message', seq: 1 }, { type: 'turn/start', seq: 6 }],
       },
     };
     const ranges = [];
@@ -4387,9 +4387,9 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
       })[k],
     };
     const rBusy = await compactIdleSessions({ ctx: busyCtx, registry, now: 9_900_000, attempts: new Map() });
-    ok('忙时退回区间压缩（不干等空闲窗口）',
+    ok('忙时退回区间压缩（不干等空闲窗口），区间同样跳过系统提示节点',
       rBusy.length === 1 && rBusy[0].folded === 70_000
-      && ranges.length === 1 && ranges[0][0] === 1 && ranges[0][1] === 4);
+      && ranges.length === 1 && ranges[0][0] === 2 && ranges[0][1] === 5);
   }
 
   const off = await compactIdleSessions({ ctx: { get: () => undefined }, registry, now: 9_200_000 });
@@ -4423,17 +4423,77 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
     fs.rmSync(path.join(ws, '.harness/local/context.json'), { force: true });
   }
 
+  // 压缩后到下一次请求之间 contextPressure 仍是旧的高值：2026-12-10 R5 实测 09:14 压完
+  // 222K → 75K，09:24 冷却一过守卫仍看到 222K，又调了一次 compactNow，可折叠的只剩
+  // 上一份摘要本身（folded 3,393 ≈ 13,000 字符摘要）。守卫改为 surface 实测 + 「没有
+  // 新的 assistant 产出就不再压」。
+  {
+    const log = [{ type: 'assistant/message', seq: 2 }, { type: 'turn/start', seq: 5 }];
+    const agent = {
+      session: { id: 's-live', header: {}, surface: { nodes: [1, 2, 3, 4, 5] }, ownEvents: () => log },
+    };
+    const made = [];
+    const measured = { total: 60_000 };
+    const guardCtx = {
+      get: (k) => ({
+        agents: { list: () => [agent], get: () => agent },
+        compaction: { compactNow: async () => { made.push(1); return { shadowedTokenCount: 10_000 }; } },
+        tokenMeter: {
+          contextPressure: () => ({ pressureTokens: 260_000, contextWindow: 1_048_576 }),
+          measure: () => ({ totalTokens: measured.total }),
+        },
+      })[k],
+    };
+    const compacted = new Map();
+    const g1 = await compactIdleSessions({
+      ctx: guardCtx, registry, now: 5_000_000, attempts: new Map(), lastCompacted: compacted,
+    });
+    ok('守卫用 surface 实测：上次请求 26 万但 surface 只剩 6 万 → 不压',
+      g1.length === 0 && made.length === 0);
+    measured.total = 260_000;
+    const g2 = await compactIdleSessions({
+      ctx: guardCtx, registry, now: 5_000_000 + 11 * 60_000, attempts: new Map(), lastCompacted: compacted,
+    });
+    ok('surface 真超预算时照压', g2.length === 1 && made.length === 1);
+    const g3 = await compactIdleSessions({
+      ctx: guardCtx, registry, now: 5_000_000 + 22 * 60_000, attempts: new Map(), lastCompacted: compacted,
+    });
+    ok('压完没有新的 assistant 产出 → 不再重复压（否则摘要再摘要）',
+      g3.length === 0 && made.length === 1);
+    log.push({ type: 'assistant/message', seq: 9 });
+    const g4 = await compactIdleSessions({
+      ctx: guardCtx, registry, now: 5_000_000 + 33 * 60_000, attempts: new Map(), lastCompacted: compacted,
+    });
+    ok('有新产出后允许再压', g4.length === 1 && made.length === 2);
+  }
+
   // 轮首压缩：空闲看门狗覆盖不到「父会话立刻又派活」，在子会话第一步之前补一次
   {
     const { selectTurnStartRange, compactAtTurnStart, writeContextSettings, readCompactionRecord, latestCompactionAttempt, attemptKey } = await import(path.join(bundleRoot, 'kernel/compact.js'));
-    const session = (nodes, turnStartSeq, id = 's-live') => ({
-      id,
-      header: { cwd: ws },
-      surface: { nodes },
-      ownEvents: () => [{ type: 'turn/start', seq: turnStartSeq }],
-    });
-    ok('轮首区间 = 最后一个 turn/start 之前的节点',
-      JSON.stringify(selectTurnStartRange(session([1, 2, 3, 4, 5, 6], 5))) === JSON.stringify({ start: 1, end: 4 }));
+    const session = (nodes, turnStartSeq, id = 's-live', headType = 'system/message') => {
+      const events = [
+        { type: headType, seq: nodes[0] },
+        { type: 'turn/start', seq: turnStartSeq },
+      ];
+      return {
+        id,
+        header: { cwd: ws },
+        surface: { nodes },
+        ownEvents: () => events,
+        eventAt: (seq) => events.find((e) => Number(e?.seq) === Number(seq)),
+      };
+    };
+    ok('轮首区间 = 最后一个 turn/start 之前的节点，且系统提示节点（node 0）不进区间',
+      // 2026-12-10 09:42 R5 子会话实测抛过 "node 0 holds the system prompt"：
+      // DSH 只允许 system/message 覆盖 node 0，轮首压缩的区间必须从它之后开始。
+      JSON.stringify(selectTurnStartRange(session([1, 2, 3, 4, 5, 6], 6))) === JSON.stringify({ start: 2, end: 5 }));
+    ok('node 0 不是系统提示时保持从 node 0 开始',
+      JSON.stringify(selectTurnStartRange(session([1, 2, 3, 4, 5, 6], 6, 's-live', 'user/message')))
+      === JSON.stringify({ start: 1, end: 5 }));
+    ok('node 0 事件读不到时按系统提示处理（宁可少折一个节点也不抛错）',
+      JSON.stringify(selectTurnStartRange({
+        id: 's-live', header: { cwd: ws }, surface: { nodes: [1, 2, 3, 4, 5, 6] }, ownEvents: () => [{ type: 'turn/start', seq: 6 }],
+      })) === JSON.stringify({ start: 2, end: 5 }));
     ok('已压缩检查点（seq 新、位置在前）被排除',
       JSON.stringify(selectTurnStartRange(session([100, 1, 2, 3, 4, 5], 5))) === JSON.stringify({ start: 1, end: 4 }));
     ok('节点太少 → 不选区间', selectTurnStartRange(session([1, 2, 3], 3)) === null);
@@ -4445,7 +4505,7 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
         tokenMeter: { contextPressure: () => ({ pressureTokens: 260_000, contextWindow: 1_048_576 }) },
       })[k],
     };
-    const agent = { session: session([1, 2, 3, 4, 5, 6], 5) };
+    const agent = { session: session([1, 2, 3, 4, 5, 6], 6) };
     ok('轮首压缩默认关闭', (await compactAtTurnStart({ ctx, agent, ws })) === null && regionCalls.length === 0);
     ok('默认关闭也落记录（disabled，不再静默）',
       readCompactionRecord(ws, 't-ctx')?.lastAttempt?.reason === 'disabled');
@@ -4453,15 +4513,33 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
     const on = await compactAtTurnStart({ ctx, agent, ws });
     ok('开启后按区间压缩一次',
       on?.shadowedTokenCount === 90_000 && regionCalls.length === 1
-      && regionCalls[0][0] === 1 && regionCalls[0][1] === 4);
+      && regionCalls[0][0] === 2 && regionCalls[0][1] === 5);
     ok('压缩成功记 lastAttempt（原因 compacted + 折叠数）',
       readCompactionRecord(ws, 't-ctx')?.lastAttempt?.reason === 'compacted'
       && readCompactionRecord(ws, 't-ctx')?.lastAttempt?.folded === 90_000);
 
+    // 轮首同一条规则：上一轮刚压过，surface 已经小了，不能再按「上一请求的旧用量」压一次。
+    {
+      const ctxMeasured = {
+        get: (k) => ({
+          compaction: { compactRegion: async () => ({ shadowedTokenCount: 90_000 }) },
+          tokenMeter: {
+            contextPressure: () => ({ pressureTokens: 260_000, contextWindow: 1_048_576 }),
+            measure: () => ({ totalTokens: 60_000 }),
+          },
+        })[k],
+      };
+      const fresh = await compactAtTurnStart({ ctx: ctxMeasured, agent, ws });
+      ok('轮首守卫用 surface 实测（旧用量 26 万 / 实测 6 万 → below-budget，不再压）',
+        fresh === null
+        && readCompactionRecord(ws, 't-ctx')?.lastAttempt?.reason === 'below-budget'
+        && readCompactionRecord(ws, 't-ctx')?.lastAttempt?.before === 60_000);
+    }
+
     // agent/pre-step 的契约只有 { id }：必须从 agents 注册表换回完整 Agent 再压，
     // 否则读不到 session（2026-11-30 实测：轮首压缩整条静默失效）。
     {
-      const full = { session: session([1, 2, 3, 4, 5, 6], 5) };
+      const full = { session: session([1, 2, 3, 4, 5, 6], 6) };
       const seen = [];
       const ctxId = {
         get: (k) => ({
@@ -4521,7 +4599,7 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
           agent: {
             session: {
               id: 's-live', header: { cwd: ws }, surface: { nodes: [1, 2, 3, 4, 5, 6] },
-              ownEvents: () => [{ type: 'turn/start', seq: 5 }],
+              ownEvents: () => [{ type: 'turn/start', seq: 6 }],
             },
             ctx: { get: () => undefined },
           },
@@ -4544,7 +4622,7 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
           agent: {
             session: {
               id: 's-live', header: { cwd: ws }, surface: { nodes: [1, 2, 3, 4, 5, 6] },
-              ownEvents: () => [{ type: 'turn/start', seq: 5 }],
+              ownEvents: () => [{ type: 'turn/start', seq: 6 }],
             },
           },
           ws,
@@ -4557,7 +4635,7 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
         !!svc.compaction && !!svc.meter);
       const res = await compactAtTurnStart({
         ctx: bareRoot,
-        agent: { session: { id: 's-live', header: { cwd: ws }, surface: { nodes: [1, 2, 3, 4, 5, 6] }, ownEvents: () => [{ type: 'turn/start', seq: 5 }] }, ctx: agentScope },
+        agent: { session: { id: 's-live', header: { cwd: ws }, surface: { nodes: [1, 2, 3, 4, 5, 6] }, ownEvents: () => [{ type: 'turn/start', seq: 6 }] }, ctx: agentScope },
         ws,
       });
       ok('根上下文没有 compaction 也能压缩（会话级服务）',
@@ -4566,7 +4644,7 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
       // 两个上下文都没有时，记录里点名缺哪个服务
       await compactAtTurnStart({
         ctx: { get: () => undefined },
-        agent: { session: { id: 's-live', header: { cwd: ws }, surface: { nodes: [1, 2, 3, 4, 5, 6] }, ownEvents: () => [{ type: 'turn/start', seq: 5 }] } },
+        agent: { session: { id: 's-live', header: { cwd: ws }, surface: { nodes: [1, 2, 3, 4, 5, 6] }, ownEvents: () => [{ type: 'turn/start', seq: 6 }] } },
         ws,
       });
       const miss = readCompactionRecord(ws, 't-ctx')?.lastAttempt;

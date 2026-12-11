@@ -1066,11 +1066,16 @@ export function registerPanelApi(ctx) {
   // 30s 轮一次：压缩要调一次摘要模型，不必更勤；同一会话 10 分钟冷却。
   let compactRunning = false;
   const compactAttempts = new Map();
+  // 每个会话上次压缩时的「最后 assistant seq」：压缩完到下一次请求之间 contextPressure
+  // 还是旧的高值，没有这一层就会把上一份摘要再摘要一遍（R5 实测 10 分钟后重压）。
+  const compactDone = new Map();
   const compactTick = async () => {
     if (compactRunning) return;
     compactRunning = true;
     try {
-      await compactIdleSessions({ ctx, registry, logger, attempts: compactAttempts });
+      await compactIdleSessions({
+        ctx, registry, logger, attempts: compactAttempts, lastCompacted: compactDone,
+      });
     } catch (cause) {
       logger?.warn?.(`harness-kit 上下文压缩异常：${cause.message}`);
     } finally {
