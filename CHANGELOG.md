@@ -17,6 +17,14 @@ All notable changes to Harness Kit are documented here. The format follows
   再退回 `agent.ctx`、插件根；记录里新增 `serviceSource`（preset/agent/root）说明这次从哪一级拿到，
   `/hk-doctor` 的 service-missing 行会写「已试作用域」。
 
+- **规划锁只认看板行，别人刚建的任务仍会把所有人锁死**：R6 被
+  `apps-component-phm-alarm-2` 拦下时，该任务只有 `tasks/claims.json` 的认领记录
+  （负责人 liangjingjie），成员看板分片还没同步到本机，归属查不到 → 落到「归属不明」
+  按保守策略锁住全部 `services/`。现在归属同时看成员看板分片与 claims 认领，并按
+  「本机成员标识组」（slug / 展示名 / git user.name / OS 用户名）比对——认领人与
+  成员目录不同名（leo ≠ liangjiahui）也能判对；两路都没有的才继续保守锁，
+  认领被 `by:null` 释放的任务同样回到保守锁。
+
 ## [0.3.12] - 2026-12-10
 
 ### Fixed

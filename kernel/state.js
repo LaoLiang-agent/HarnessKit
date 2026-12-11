@@ -5,7 +5,7 @@ import path from 'node:path';
 import { harnessDir, protectedSourcePaths } from './paths.js';
 import { approval1State, qualityGateState } from './gates.js';
 import { parseBoardTable } from './board.js';
-import { readBoardSources } from './members.js';
+import { readBoardSources, readTaskClaims, memberIdentities } from './members.js';
 
 // Full-flow unlock = approval 1. New flow records it via `/hk approve approval-1`
 // (kernel/verdicts.js); legacy proposal.md prose is the fallback, both via gates.js.
@@ -49,23 +49,31 @@ export function taskIsPlanning(ws, task) {
   return !unlocked;
 }
 
+const normId = (v) => String(v ?? '').trim().toLowerCase();
+
 /**
- * 任务 → 归属成员：读各成员看板分片（tasks/<slug>/board.md）的首列。
- * 遗留 tasks/board.md 没有归属，其中登记的任务保持“归属不明”。
+ * 任务 → 归属标识集合，两路来源：
+ *  - 成员看板分片首列（slug）：PM 更新看板时写，随 /hk-sync 到本机；
+ *  - `tasks/claims.json` 认领人（git user.name，如 leo / liangjingjie）：
+ *    任务创建时就写，是跨机器最早可见的归属线索。
+ * 只看看板会漏掉「别人刚建、分片还没同步」的任务，退化成归属不明 → 全局锁
+ * （2026-12-11 R6 事故：apps-component-phm-alarm-2 只有 claims 没有分片行）。
  */
-function boardTaskOwners(ws) {
+function taskOwners(ws) {
   const owners = new Map();
+  const add = (task, id) => {
+    const id2 = normId(id);
+    if (!task || !id2) return;
+    if (!owners.has(task)) owners.set(task, new Set());
+    owners.get(task).add(id2);
+  };
   for (const src of readBoardSources(ws)) {
-    if (!src.slug) continue; // 遗留 tasks/board.md 没有归属：保持“归属不明”
+    if (!src.slug) continue; // 遗留 tasks/board.md 没有归属
     let text = '';
     try { text = fs.readFileSync(src.file, 'utf8'); } catch { continue; }
-    for (const row of parseBoardTable(text).rows) {
-      const task = row.task;
-      if (!task) continue;
-      if (!owners.has(task)) owners.set(task, new Set());
-      owners.get(task).add(src.slug);
-    }
+    for (const row of parseBoardTable(text).rows) add(row.task, src.slug);
   }
+  for (const [task, by] of readTaskClaims(ws)) add(task, by);
   return owners;
 }
 
@@ -73,16 +81,17 @@ function boardTaskOwners(ws) {
  * 规划中（planning）的任务列表。
  * 给了 member 时只返回「本成员或归属不明」的任务：别人分片里还没过审批的任务
  * 不该拦住本成员的开发（共享资产仓库里，成员 A 的草稿会让成员 B 全局锁死）。
- * 归属不明（没有看板行 / 遗留看板）的任务保守地仍然算数。
+ * 归属同时看板行与 claims 认领（认领写得更早）；两路都没有才保守算数。
  */
 export function planningTasks(ws, { member = null } = {}) {
-  const owners = member ? boardTaskOwners(ws) : null;
+  const me = member ? new Set([normId(member), ...memberIdentities(ws)]) : null;
+  const owners = me ? taskOwners(ws) : null;
   return activeTasks(ws).filter((task) => {
     if (!taskIsPlanning(ws, task)) return false;
-    if (!member || !owners) return true;
+    if (!me) return true;
     const set = owners.get(task);
-    if (!set || set.size === 0) return true;
-    return set.has(member);
+    if (!set || set.size === 0) return true; // 归属不明（既无分片行也无认领记录）
+    return [...set].some((id) => me.has(id));
   });
 }
 

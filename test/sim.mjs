@@ -501,6 +501,35 @@ section('规划锁：按成员作用域，别人的草稿不再全局锁死');
   ok('归属不明（没有看板行）→ 保守锁', lockedSourcePaths(ws, kit, { member: 'tester' }).length > 0);
 }
 
+// ------------------------------------------------- 规划锁：认领记录早于看板同步
+section('规划锁：claims 认领也算归属，跨机器任务不再锁别人');
+{
+  const ws = mkws();
+  cleanups.push(ws);
+  fake(ws, 'services/backend/.git/HEAD', 'x');
+  await run('hk-init', '', ws);
+  await setMember(ws); // slug: tester
+  const kit = readKitJson(ws);
+  // 别人新建的任务：分片行还没同步到本机，只有 claims 认领（2026-12-11 R6 事故现场）
+  fake(ws, '.harness/tasks/claims.json', '{"task":"theirs","by":"liangjingjie","ts":"2026-12-10T01:49:40.637Z"}\n');
+  fake(ws, '.harness/deliverables/theirs/bugfix.md', '# 别人的修复\n\n- 质量门裁决：（人裁决后填写：轻量 或 --full）\n');
+  ok('只有他人认领、没有分片行 → 不锁本机', lockedSourcePaths(ws, kit, { member: 'tester' }).length === 0);
+  ok('同一任务对该认领人仍然锁', lockedSourcePaths(ws, kit, { member: 'liangjingjie' }).length > 0);
+  let guardFn;
+  installGuards({ tools: { guard: (fn) => { guardFn = fn; } } }, null);
+  ok('他人认领的规划任务不再拦源码写入', !guardFn({ name: 'edit', arguments: { file_path: 'services/backend/src/A.java' }, agent: agentFor(ws) }));
+  // 认领名是 git user.name（与成员 slug 不同名）时同样认得出本机
+  fake(ws, '.harness/.git/config', '[user]\n\tname = leo\n');
+  fake(ws, '.harness/tasks/claims.json', '{"task":"theirs","by":"liangjingjie"}\n{"task":"mine2","by":"leo","ts":"2026-12-11T02:00:00.000Z"}\n');
+  fake(ws, '.harness/deliverables/mine2/bugfix.md', '# 我的修复\n\n- 质量门裁决：（人裁决后填写：轻量 或 --full）\n');
+  ok('claims 的 git user.name 认得成本机成员', planningTasks(ws, { member: 'tester' }).includes('mine2'));
+  const blocked = guardFn({ name: 'edit', arguments: { file_path: 'services/backend/src/A.java' }, agent: agentFor(ws) });
+  ok('拦截只点名本机任务、不点名他人', !!blocked && blocked.includes('mine2') && !blocked.includes('theirs'));
+  // by=null 释放后回到「归属不明」，仍保守锁（避免无主任务偷偷解锁源码区）
+  fake(ws, '.harness/tasks/claims.json', '{"task":"mine2","by":"leo"}\n{"task":"mine2","by":null,"ts":"2026-12-11T02:30:00.000Z"}\n');
+  ok('认领被释放 → 归属不明保守锁', lockedSourcePaths(ws, kit, { member: 'tester' }).length > 0);
+}
+
 // ---------------------------------------------------------------- hk-doctor
 section('hk-doctor 体检');
 {

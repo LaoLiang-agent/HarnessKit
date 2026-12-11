@@ -114,6 +114,63 @@ export function suggestMemberIdentity(ws) {
   return { display, slug, name, username };
 }
 
+/** git user.name（`tasks/claims.json` 的 by 写的是它；读不到 → null）。 */
+export function gitUserName(ws) {
+  for (const file of [path.join(harnessDir(ws), '.git', 'config'), path.join(harnessDir(ws), '..', '.git', 'config')]) {
+    try {
+      const name = fs.readFileSync(file, 'utf8').match(/^\s*name\s*=\s*(.+)$/m)?.[1]?.trim();
+      if (name) return name;
+    } catch { /* 看下一个候选 */ }
+  }
+  return null;
+}
+
+/**
+ * 本机成员在共享记录里可能出现的写法：成员 slug、展示名、git user.name
+ * （claims.json 的 by）、本机 OS 用户名（claims 的兜底 by）。
+ * 认领人与成员目录常常不同名（leo ≠ liangjiahui），判定「是不是我的任务」
+ * 必须按这组标识比对，不能只看 slug。
+ */
+export function memberIdentities(ws) {
+  const ids = new Set();
+  const add = (v) => {
+    const t = String(v ?? '').trim().toLowerCase();
+    if (t) ids.add(t);
+  };
+  try {
+    const m = readMember(ws);
+    if (m) {
+      add(m.slug);
+      add(m.display);
+    }
+  } catch { /* ignore */ }
+  try { add(os.userInfo().username); } catch { /* ignore */ }
+  add(gitUserName(ws));
+  return ids;
+}
+
+/**
+ * `tasks/claims.json`（追加式 JSONL）：任务 → 最近一次认领人（by=null 释放后消失）。
+ * 认领在任务创建时写入（/hk-task、/hk-new），比看板分片更早到本机；
+ * 跨机器任务只按看板归领会退化成「归属不明 → 全局锁」。
+ */
+export function readTaskClaims(ws) {
+  const claims = new Map();
+  let text = '';
+  try { text = fs.readFileSync(path.join(harnessDir(ws), 'tasks', 'claims.json'), 'utf8'); } catch { return claims; }
+  for (const line of text.split('\n')) {
+    const t = line.trim();
+    if (!t) continue;
+    try {
+      const j = JSON.parse(t);
+      if (typeof j.task !== 'string' || !j.task) continue;
+      if (j.by == null) claims.delete(j.task);
+      else claims.set(j.task, String(j.by));
+    } catch { /* 容忍坏行 */ }
+  }
+  return claims;
+}
+
 /** 聚合读取全部成员分片；无分片时回退遗留单看板（兼容旧工作区）。 */
 export function readBoardSources(ws) {
   const dir = path.join(harnessDir(ws), 'tasks');
