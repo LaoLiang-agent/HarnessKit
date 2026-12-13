@@ -6,6 +6,8 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.14] - 2026-12-13
+
 ### Added
 
 - **看板完整性守卫（`kernel/board-guard.js`）**：写入、同步、体检共用一套规则识别「被写坏的看板」——
@@ -923,7 +925,8 @@ First public release.
 - Screenshots of the war-room panel, the new-workspace wizard and the task dialog, rendered from a
   sample workspace; declared in `screenshots.json` for marketplace storefronts.
 
-[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.13...HEAD
+[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.14...HEAD
+[0.3.14]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.14
 [0.3.13]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.13
 [0.3.12]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.12
 [0.3.11]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.11

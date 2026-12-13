@@ -1,6 +1,6 @@
 {
   "name": "dsh-harness-kit",
-  "version": "0.3.13",
+  "version": "0.3.14",
   "description": "Multi-agent engineering workflow for DeepSeek Harness: roles, flows, guards and workspace assets.",
   "private": false,
   "license": "MIT",
@@ -57,9 +57,9 @@
     "screenshots.json"
   ],
   "highlights": [
-    "上下文压缩恢复生效：超预算自动折叠，长任务回落预算内",
-    "轮首压缩不再被系统提示卡住，压缩完不会重复折叠",
-    "他人刚建的任务不再锁死整仓，按认领记录判归属"
+    "修复 DSH 0.3.0 面板打不开与冷会话压力丢失",
+    "看板完整性守卫：透明加密写坏时拒绝提交",
+    "DSH 兼容范围放宽到 0.2.x–0.3.x"
   ],
   "dsh": {
     "bundle": {
