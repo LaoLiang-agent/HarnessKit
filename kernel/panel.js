@@ -933,15 +933,36 @@ function readBodyBuffer(req, maxBytes) {
  * mount-time error. Here a missing service fails closed.
  */
 export function guardPanelHandler(handler, connection) {
-  return async function guardedPanelHandler(req, res) {
-    if (!connection || typeof connection.requestRejection !== 'function') {
+  return async function guardedPanelHandler(req, res, peer) {
+    if (!connection) {
       return sendJson(res, 500, { ok: false, error: 'connection-unavailable' });
     }
-    const refused = connection.requestRejection(req);
-    if (refused !== undefined) {
-      return sendJson(res, refused, { ok: false, error: refused === 401 ? 'unauthorized' : 'forbidden' });
+    // DSH 0.3.x：webServer 路由默认 auth:'required'，handler 之前已完成准入并把
+    // Peer 作为第三个参数传入，直接用平台结果，避免二次认证（token 交换可能一次性）。
+    if (peer !== undefined) return handler(req, res, peer);
+    // 自管理 handler / 旧载体：0.3.x 用 connection.admit()，0.2.x 回退 requestRejection()。
+    if (typeof connection.admit === 'function') {
+      let verdict;
+      try {
+        verdict = connection.admit(req);
+      } catch {
+        return sendJson(res, 500, { ok: false, error: 'connection-unavailable' });
+      }
+      if (verdict !== null && typeof verdict === 'object' && 'rejection' in verdict) {
+        const raw = Number(verdict.rejection);
+        const status = Number.isFinite(raw) && raw >= 400 ? raw : 403;
+        return sendJson(res, status, { ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' });
+      }
+      return handler(req, res, verdict);
     }
-    return handler(req, res);
+    if (typeof connection.requestRejection === 'function') {
+      const refused = connection.requestRejection(req);
+      if (refused !== undefined) {
+        return sendJson(res, refused, { ok: false, error: refused === 401 ? 'unauthorized' : 'forbidden' });
+      }
+      return handler(req, res);
+    }
+    return sendJson(res, 500, { ok: false, error: 'connection-unavailable' });
   };
 }
 

@@ -21,7 +21,7 @@ English | [简体中文](README.zh-CN.md)
 ## Install in DSH
 
 Harness Kit is a **DSH plugin bundle**, not a standalone app. Install it into DeepSeek Harness
-(DSH 0.2.x with the Web client; `git` and `Python 3` are checked by the workspace wizard).
+(DSH 0.2.x / 0.3.x with the Web client; `git` and `Python 3` are checked by the workspace wizard).
 
 ### In the app (recommended)
 
@@ -48,7 +48,7 @@ After installation the Harness Kit panel appears in the sidebar. The panel check
 version once an hour and shows a top-bar prompt; updating remains a manual action in Plugins. You
 still need to create a workspace before using tasks, flows or approvals.
 
-Requirements: DSH 0.2.x with the Web client (Desktop or `dsh web`), `git`, `Python 3` (the wizard
+Requirements: DSH 0.2.x / 0.3.x with the Web client (Desktop or `dsh web`), `git`, `Python 3` (the wizard
 checks both), and a DSH session working directory to use as the Harness workspace.
 
 ---
@@ -378,7 +378,7 @@ Advanced aliases remain available:
 
 ## Compatibility and known limits
 
-- Declared DSH range: `>=0.2.0 <0.3.0`. DSH 0.3 will need a new plugin release.
+- Declared DSH range: `>=0.2.0 <0.4.0` (verified on 0.2.2-rc.5 and 0.3.0-rc.1).
 - The panel is a Web client feature; commands and guards work in any profile with the Host plugin.
 - The bundled `ai-coding` pack and the panel text are Chinese-first. Roles and flows are plain
   files and can be overridden per project.

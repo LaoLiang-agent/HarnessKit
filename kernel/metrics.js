@@ -54,6 +54,29 @@ function flattenTree(nodes, out) {
   }
 }
 
+/**
+ * 冷会话的 contextPressure。DSH 0.3.x 删除了 sessionQuery.inspectSession，
+ * 改从 observeSession 的 wire 投影读（token-meter 注册的 `contextPressure`）；
+ * 0.2.x 仍回退 inspectSession。两者都不可用时返回 null（调用方按可选处理）。
+ */
+async function coldContextPressure(sessionQuery, id, tokenMeter) {
+  if (sessionQuery && typeof sessionQuery.observeSession === 'function') {
+    let obs;
+    try {
+      obs = await sessionQuery.observeSession(id);
+      const value = obs?.projections?.values?.contextPressure;
+      if (value && (value.pressureTokens !== undefined || value.contextWindow !== undefined)) return value;
+    } catch { /* 投影不可读 → 尝试旧接口 */ }
+    finally {
+      try { obs?.[Symbol.dispose]?.(); } catch { /* 租约释放失败不影响统计 */ }
+    }
+  }
+  if (sessionQuery && typeof sessionQuery.inspectSession === 'function' && tokenMeter) {
+    return sessionQuery.inspectSession(id, (s) => tokenMeter.contextPressure(s));
+  }
+  return null;
+}
+
 function sessionIdOf(session) {
   if (!session) return null;
   if (typeof session.id === 'string' && session.id) return session.id;
@@ -330,9 +353,7 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
       try {
         const cp = live
           ? tokenMeter.contextPressure(live)
-          : (sessionQuery && typeof sessionQuery.inspectSession === 'function'
-            ? await sessionQuery.inspectSession(id, (s) => tokenMeter.contextPressure(s))
-            : null);
+          : await coldContextPressure(sessionQuery, id, tokenMeter);
         const pressure = Number(cp?.pressureTokens);
         const window = Number(cp?.contextWindow);
         contextPressure = Number.isFinite(pressure) && Number.isFinite(window) && window > 0 ? pressure / window : null;

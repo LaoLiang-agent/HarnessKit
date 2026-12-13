@@ -4104,6 +4104,18 @@ section('任务运行统计：会话树、token、覆盖率、归档快照');
   ok('未上报缓存的会话命中率 null（区分 0% 与不上报）', m.agents[1].cacheReported === false && m.agents[1].cacheHitRate === null);
   ok('合计命中率按总输入加权', m.totals.cacheReported === true && Math.abs(m.totals.cacheHitRate - 40 / 190) < 1e-9);
   ok('统计轮次/耗时/失败', m.totals.turns === 2 && m.totals.activeDurationMs === 3000 && m.totals.toolFailures === 1 && m.agents[0].contextPressure === 0.5);
+  // DSH 0.3.x 删除 inspectSession：冷会话改读 observeSession 的 contextPressure 投影
+  let disposed030 = false;
+  const query030 = {
+    ...sessionQuery,
+    inspectSession: async () => ({ pressureTokens: 90, contextWindow: 100 }),
+    observeSession: async () => ({
+      projections: { values: { contextPressure: { pressureTokens: 30, contextWindow: 100 } } },
+      [Symbol.dispose]: () => { disposed030 = true; },
+    }),
+  };
+  const m030 = await collectTaskMetrics(ws, { sources: [] }, 'metric-task', { sessionQuery: query030, tokenMeter });
+  ok('0.3.x 冷会话优先读 observeSession 投影（并释放租约）', m030.agents[0].contextPressure === 0.3 && disposed030 === true);
   ok('墙钟合计取跨会话跨度（PM 1000→子会话 5000），不对并行各行求和',
     m.totals.wallClockSpanMs === 4000 && m.totals.wallClockMs === 3000);
   ok('统计不携带原始 session id / 正文', !JSON.stringify(m).includes('s-pm') && !JSON.stringify(m).includes('s-child') && !JSON.stringify(m).includes('assistant/message'));
@@ -4880,9 +4892,25 @@ section('M4b 面板：lane/claims/注意力/团队动态/配置更新');
     const rOk = fakeRes();
     await guardPanelHandler(handler, { requestRejection: () => undefined })(req, rOk);
     ok('connection 放行时执行 handler', called === 1 && rOk.out.code === null);
+    // DSH 0.3.x：webServer 默认 auth:'required' 在 handler 前完成准入并把 Peer 传入；
+    // 没有 Peer 的自管理 handler 才走 connection.admit()，requestRejection 已删除。
+    let peerCalls = 0;
+    const peerHandler = async () => { peerCalls += 1; };
+    const rPeer = fakeRes();
+    await guardPanelHandler(peerHandler, {})(req, rPeer, { principal: { kind: 'owner' } });
+    ok('0.3.x 已准入 Peer 直接放行（不二次认证）', peerCalls === 1 && rPeer.out.code === null);
+    const rAdmit401 = fakeRes();
+    await guardPanelHandler(peerHandler, { admit: () => ({ rejection: 401 }) })(req, rAdmit401);
+    ok('0.3.x connection.admit 拒绝 401 时不执行 handler', rAdmit401.out.code === 401 && peerCalls === 1 && String(rAdmit401.out.body).includes('unauthorized'));
+    const rAdmit403 = fakeRes();
+    await guardPanelHandler(peerHandler, { admit: () => ({ rejection: 403 }) })(req, rAdmit403);
+    ok('0.3.x connection.admit 拒绝 403 时不执行 handler', rAdmit403.out.code === 403 && peerCalls === 1 && String(rAdmit403.out.body).includes('forbidden'));
+    const rAdmitOk = fakeRes();
+    await guardPanelHandler(peerHandler, { admit: () => ({ principal: { kind: 'owner' } }) })(req, rAdmitOk);
+    ok('0.3.x connection.admit 放行时执行 handler', peerCalls === 2 && rAdmitOk.out.code === null);
     const rMissing = fakeRes();
     await guardPanelHandler(handler, null)(req, rMissing);
-    ok('connection 缺失时 fail closed', rMissing.out.code === 500 && called === 1);
+    ok('connection 缺失时 fail closed', rMissing.out.code === 500 && called === 1 && peerCalls === 2);
     const indexSrc = fs.readFileSync(path.join(bundleRoot, 'index.js'), 'utf8');
     ok('Host 注入 connection 后才挂面板路由', indexSrc.includes("'webServer', 'workspaceRegistry', 'connection'"));
     const panelSrc = fs.readFileSync(path.join(bundleRoot, 'kernel/panel.js'), 'utf8');
@@ -6471,4 +6499,3 @@ for (const d of cleanups) fs.rmSync(d, { recursive: true, force: true });
 console.log(`
 ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
-

@@ -18,7 +18,7 @@ Harness Kit 是 DeepSeek Harness 的多 Agent 工程流程插件：它把方案�
 
 ## 在 DSH 中安装
 
-Harness Kit 是 **DSH 插件包**，不是独立应用。请安装到 DeepSeek Harness（DSH 0.2.x，带 Web 客户端；工作区向导会检查 `git` 和 `Python 3`）。
+Harness Kit 是 **DSH 插件包**，不是独立应用。请安装到 DeepSeek Harness（DSH 0.2.x / 0.3.x，带 Web 客户端；工作区向导会检查 `git` 和 `Python 3`）。
 
 ### 应用内安装（推荐）
 
@@ -43,7 +43,7 @@ dsh plugin --profile desktop add /绝对路径/HarnessKit
 
 安装后侧栏会出现 Harness Kit 面板。插件每小时检查一次 npm 最新版本；有新版本时顶栏会提示，更新仍需在 Plugins 页手动确认。还需要先创建一个工作区，才能使用任务、流程和审批功能。
 
-要求：DSH 0.2.x，带 Web 客户端（Desktop 或 `dsh web`）；`git` 与 `Python 3`（向导会检查并给出安装命令）；一个 DSH 会话工作目录作为 Harness 工作区。
+要求：DSH 0.2.x / 0.3.x，带 Web 客户端（Desktop 或 `dsh web`）；`git` 与 `Python 3`（向导会检查并给出安装命令）；一个 DSH 会话工作目录作为 Harness 工作区。
 
 ---
 
@@ -305,7 +305,7 @@ AI 写得越快，需要看的越多。固定角色让 CR/TE 各自只做一件�
 
 ## 兼容性与已知限制
 
-- 声明 DSH 范围 `>=0.2.0 <0.3.0`；DSH 0.3 发布后需要新的插件版本
+- 声明 DSH 范围 `>=0.2.0 <0.4.0`（已在 0.2.2-rc.5、0.3.0-rc.1 验证）
 - 面板是 Web 端功能；命令与护栏在加载 Host 插件的 profile 中可用
 - 内置 `ai-coding` 内容包与面板文案以中文为主；角色/流程是纯文件，可按项目覆写
 - 暂不支持 MCP 宿主（Claude Code / WorkBuddy 等），当前聚焦 DSH

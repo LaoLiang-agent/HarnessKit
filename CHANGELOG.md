@@ -15,6 +15,15 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ### Fixed
 
+- **DSH 0.3.0 面板路由全部 500，插件“打不开”**：0.3.0 移除了
+  `connection.requestRejection`，`guardPanelHandler` 因此对每个 `/harness-kit/*`
+  返回 500，面板一直停在“加载失败”。现在优先使用 webServer 准入后传入的 `peer`，
+  自管理 handler 走 `connection.admit()`，0.2.x 回退 `requestRejection()`；
+  `engines.dsh` 同步放宽到 `>=0.2.0 <0.4.0`（0.3.0 正式版不再被 `<0.3.0` 拒绝）。
+- **DSH 0.3.0 冷会话上下文压力丢失**：`sessionQuery.inspectSession` 被移除后，
+  归档指标里非 live 会话的 `contextPressure` 一直是 `null`。改为读
+  `observeSession` 的 `contextPressure` wire 投影（用完释放 observation 租约）；
+  0.2.x 仍回退 `inspectSession`。
 - **企业透明加密让看板从 8 行变成 1 行，`/hk-sync` 把截断推给全队**：`b72e582` 里
   `tasks/liangjingjie/board.md` 从 4576 字节（表头 + 8 行）被提交成 80 字节单行。根因是
   Windows 机器的透明加密客户端（文件头 `%TSD-Header-###%`，ipguard/wintsd 一类）让 git/node
@@ -942,4 +951,3 @@ First public release.
 [0.1.2]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.1.2
 [0.1.1]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.1.1
 [0.1.0]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.1.0
-
