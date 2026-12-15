@@ -6,6 +6,8 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.15] - 2026-12-15
+
 ### Fixed
 
 - **review 模式下 fix 直通任务被提示运行 `/hk-apply`，执行后报「缺少 proposal.md」**：PM 角色定义的
@@ -931,7 +933,8 @@ First public release.
 - Screenshots of the war-room panel, the new-workspace wizard and the task dialog, rendered from a
   sample workspace; declared in `screenshots.json` for marketplace storefronts.
 
-[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.14...HEAD
+[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.15...HEAD
+[0.3.15]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.15
 [0.3.14]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.14
 [0.3.13]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.13
 [0.3.12]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.12
