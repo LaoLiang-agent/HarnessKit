@@ -211,6 +211,8 @@ section('hk-fix 直通');
   const fixClaim = fs.readFileSync(path.join(ws, '.harness/tasks/claims.json'), 'utf8').trim().split('\n')
     .map((x) => JSON.parse(x)).find((x) => x.task === 'login-bug');
   ok('fix 立项即写入任务所属', fixClaim && typeof fixClaim.by === 'string' && fixClaim.by.length > 0);
+  const applyErr = await run('hk-apply', 'login-bug', ws, []);
+  ok('fix 直通任务运行 /hk-apply → 指引在会话中回复通过', applyErr.kind === 'error' && applyErr.text.includes('fix 直通任务') && applyErr.text.includes('不要运行 /hk-apply'));
   const again = await run('hk-fix', 'login-bug 重复', ws, []);
   ok('任务目录已存在 → 拒绝重复', again.kind === 'error');
 }

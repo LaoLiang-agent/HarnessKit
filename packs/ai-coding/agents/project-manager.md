@@ -209,7 +209,7 @@ LOG_FILE=<仓库根绝对路径>/.harness/.logs/<TASK_NAME>/worker-<role>.log
 apply-mode 决定 CR PASS 后是否进入人工审查点：
 
 - **auto 模式**（默认）：CR PASS → PM 直接调度 TE
-- **review 模式**：CR PASS → PM 用 `update_board.py <任务> --status CR_REVIEW_PENDING` 更新看板，输出 code-review.md 摘要，提示人审阅 → 人运行 `/hk-apply <任务>` 续接 → PM 检测 `CR_REVIEW_PENDING` 跳过 Dev+CR 直接调度 TE
+- **review 模式**：CR PASS → PM 用 `update_board.py <任务> --status CR_REVIEW_PENDING` 更新看板，输出 code-review.md 摘要，提示人审阅 → 人续接：全流程任务运行 `/hk-apply <任务>`；**fix 直通任务（无 proposal.md）不能运行 `/hk-apply`**，由人在会话中直接回复“通过”/“继续” → PM 检测 `CR_REVIEW_PENDING` 跳过 Dev+CR 直接调度 TE
 
 **模式优先级**：proposal.md 的 `flow-mode` > `.harness/kit.json` 的 `applyMode`（面板设置页可改）> 默认 auto
 

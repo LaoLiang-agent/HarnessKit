@@ -183,7 +183,7 @@ proposal.md、bugfix.md、spec-template.md、memory 条目模板等，纯文本�
 | `/hk-init` | 工作区初始化：探测 sources、生成 `.harness/` 骨架、绑定资产 git 仓库、选择内容包 | harness-init |
 | `/hk-new <任务> <描述>` | 启动新任务：脚手架 deliverables 目录 + 打磨 proposal | harness-bootstrap |
 | `/hk-propose <任务>` | 执行流程 propose 阶段 | harness-propose |
-| `/hk-apply <任务> [反馈]` | 执行 apply 阶段（支持 review 模式续接） | harness-apply |
+| `/hk-apply <任务> [反馈]` | 执行 apply 阶段（全流程任务；支持 review 模式续接） | harness-apply |
 | `/hk-archive <任务>` | 归档：Spec/Memory Merge + 收档 + 清活目录 | harness-archive |
 | `/hk-fix <任务> <描述>` | 缺陷直通流程 | harness-fix |
 | `/hk-sync` | 资产 git 同步（pull --rebase + push） | 新增 |

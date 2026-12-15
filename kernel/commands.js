@@ -794,7 +794,10 @@ async function hkApply({ agent, rawInput }) {
   const taskDir = path.join(harnessDir(ws), 'deliverables', task);
   const proposalPath = path.join(taskDir, 'proposal.md');
   if (!fs.existsSync(proposalPath)) {
-    return err(`任务 ${task} 缺少 proposal.md：/hk-apply 只服务全流程任务；fix 直通的质量门后直接继续，无需本命令。`);
+    if (fs.existsSync(path.join(taskDir, 'bugfix.md'))) {
+      return err(`任务 ${task} 是 fix 直通任务（无 proposal.md）：review 模式下请人直接在会话里回复“通过”/“继续”续接，不要运行 /hk-apply（该命令只服务全流程任务）。`);
+    }
+    return err(`任务 ${task} 缺少 proposal.md：/hk-apply 只服务全流程任务；简单 bug 修复请用 /hk-fix。`);
   }
   const proposal = fs.readFileSync(proposalPath, 'utf8');
   const approval1 = resolveVerdict(ws, task, 'approval-1', legacyApproval1(proposal) ? 'APPROVED' : null);

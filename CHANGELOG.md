@@ -6,6 +6,12 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **review 模式下 fix 直通任务被提示运行 `/hk-apply`，执行后报「缺少 proposal.md」**：PM 角色定义的
+  review 续接说明改为区分任务类型——`/hk-apply` 只服务全流程任务，fix 直通任务由人在会话中直接回复
+  “通过”/“继续”；`/hk-apply` 的缺 `proposal.md` 报错识别到 `bugfix.md` 时也会给出这一指引。
+
 ## [0.3.14] - 2026-12-13
 
 ### Added
