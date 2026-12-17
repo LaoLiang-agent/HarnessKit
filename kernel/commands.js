@@ -398,7 +398,7 @@ async function hkInit({ agent, rawInput }) {
       const pm = resolveRole(ws, kit, 'project-manager');
       const prompt = compileFlowPrompt(loaded.flow, {
         task: '工程初始化',
-        desc: '探测子工程技术栈与结构，按三档生成文档（minimal: AGENTS+build；standard: +CODE_STANDARDS；full: +模块文档）；未知技术栈走 generic 模板并标注；再与人协作补齐 build.json 命令并实跑编译+启动验证；CodeGraph 可选（默认不自动全局安装）—— 原 /harness-init 流程',
+        desc: '探测子工程技术栈与结构，按三档生成文档（minimal: AGENTS+build；standard: +CODE_STANDARDS；full: +模块文档）；未知技术栈走 generic 模板并标注；再与人协作补齐 build.json 命令并实跑编译+启动验证—— 原 /harness-init 流程',
         flowFile: loaded.file,
         artifacts: '各子工程（生成清单见 .harness/.logs/workflow/harness-init-plan.json）',
         roleSections: pm ? `### PM 角色（你立即切换到此身份）\n\n${pm.body}` : undefined,
@@ -1968,7 +1968,7 @@ async function hkDoctor({ agent, rawInput, ctx }) {
   const assetChecks = [
     'scripts/harness_init.py', 'scripts/harness.py', 'scripts/lib.py',
     'scripts/verify.py', 'scripts/spec_lint.py', 'scripts/env_auto.py',
-    'scripts/check_codegraph.py', 'scripts/run_field.py', 'scripts/codebase_guide_init.py',
+    'scripts/run_field.py', 'scripts/codebase_guide_init.py',
     'scripts/update_board.py', 'scripts/memory_index.py', 'scripts/te_lease.py', 'scripts/template.py',
     'rules/code-standards.md', 'specs/spec-template.md', 'memory/templates/entry.md',
     'memory/README.md', 'memory/cold.md',
@@ -2076,8 +2076,6 @@ async function hkDoctor({ agent, rawInput, ctx }) {
   }
   const py = await runPython(['--version'], { timeoutMs: 10_000 });
   lines.push(`- Python 3：${py.code === 0 ? `✅ ${py.stdout.trim()}` : '❌ 不可用（init 探测/校验脚本需要）'}`);
-  const cg = await run('codegraph', ['--version'], { timeoutMs: 15_000 });
-  lines.push(`- codegraph CLI：${cg.code === 0 ? `✅ ${cg.stdout.trim().split('\n')[0]}` : '⚠️ 未安装（init 的 CodeGraph 阶段会自动 npm install -g，需人批准）'}`);
   return ok(lines.join('\n'));
 }
 
@@ -2300,7 +2298,7 @@ export function registerCommands(ctx) {
   const defs = [
     { name: 'hk', description: 'Harness Kit 统一入口：init / task / close / doctor / verdict / approve', hint: '[init|task|close|doctor|verdict|approve] …', handler: hkUmbrella },
     { name: 'hk-setup', description: '收集代码仓库并登记 kit.json（--add <url> [--name n] [--path p] [--role r] [--branch b]）', hint: '[--add <git-url> …]', handler: hkSetup },
-    { name: 'hk-init', description: '初始化 .harness 骨架/资产仓库绑定/脚本模板物化，并编排子工程文档与 CodeGraph 索引生成（幂等）', hint: '[--assets <url|init|local>] [--branch <分支>]', handler: hkInit },
+    { name: 'hk-init', description: '初始化 .harness 骨架/资产仓库绑定/脚本模板物化，并编排子工程文档生成（幂等）', hint: '[--assets <url|init|local>] [--branch <分支>]', handler: hkInit },
     { name: 'hk-fix', description: '启动轻量 fix 直通任务：脚手架 + PM 编排剧本', hint: '[任务名] <一句话描述> [--file <文件或目录>]... [--base <仓:分支,…>] [--full|--light] [--auto]', handler: hkFix },
     { name: 'hk-new', description: '启动全流程任务（Bootstrap）：proposal 脚手架 + 需求澄清/profile 判定/定稿编排', hint: '[任务名] <需求描述> [--file <文件或目录>]... [--base <仓:分支,…>] [--auto]', handler: hkNew },
     { name: 'hk-propose', description: '执行 propose 方案阶段（BA→SA→RR→审批1，按 proposal profile）', hint: '[任务名] [--base <仓:分支,…>]', handler: hkPropose },

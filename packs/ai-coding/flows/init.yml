@@ -88,14 +88,6 @@ stages:
       - 仅当 tier=full 时执行；standard/minimal 跳过，并在汇报中说明「模块文档未生成（非 full 档）」
       - 按 plan 中缺失的模块清单派发 subagent（模板用 `python3 .harness/scripts/template.py <模板目录>/module-AGENTS.tmpl`，不存在时 module-CLAUDE.tmpl / app-AGENTS.tmpl / app-CLAUDE.tmpl），输出 <模块>/AGENTS.md；模块已有 AGENTS.md 或 CLAUDE.md 任一则跳过，每批最多 5 个并行，避免上下文爆炸
       - 每个 prompt 自包含：模板全文 + 模块路径 + 输出路径
-  - name: CodeGraph 索引
-    actor: PM
-    do:
-      - 读 .harness/kit.json 的 codegraph.enabled（缺省 true）；为 false → 跳过并记录「已禁用」
-      - 先运行 `python3 .harness/scripts/check_codegraph.py --sync --all --optional`（默认不自动安装；缺失时只 WARN）
-      - 若 WARN 显示 codegraph CLI 未安装，用 ask_user_question 询问：安装固定版本并建索引（执行 `npm install -g @colbymchenry/codegraph@^1.4.0`，需人确认） / 跳过索引；question 以「HK:CodeGraph」开头
-      - 人同意安装后运行 `python3 .harness/scripts/check_codegraph.py --sync --all --optional --allow-install`
-      - 失败/跳过不阻断初始化完成，但必须在总览中如实标注；禁止假装成功
   - name: 完整性校验
     actor: PM
     do:
@@ -106,6 +98,6 @@ stages:
     do:
       - 对每个子工程运行 `python3 .harness/scripts/harness.py env-auto <子工程名> --check`，汇总运行环境体检结果报人
 after:
-  - 向人汇报初始化总览：每个子工程生成了什么、跳过了什么（档位/模块/CodeGraph/AGENTS 缺口）、build.json 补齐了哪些键、编译/启动验证结论（✅通过 / ⚠️未验证及原因）、遗留 WARN 清单
+  - 向人汇报初始化总览：每个子工程生成了什么、跳过了什么（档位/模块/AGENTS 缺口）、build.json 补齐了哪些键、编译/启动验证结论（✅通过 / ⚠️未验证及原因）、遗留 WARN 清单
   - 验证未通过或未声明的子工程不视为初始化失败：如实列出，并指引「修正 <子工程>/.harness/build.json 后手工复验：python3 .harness/scripts/harness.py run-field <子工程> compile|start」
   - 根 AGENTS.md 只描述工作区资源与子工程地图，构建/启动命令的权威来源永远是各子工程 .harness/build.json —— 不要把命令抄回 AGENTS.md

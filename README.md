@@ -63,13 +63,11 @@ would otherwise rediscover every time:
 - per-repository `AGENTS.md` (or an existing `CLAUDE.md`) and `<repo>/.harness/build.json`
 - `docs/CODE_STANDARDS.md` (standard/full) and module-level `AGENTS.md` (full only)
 - `codebase-guide/`: workspace architecture skeleton; the sub-project map is maintained by init, prose is filled in on demand
-- per-repository `.codegraph/` (optional): class, method and call-chain indexes
 - `.harness/scripts`, `rules`, `templates`: board, health checks, spec lint and coding baselines
 
 Initialization comes in three tiers: `minimal` (AGENTS + build), `standard` (+ coding rules) and
 `full` (+ module docs). Dedicated templates cover Java Maven / Gradle, .NET, Vue / uni-app, Node (React / Next / Nest / Express), Go, Python and Rust. Unsupported stacks use a clearly marked generic template with a deliberately small footprint. You confirm the plan before anything is written; existing files are skipped and
-`build.json` only gains missing keys and never overwrites custom values. CodeGraph is not installed globally by default; you are asked
-whether to install it or skip.
+`build.json` only gains missing keys and never overwrites custom values.
 
 ---
 
@@ -397,7 +395,7 @@ rework and handover cost earlier instead of removing them.
 **Is it worth it for a solo developer?**
 Yes. Solo work loses context and rhythm most easily: the harness keeps each round's specs, lessons
 and decisions in files, so the next session does not start from zero. The CR/TE roles act as a fixed
-second pass, and the generated `AGENTS.md` (or existing `CLAUDE.md`), `build.json` and an optional CodeGraph index save the AI from
+second pass, and the generated `AGENTS.md` (or existing `CLAUDE.md`) and `build.json` save the AI from
 re-reading the project every time.
 
 **Do I have to use the full flow?**

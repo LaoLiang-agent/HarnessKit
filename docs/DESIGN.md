@@ -554,6 +554,8 @@ harness-kit/
 
 **2026-12-11 看板被透明加密写坏（8 行 → 1 行）**：`tasks/liangjingjie/board.md` 在 Windows 机器的 `hk-sync` 里从 4576 字节被提交成 80 字节单行，6 条 DONE 历史从全队看板消失。根因不在看板逻辑：该机器装了企业透明加密（文件头 `%TSD-Header-###%`），git/node 不在受信进程里，读盘拿到密文或半写入内容（12-04 已实测把整批文件当密文提交、18 秒后又变回明文；12-09/12-10 的看板是「明文 + 2078 个 NUL」的补零形态；git 因此把该文件当 binary）。08:55 归档 `apps-component-phm-device` 时 `updateBoard` 读到 0 字节文件，走「新行」分支只追加一行、没有表头；08:56 `/hk-sync` 的 `git add -A` 把结果提交推送，10:22 归档 alarm-2 又往这个裸行文件里追加一行。修复三层：① 环境——工作区（或 `git.exe`/`node.exe`）加入加密客户端白名单/排除目录；② 写入侧——`updateBoard` 拒绝写密文/NUL 看板（错误回显到命令结果），空文件按模板重建、无表头分片先补表头；③ 同步侧——`syncAssets` 在 `git add` 前用 `kernel/board-guard.js` 校验加密/NUL/相对 HEAD 丢行，命中即拒绝提交（`--allow-board-loss` 显式放行），`commitArchiveAssets` 同样不提交坏看板；`/hk-doctor` 增加「看板完整性」「透明加密」两行。丢失的 6 行已从 `b72e582^` 明文段恢复（资产提交 `04d6a2f`）。
 
+**2026-12-17 移除 CodeGraph**：最近任务审计显示 CodeGraph 只有预检脚本在跑，真正的 `codegraph explore` 全部失败（索引只在主工作树的 `services/<端>/.codegraph`，任务 worktree 中没有；根目录也没有索引），且索引损坏/锁文件已造成过 preflight 卡死。去掉：① 插件内 `check_codegraph.py`、`lib.py` 的安装/版本辅助、`harness_init.py` 的 codegraph 配置/计划字段、init 流程步骤、PM 前置检查与 BA/SA/CR 读取清单、doctor 环境检查、生成根 `AGENTS.md` 的 L3 行与 CodeGraph 指引；② 用户文档与初始化三档描述；③ 对应测试。索引约 600MB，另由使用方清掉本机 `.codegraph` 与 CLI；历史 CHANGELOG/memory/归档与设计记录保留。
+
 ---
 
 ## 附录 A：可行性核验记录（2026-11-09，DSH 0.2.1-rc.5）

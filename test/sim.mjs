@@ -88,14 +88,14 @@ section('hk-init 骨架/物化/幂等/编排');
   ok('verify.py 物化（非子模块布局可跳过阶段1/2）', (() => { const p = path.join(ws, '.harness/scripts/verify.py'); return fs.existsSync(p) && fs.readFileSync(p, 'utf8').includes('非子模块布局'); })());
   ok('rules/code-standards.md 物化（跨端编码底线）', (() => { const p = path.join(ws, '.harness/rules/code-standards.md'); return fs.existsSync(p) && fs.readFileSync(p, 'utf8').includes('注入防护'); })());
   ok('spec_lint.py 物化（扁平/目录双布局）', (() => { const p = path.join(ws, '.harness/scripts/spec_lint.py'); return fs.existsSync(p) && fs.readFileSync(p, 'utf8').includes('specs/<domain>.md'); })());
-  ok('codebase-guide/index.md 路由表骨架', fs.readFileSync(path.join(ws, '.harness/codebase-guide/index.md'), 'utf8').includes('知识分布三层模型'));
+  ok('codebase-guide/index.md 路由表骨架', fs.readFileSync(path.join(ws, '.harness/codebase-guide/index.md'), 'utf8').includes('知识分布两层模型'));
   // 包资产契约：PM 前置检查不得硬依赖未随包物化的 check_harness.py；归档门禁指向随包的 spec_lint.py；shim 按存在性过滤
   const packAssets = path.join(bundleRoot, 'packs/ai-coding');
   const pmContract = fs.readFileSync(path.join(packAssets, 'agents/project-manager.md'), 'utf8');
-  ok('PM 契约前置检查不硬依赖 check_harness.py', !pmContract.includes('必须先运行 `python3 .harness/scripts/check_harness.py') && pmContract.includes('check_codegraph.py --sync --all'));
+  ok('PM 契约前置检查不硬依赖 check_harness.py 且不要求 CodeGraph', !pmContract.includes('必须先运行 `python3 .harness/scripts/check_harness.py') && !/codegraph/i.test(pmContract));
   ok('PM 契约归档门禁指向 spec_lint.py', pmContract.includes('spec_lint.py` PASS'));
   ok('harness.py shim 按存在性过滤命令', fs.readFileSync(path.join(packAssets, 'assets/scripts/harness.py'), 'utf8').includes('def available()'));
-  ok('steer init 剧本（含探测/确认/CodeGraph）', steered.length === 1 && steered[0].includes('harness_init.py --detect') && steered[0].includes('生成确认') && steered[0].includes('CodeGraph'));
+  ok('steer init 剧本（含探测/确认）', steered.length === 1 && steered[0].includes('harness_init.py --detect') && steered[0].includes('生成确认') && !/codegraph/i.test(steered[0]));
   // scripts 是 pack 管理运行时（能区分插件写入 vs 手改：手改保留并提示）；模板内置、不物化
   fs.writeFileSync(path.join(ws, '.harness/scripts/harness_init.py'), '# user modified\n');
   // 旧工作区遗留的物化副本：init 备份后清理，不再生成
@@ -6183,12 +6183,6 @@ section('初始化：多语言探测 / 三档生成 / build 建议');
   fs.writeFileSync(path.join(ws, 'services/web/.harness/build.json'), JSON.stringify(webBuild, null, 2));
   execFileSync(python, [script, '--write-build', 'web'], { cwd: ws, encoding: 'utf8' });
   ok('人工改过的非默认 compile 不被覆盖', JSON.parse(fs.readFileSync(path.join(ws, 'services/web/.harness/build.json'), 'utf8')).compile === 'custom-build');
-
-  // CodeGraph 可选：没有 codegraph/npm 时 --optional 不阻断
-  const cg = execFileSync(python, [path.join(ws, '.harness/scripts/check_codegraph.py'), '--all', '--optional'], {
-    cwd: ws, encoding: 'utf8', env: { ...process.env, PATH: '/nonexistent' },
-  });
-  ok('CodeGraph 缺失时 optional 只 WARN', cg.includes('不自动全局安装') && !cg.includes('📦 codegraph 未安装，安装:'));
 
   // 恢复默认档位，避免 full 计划的临时 tier 影响校验断言
   execFileSync(python, [script, '--detect'], { cwd: ws, encoding: 'utf8' });

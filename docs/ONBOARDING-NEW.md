@@ -273,7 +273,6 @@ mkdir -p ~/work/<project>-harness
 - `docs/CODE_STANDARDS.md`（标准/完整档）；
 - `codebase-guide/` 架构骨架；
 - 模块级文档（完整档）；
-- 可选的 `.codegraph/` 索引。
 
 初始化分三档：`minimal`（AGENTS + build）、`standard`（+ 编码规范）、`full`（+ 模块文档）。内置 Java Maven/Gradle、.NET、Vue/uni-app、Node、Go、Python、Rust 模板；未知技术栈走通用模板。
 
@@ -281,7 +280,6 @@ mkdir -p ~/work/<project>-harness
 
 - 生成前会给你计划确认；
 - 已有文件跳过，`build.json` 只补缺失键，不覆盖人工定制；
-- CodeGraph 默认不自动全局安装，会问你是否安装；**不装也能用**，只是少一个代码索引能力；
 - 初始化编排可能跑编译/启动验证，失败不等于工作区不可用；按报告修 `build.json` 或找各端负责人。
 
 生成的文件先 review 再提交。子工程里的 `AGENTS.md` / `.harness/build.json` 如果团队跟踪，就按代码仓库规范提交；至少不要把它误当成本机配置。根目录 `AGENTS.md` 通常不跟代码仓库走。

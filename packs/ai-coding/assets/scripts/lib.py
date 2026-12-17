@@ -39,7 +39,7 @@ def is_ci() -> bool:
 def _resolve_exe(cmd):
     """把 argv[0] 解析为绝对路径。
 
-    Windows 下 npm/codegraph 等是 .cmd/.bat 垫片，靠 PATHEXT 展开是 shell 的行为，
+    Windows 下 npm 等命令是 .cmd/.bat 垫片，靠 PATHEXT 展开是 shell 的行为，
     CreateProcess 不认裸名 → 直接传裸名会 FileNotFoundError [WinError 2]。
     shutil.which 按 PATHEXT 解析，拿到 .cmd 全路径后 CreateProcess 才能执行。
     """
@@ -949,7 +949,6 @@ def detect_project(service_path, name: str = "", source=None) -> dict:
         "needs_manual": tkind != "dedicated",
         "tier": tier,
         "modules": detect_modules(p, stype, tdir),
-        "codegraph": "EXISTS" if (p / ".codegraph").is_dir() else "MISSING",
         "warnings": warnings,
     }
     descriptor["build_suggestion"] = infer_build(descriptor)
@@ -1398,76 +1397,6 @@ def pick_services(all_names: list, spec):
     unknown = [s for s in wanted if s not in all_names]
     return [n for n in all_names if n in wanted], unknown
 
-
-# ─── CodeGraph ────────────────────────────────────────────────────
-# CodeGraph 是可选增强：默认不自动全局安装，只有调用方显式 allow_install=True 才装。
-# 安装固定 major 版本，避免未来 CLI 破坏命令；钩子场景可传 respect_cooldown。
-CODEGRAPH_PKG = "@colbymchenry/codegraph"
-CODEGRAPH_PIN_DEFAULT = "^1.4.0"
-_INSTALL_COOLDOWN = 10 * 60  # 冷却秒数
-CODEGRAPH_COOLDOWN_FILE = ROOT / ".harness" / ".logs" / ".codegraph-install-cooldown"
-
-
-def codegraph_path() -> str:
-    """codegraph 可执行文件路径；未安装返回空串。"""
-    return shutil.which("codegraph") or ""
-
-
-def codegraph_version() -> str:
-    exe = codegraph_path()
-    if not exe:
-        return ""
-    r = run([exe, "--version"])
-    return (r.stdout or r.stderr or "").strip().splitlines()[0] if r.returncode == 0 else ""
-
-
-def codegraph_install_spec(pin=None) -> str:
-    pin = (pin or os.environ.get("HK_CODEGRAPH_PIN") or CODEGRAPH_PIN_DEFAULT).strip()
-    return f"{CODEGRAPH_PKG}@{pin}" if pin else CODEGRAPH_PKG
-
-
-def ensure_codegraph(verbose=True, respect_cooldown=False, allow_install=False, pin=None) -> tuple:
-    """确保 codegraph 已安装；**默认不自动全局安装**。
-
-    2026-11 多语言适配：Java/.NET 机器可能没有 npm，自动 `npm install -g` 会让初始化
-    卡在可选能力上。只有调用方（人确认后）显式传 allow_install=True 才安装，并固定
-    major 版本（默认 ^1.4.0），避免未来 CLI 破坏命令。
-
-    :return: (ok: bool, msg: str)。ok=False 时 msg 含手动安装指引。
-    """
-    if codegraph_path():
-        return True, ""
-    spec = codegraph_install_spec(pin)
-    if not allow_install:
-        return False, (f"codegraph 未安装（不自动全局安装）。安装: npm install -g {spec}；"
-                       f"或在初始化中确认后重试")
-    if respect_cooldown:
-        try:
-            if CODEGRAPH_COOLDOWN_FILE.is_file() and \
-                    time.time() - CODEGRAPH_COOLDOWN_FILE.stat().st_mtime < _INSTALL_COOLDOWN:
-                return False, (f"codegraph 未安装（自动安装失败后冷却期内，稍后会自动重试）；"
-                               f"手动安装: npm install -g {spec}")
-        except OSError:
-            pass
-    if verbose:
-        print(f"  📦 codegraph 未安装，安装: npm install -g {spec}")
-    try:
-        r = subprocess.run(_resolve_exe(["npm", "install", "-g", spec]),
-                           capture_output=True, text=True, encoding="utf-8", errors="replace")
-    except FileNotFoundError:
-        return False, f"未找到 npm 命令；请先安装 Node.js/npm，再执行: npm install -g {spec}"
-    if r.returncode == 0 and codegraph_path():
-        if verbose:
-            print(f"  ✅ codegraph 已安装: {codegraph_path()}")
-        return True, ""
-    try:
-        CODEGRAPH_COOLDOWN_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CODEGRAPH_COOLDOWN_FILE.write_text(time.strftime("%Y-%m-%dT%H:%M:%S"), encoding="utf-8")
-    except OSError:
-        pass
-    detail = (r.stderr or r.stdout or "").strip().splitlines()
-    tail = "；".join(detail[-2:]) if detail else f"npm exit {r.returncode}"
-    return False, f"codegraph 自动安装失败（{tail}）。手动安装: npm install -g {spec}"
 
 # ─── 看板「分支」列 helper（fix 流程用）──────────────────────────
 def _board_rows(root: Path) -> list:

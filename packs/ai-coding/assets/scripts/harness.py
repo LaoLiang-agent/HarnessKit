@@ -8,7 +8,7 @@ from pathlib import Path
 SCRIPTS = {
     "verify": "verify", "sync": "sync", "check-branch": "check_branch",
     "create-feat-branch": "create_feat_branch", "build-baseline": "build_baseline",
-    "check-harness": "check_harness", "check-codegraph": "check_codegraph",
+    "check-harness": "check_harness",
     "env-auto": "env_auto", "run-field": "run_field", "harness-init": "harness_init",
     "stage-doc": "stage_doc", "init-task": "init_task",
     "spec-merge": "spec_merge", "archive": "archive", "spec-lint": "spec_lint",

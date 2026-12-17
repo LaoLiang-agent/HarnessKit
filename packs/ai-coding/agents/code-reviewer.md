@@ -23,7 +23,6 @@ Agent 契约（本文件）定义审查策略——3 大类审查（框架模式
 - services/<改动的端>/AGENTS.md（优先）或 CLAUDE.md（兼容）                           # **检查项来源**：框架约定、关键模式、出错高发区
 - services/<改动的端>/docs/CODE_STANDARDS.md（如有）       # **检查项来源**：端级编码规范
 - .harness/rules/code-standards.md                        # 通用编码底线
-- codegraph explore（按需）                               # 影响范围与调用链分析
 
 ## 产出（Outputs）
 - deliverables/<任务名>/code-review.md                   # 审查报告（含动态检查项 + 问题分级 + 归属路由 + 可复用经验）

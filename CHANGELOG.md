@@ -6,6 +6,15 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+### Removed
+
+- **CodeGraph 集成整体移除**：`check_codegraph.py`、`lib.py`/`harness_init.py` 的 CodeGraph 安装与
+  计划字段、`/hk-init` 的索引生成步骤、PM 开工前置检查、BA/SA/CR 的 `codegraph explore`
+  读取项、`/hk-doctor` 的环境探测，以及生成根 `AGENTS.md` 中的 L3 行与 CodeGraph 指引全部删除。
+  任务 worktree 没有索引导致查询必然失败，预检索引却占用约 600MB 并出现过损坏卡死；历史
+  CHANGELOG、memory 与归档记录保留。旧工作区的物化脚本 `.harness/scripts/check_codegraph.py`
+  与 `.codegraph/` 索引由使用方自行清理。
+
 ## [0.3.15] - 2026-12-15
 
 ### Fixed

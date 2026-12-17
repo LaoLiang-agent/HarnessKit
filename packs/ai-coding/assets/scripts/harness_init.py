@@ -76,15 +76,6 @@ def _file_status(path: Path, rel: str) -> str:
     return "EXISTS" if (path / rel).is_file() else "MISSING"
 
 
-def _codegraph_config(root: Path) -> dict:
-    kit = lib.read_json(root / ".harness" / "kit.json")
-    cfg = kit.get("codegraph") if isinstance(kit.get("codegraph"), dict) else {}
-    return {
-        "enabled": cfg.get("enabled", True) is not False,
-        "pin": cfg.get("pin") or "^1.4.0",
-    }
-
-
 def _missing_sections(project: dict) -> list:
     ref = lib.instruction_file(Path(project["path_abs"]))
     if ref is None:
@@ -99,7 +90,6 @@ def generate_plan(root: Path, tier_override: str = "") -> dict:
     if tier_override and tier_override not in TIER_ORDER:
         raise ValueError(f"非法 tier：{tier_override}（可选 minimal/standard/full）")
     refs, warnings = lib.enumerate_projects(root)
-    cg_cfg = _codegraph_config(root)
     subprojects = []
 
     for ref in refs:
@@ -115,7 +105,6 @@ def generate_plan(root: Path, tier_override: str = "") -> dict:
         project["tier"] = tier
         project["tier_source"] = "cli" if tier_override else ("source" if ref["source"].get("tier") else "default")
         project["modules_enabled"] = tier == "full"
-        project["codegraph_enabled"] = cg_cfg["enabled"] and ref["source"].get("codegraph", True) is not False
 
         root_files = {
             ".harness/build.json": {
@@ -156,7 +145,6 @@ def generate_plan(root: Path, tier_override: str = "") -> dict:
         "schema": 2,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "root": str(root),
-        "codegraph": cg_cfg,
         "summary": summary,
         "warnings": warnings + [w for p in subprojects for w in p.get("warnings", [])],
         "missing_sources": missing,
@@ -190,8 +178,6 @@ def _print_interactive(root: Path, plan: dict) -> int:
             if ms:
                 suffix += f"；缺章节 ({', '.join(ms)})"
             print(f"  {'✅' if fi['status'] == 'EXISTS' else '⬜'} {fk}: {fi['status']}{suffix}")
-        print(f"  {'✅' if sp['codegraph'] == 'EXISTS' else '⬜'} codegraph: {sp['codegraph']}"
-              f"{'' if sp['codegraph_enabled'] else '（已禁用）'}")
         if sp["modules"]:
             print(f"  📦 模块 ({len(sp['modules'])}，{'full 档生成' if sp['modules_enabled'] else '当前档不生成'})")
         if flags:
