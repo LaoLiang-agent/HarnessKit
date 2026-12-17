@@ -521,29 +521,16 @@ export async function compactIdleSessions({
         }
       } catch (cause) {
         const message = String(cause?.message ?? cause);
-        // 轮次进行中（agent 非空闲）：compactNow 不允许时，退回「上一轮之前」的区间直接
-        // compactRegion——和轮首压缩同一条路径，不要求空闲。否则长时间在轮内的会话
-        // 永远等不到窗口（2026-11-30 实测：PM 4 小时 0 次压缩）。
         const busy = /already has active work|busy|idle/i.test(message);
-        const range = busy && typeof compaction.compactRegion === 'function'
-          ? selectTurnStartRange(owner.agent.session)
-          : null;
-        if (range === null) {
-          recordCompactionAttempt(ws, owner.task, { kind: 'idle', reason: busy ? 'busy' : 'error', before, budget });
-          if (!busy) logger?.warn?.(`harness-kit 上下文压缩失败：${owner.task} → ${message}`);
-          continue;
-        }
-        try {
-          result = await compaction.compactRegion(range.start, range.end, owner.agent, new AbortController().signal);
-        } catch (fallbackCause) {
-          recordCompactionAttempt(ws, owner.task, { kind: 'idle', reason: 'busy', before, budget });
-          logger?.warn?.(`harness-kit 上下文压缩（忙时区间）失败：${owner.task} → ${fallbackCause?.message ?? fallbackCause}`);
-          continue;
-        }
-        if (result === null) {
-          recordCompactionAttempt(ws, owner.task, { kind: 'idle', reason: 'busy', before, budget });
-          continue;
-        }
+        // 轮次进行中（agent 非空闲）只留痕跳过：绝不能在这里带外调 compactRegion。
+        // agent loop 不会 await 它，摘要期间新写入的 step/assistant 事件会改变 surface，
+        // 「session surface changed during summarization」之后 compaction/end 会晚于
+        // turn/end，留下 turn/end crosses an open compaction，新版 DSH 会拒绝加载整个会话
+        // （2026-12-16 fix-data-fabric-makeup-bug 实测）。下一轮 step 1 的 pre-step 会
+        // await 压缩；空闲后的 tick 也仍会走 compactNow。
+        recordCompactionAttempt(ws, owner.task, { kind: 'idle', reason: busy ? 'busy' : 'error', before, budget });
+        if (!busy) logger?.warn?.(`harness-kit 上下文压缩失败：${owner.task} → ${message}`);
+        continue;
       }
       const entry = {
         at: new Date(now).toISOString(),

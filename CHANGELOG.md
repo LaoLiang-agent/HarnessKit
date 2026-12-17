@@ -6,6 +6,15 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **上下文压缩在轮次中异步改会话，导致会话打开报 `turn/end crosses an open compaction`**：空闲巡检在
+  `compactNow` 返回 busy 时，原来会退回到不经过 agent loop await 的 `compactRegion` 直接压缩。摘要期间
+  agent 仍继续写 step/assistant 事件，surface 变化让摘要失败，`compaction/end` 在 `turn/end` 之后才落盘，
+  新版 DSH 的 v4 校验会因此拒绝加载整个会话（2026-12-16 fix-data-fabric-makeup-bug 实测）。
+  现在忙时只记 `busy` 并跳过，等下一轮 `agent/pre-step`（await）或空闲后的 `compactNow` 再压；补了
+  「忙时不允许带外调用 `compactRegion`」的回归断言。
+
 ### Removed
 
 - **CodeGraph 集成整体移除**：`check_codegraph.py`、`lib.py`/`harness_init.py` 的 CodeGraph 安装与

@@ -4451,7 +4451,10 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
       offline.length === 0 && readCompactionRecord(ws, 't-ctx')?.lastAttempt?.reason === 'agent-offline');
   }
 
-  // 会话一直在轮内（compactNow 永远 busy）→ 退回「上一轮之前」的区间压缩，不能干等空闲
+  // 会话一直在轮内（compactNow 永远 busy）时，绝不能从 idle tick 带外调用 compactRegion：
+  // agent loop 不 await 它，摘要期间的新事件会改写 surface，compaction/end 晚于
+  // turn/end，留下「turn/end crosses an open compaction」，新版 DSH 会拒绝加载整个会话。
+  // 忙时只记 busy；留给下一轮 step 1 的 pre-step（await）或空闲后的 tick。
   {
     const rich = {
       session: {
@@ -4461,21 +4464,21 @@ section('HK 专属上下文压缩：覆盖 PM + Worker 会话、超预算才压�
         ownEvents: () => [{ type: 'system/message', seq: 1 }, { type: 'turn/start', seq: 6 }],
       },
     };
-    const ranges = [];
+    let regionCalls = 0;
     const busyCtx = {
       get: (k) => ({
         agents: { list: () => [rich], get: () => rich },
         compaction: {
           compactNow: async () => { throw new Error('manual compaction requires an idle agent'); },
-          compactRegion: async (s, e) => { ranges.push([s, e]); return { shadowedTokenCount: 70_000 }; },
+          compactRegion: async () => { regionCalls += 1; return { shadowedTokenCount: 70_000 }; },
         },
         tokenMeter: { contextPressure: () => ({ pressureTokens: 300_000, contextWindow: 1_048_576 }) },
       })[k],
     };
     const rBusy = await compactIdleSessions({ ctx: busyCtx, registry, now: 9_900_000, attempts: new Map() });
-    ok('忙时退回区间压缩（不干等空闲窗口），区间同样跳过系统提示节点',
-      rBusy.length === 1 && rBusy[0].folded === 70_000
-      && ranges.length === 1 && ranges[0][0] === 2 && ranges[0][1] === 5);
+    ok('忙时不从 idle tick 带外调用 compactRegion（等轮首 pre-step 或空闲再压）',
+      rBusy.length === 0 && regionCalls === 0
+      && readCompactionRecord(ws, 't-ctx')?.lastAttempt?.reason === 'busy');
   }
 
   const off = await compactIdleSessions({ ctx: { get: () => undefined }, registry, now: 9_200_000 });
