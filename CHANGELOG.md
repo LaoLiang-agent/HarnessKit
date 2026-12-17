@@ -6,6 +6,8 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.16] - 2026-12-17
+
 ### Fixed
 
 - **上下文压缩在轮次中异步改会话，导致会话打开报 `turn/end crosses an open compaction`**：空闲巡检在
@@ -951,7 +953,8 @@ First public release.
 - Screenshots of the war-room panel, the new-workspace wizard and the task dialog, rendered from a
   sample workspace; declared in `screenshots.json` for marketplace storefronts.
 
-[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.15...HEAD
+[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.16...HEAD
+[0.3.16]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.16
 [0.3.15]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.15
 [0.3.14]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.14
 [0.3.13]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.13

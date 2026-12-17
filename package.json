@@ -1,6 +1,6 @@
 {
   "name": "dsh-harness-kit",
-  "version": "0.3.15",
+  "version": "0.3.16",
   "description": "Multi-agent engineering workflow for DeepSeek Harness: roles, flows, guards and workspace assets.",
   "private": false,
   "license": "MIT",
@@ -57,7 +57,8 @@
     "screenshots.json"
   ],
   "highlights": [
-    "review 模式 fix 直通不再提示运行 /hk-apply"
+    "修复上下文压缩竞态导致会话打不开",
+    "CodeGraph 集成已移除，不再检查或调用"
   ],
   "dsh": {
     "bundle": {
