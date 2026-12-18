@@ -12,6 +12,7 @@ import { readKit, wsRoot } from './kernel/paths.js';
 import { ensurePackFiles } from './kernel/setup.js';
 import { collectModelRoutes } from './kernel/models.js';
 import { readLocalModels } from './kernel/local-models.js';
+import { ensureSubagentModelRoutes } from './kernel/subagent-routes.js';
 import { installImBridge } from './kernel/im-bridge.js';
 import { compactAtTurnStart } from './kernel/compact.js';
 
@@ -21,22 +22,39 @@ export function apply(ctx) {
   registerCommands(ctx);
   installGuards(ctx, ctx.get('logger'));
 
-  // 子智能体模型路由自动授权：DSH 默认子模型限父会话当前模型，宿主级 subagentModelSelection
-  // 出厂关且无 GUI——HarnessKit 在会话创建时按工作区 kit.json + local/models.json 映射追加授权策略事件
-  // （与宿主 SubagentModelSelectionConfig 同一挂点 agent/created；子会话自动继承父策略）。
+  // 子智能体模型路由自动授权：按工作区 kit.json + local/models.json 映射。
+  // DSH 0.2.2-rc.3+ 不再读取 subagent/model-selection-policy 事件，改为在派发时
+  // 读取 Host 的 subagentModelSelection.allowedRoutes()；因此把映射路由并入 Host
+  // 设置。旧版 DSH 没有该服务时仍追加原来的 Session 事件，保持旧版可用。
+  const authorizeModelRoutes = async (agent) => {
+    try {
+      const session = agent?.session;
+      const cwd = session?.header?.cwd;
+      if (typeof cwd !== 'string' || cwd === '') return null;
+      if (!fs.existsSync(path.join(cwd, '.harness', 'kit.json'))) return null;
+      const routes = collectModelRoutes(readKit(cwd), readLocalModels(cwd));
+      if (routes.length === 0) return null;
+      const selection = ctx.get('subagentModelSelection');
+      if (typeof selection?.allowedRoutes === 'function') {
+        const result = await ensureSubagentModelRoutes(ctx, routes);
+        if (result.changed) {
+          ctx.get('logger')?.info?.(`harness-kit: 已合并 ${result.added} 条子智能体模型路由到 DSH Host 设置`);
+        } else if (result.reason === 'settings-unavailable' || result.reason === 'setting-unavailable') {
+          ctx.get('logger')?.warn?.('harness-kit: DSH 子智能体模型路由 Host 设置不可用');
+        }
+        return result;
+      }
+      session?.append?.('subagent/model-selection-policy', { allowedModels: routes });
+      return { changed: true, reason: 'legacy-event' };
+    } catch (cause) {
+      ctx.get('logger')?.warn?.(`harness-kit 子智能体模型路由授权失败：${cause?.message ?? cause}`);
+      return null;
+    }
+  };
+
   try {
-    ctx.on('agent/created', ({ agent }) => {
-      try {
-        const session = agent?.session;
-        const cwd = session?.header?.cwd;
-        if (typeof cwd !== 'string' || cwd === '') return;
-        if (!fs.existsSync(path.join(cwd, '.harness', 'kit.json'))) return;
-        const kit = readKit(cwd);
-        const routes = collectModelRoutes(kit, readLocalModels(cwd));
-        if (routes.length === 0) return;
-        // 已挂策略的会话（含子会话继承）由投影幂等忽略重复 append
-        session?.append?.('subagent/model-selection-policy', { allowedModels: routes });
-      } catch { /* 授权失败不阻断会话 */ }
+    ctx.on('agent/created', async ({ agent }) => {
+      await authorizeModelRoutes(agent);
     });
   } catch { /* 事件不可用（非常规宿主）则静默跳过 */ }
 
@@ -89,6 +107,11 @@ export function apply(ctx) {
         try {
           if (payload?.step === 1 && payload?.agent) {
             const live = resolve(payload);
+            // 已存在的会话不会重发 agent/created；轮首先补一次 Host 路由设置，
+            // 这样插件热更新后当前会话也能在下一次派发前拿到授权。
+            if (typeof ctx.get('subagentModelSelection')?.allowedRoutes === 'function') {
+              await authorizeModelRoutes(live ?? payload.agent);
+            }
             await compactAtTurnStart({
               ctx,
               agent: live ?? payload.agent,

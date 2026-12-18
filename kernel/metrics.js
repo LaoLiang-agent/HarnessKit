@@ -286,6 +286,10 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
     let toolFailures = 0;
     const turnStart = new Map();
     let activeDurationMs = 0;
+    // ask_user_question 在 turn 内阻塞等用户回答；这段时间不能算“活跃”工时。
+    let userWaitMs = 0;
+    const askStarts = new Map();
+    const askWaits = [];
     let firstTime = null;
     let lastTime = null;
     let contextPressure = null;
@@ -340,9 +344,37 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
         if (Number.isFinite(start) && Number.isFinite(time) && time >= start) activeDurationMs += time - start;
       } else if (type === 'tool/call') {
         toolCalls += 1;
+        const callId = e?.data?.callId;
+        if (e?.data?.name === 'ask_user_question' && typeof callId === 'string' && callId) {
+          askStarts.set(callId, time);
+        }
       } else if (type === 'tool/result') {
         if (e?.data?.error || e?.data?.message?.isError) toolFailures += 1;
+        const callId = e?.data?.message?.toolCallId ?? e?.data?.callId;
+        if (typeof callId === 'string' && askStarts.has(callId)) {
+          const started = askStarts.get(callId);
+          askStarts.delete(callId);
+          if (Number.isFinite(time) && time >= started) askWaits.push([started, time]);
+        }
       }
+    }
+    if (askWaits.length > 0) {
+      askWaits.sort((a, b) => a[0] - b[0]);
+      let covered = 0;
+      let from = askWaits[0][0];
+      let to = askWaits[0][1];
+      for (let i = 1; i < askWaits.length; i += 1) {
+        const [nextFrom, nextTo] = askWaits[i];
+        if (nextFrom <= to) to = Math.max(to, nextTo);
+        else {
+          covered += to - from;
+          from = nextFrom;
+          to = nextTo;
+        }
+      }
+      covered += to - from;
+      userWaitMs = Math.min(activeDurationMs, Math.max(0, covered));
+      activeDurationMs -= userWaitMs;
     }
     if (turns === 0 && steps > 0) turns = steps;
     // 窗口内没有任何活动：这条会话不属于本任务（历史子代理、误绑的旧会话），整行丢弃。
@@ -390,6 +422,7 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
       toolCalls,
       toolFailures,
       activeDurationMs,
+      userWaitMs,
       wallClockMs: firstTime != null && lastTime != null ? Math.max(0, lastTime - firstTime) : null,
       contextPressure: typeof contextPressure === 'number' ? contextPressure : null,
       // 上下文成本：峰值贴近 compaction 阈值说明上下文一直顶在上限跑
@@ -431,7 +464,19 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
     agents.push(row.agent);
   }
 
-  agents.sort((a, b) => (a.label === 'PM' ? -1 : b.label === 'PM' ? 1 : a.label.localeCompare(b.label)));
+  // 面板按实际启动顺序展示：会话在任务窗口内的首个事件时间；PM 固定最前。
+  // 原先按 label 字母序会把 SA 影响面、BA、SA 方案设计等阶段打乱。
+  const firstAt = new Map(rows.map((row) => [row.agent, row.firstTime]));
+  agents.sort((a, b) => {
+    if (a.label === 'PM' || b.label === 'PM') {
+      if (a.label === b.label) return 0;
+      return a.label === 'PM' ? -1 : 1;
+    }
+    const at = Number.isFinite(firstAt.get(a)) ? firstAt.get(a) : Number.POSITIVE_INFINITY;
+    const bt = Number.isFinite(firstAt.get(b)) ? firstAt.get(b) : Number.POSITIVE_INFINITY;
+    if (at !== bt) return at - bt;
+    return a.label.localeCompare(b.label);
+  });
   const anyUsage = agents.some((a) => a.inputTokens != null);
   const missing = idList.length - snapshots.size;
   // 零 usage = 空壳：快照不携带任何运行信息，此前仍写 'partial' + 一列 null，看起来像
@@ -534,6 +579,7 @@ function totalOf(agents) {
     toolCalls: sum('toolCalls'),
     toolFailures: sum('toolFailures'),
     activeDurationMs: sum('activeDurationMs'),
+    userWaitMs: sum('userWaitMs'),
     wallClockMs: sum('wallClockMs'),
     // 上下文成本合计：平均按步加权（不能对平均值再平均），峰值取最大。
     contextSteps,

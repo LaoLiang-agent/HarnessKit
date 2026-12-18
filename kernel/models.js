@@ -88,8 +88,9 @@ export function resolveWorkerModel(kit, role, logical, localModels = null) {
 
 /**
  * 从团队 + 本机模型映射收集子智能体路由授权（去重）。
- * DSH 默认子模型限父会话当前模型且宿主无 GUI 开关（subagentModelSelection 出厂关）——
- * HarnessKit 按工作区映射自动授权：映射了的路由就是人想用的（2026-11-16 iot-harness RR 降级事故）。
+ * DSH 0.2.2-rc.3+ 的授权来源是 Host 设置 subagentModelSelection（派发时读取），
+ * 不再是 Session 事件；HarnessKit 按工作区映射自动并入该设置。旧版 DSH 没有
+ * 这个服务时仍回退追加 `subagent/model-selection-policy` 事件。
  */
 export function collectModelRoutes(kit, localModels = null) {
   const seen = new Map();
@@ -156,7 +157,7 @@ export function dispatchSection(kit, workers, localModels = null) {
     '  可用 → subagent 调用传 provider/model（及 reasoning_effort，如有）：**provider 与 model 必须成对，缺一即报错；只写 `reasoning_effort` 不写 provider/model 也会被拒——三者要么都写、要么都不写**；',
     '  不可用或报错 → **不带 provider/model 任何参数**重新派发（= 会话默认），并在汇报中告知人「模型映射失效，已降级」；',
     '- 未映射的逻辑模型、或映射缺 provider（无法成对）→ 直接按会话默认派发，不必校验、不传任何模型参数。',
-    '- 可用性是会话级作用域：子模型路由默认限父会话当前模型；其他 provider 需人在 DSH 会话的模型选择里显式授权子智能体路由。',
+    '- DSH 的子模型路由授权是 Host 级（跨会话）：Harness Kit 会自动并入本工作区映射的路由，但不会删除已有授权；若该设置被手动关闭，显式路由只允许父会话当前模型，此时按上一条降级（不带 provider/model）。',
   );
   return lines.join('\n');
 }

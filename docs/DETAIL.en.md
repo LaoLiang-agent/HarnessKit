@@ -119,7 +119,9 @@ board shard.
 
 Each archive writes `.harness/deliverables/_archive/<task>/metrics/R<N>.json` with the actual
 provider/model/reasoning effort, turns, token components, active duration, tool failures and
-coverage. The panel's run record uses the same collector. Only metadata is stored: no prompts,
+coverage. Active duration is turn time minus time blocked in `ask_user_question` waiting for a
+user; that user wait is reported separately as `userWaitMs`, while wall clock is the span from
+the first event to the last (including gaps between turns and all waits). The panel's run record uses the same collector and lists agents by their first event in the task window (PM first). Only metadata is stored: no prompts,
 message bodies or raw session ids. Historical tasks are not backfilled. When usage cannot be
 collected (no `sessionQuery`, session on another machine or pruned), the snapshot is marked
 `coverage: unavailable` with the reason instead of a `partial` all-zero shell, and `/hk-doctor`'s
@@ -147,13 +149,13 @@ ignored. Team model defaults stay in `kit.json`; local overrides win and are nev
 
 ## Requirements
 
-- DeepSeek Harness 0.2.x with the Web client
+- DeepSeek Harness 0.2.x / 0.3.x with the Web client
 - `git` and `Python 3` (the wizard checks and shows install commands)
 - A DSH session working directory as the Harness workspace
 
 ## Compatibility and limits
 
-- DSH `>=0.2.0 <0.3.0`; 0.3 needs a new release
+- DSH `>=0.2.0 <0.4.0`
 - The panel is a Web feature; commands and guards work in any profile that loads the Host plugin
 - The bundled content pack and panel text are Chinese-first; roles and flows are overridable
 - No MCP host support yet

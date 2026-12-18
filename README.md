@@ -376,7 +376,7 @@ Advanced aliases remain available:
 
 ## Compatibility and known limits
 
-- Declared DSH range: `>=0.2.0 <0.4.0` (verified on 0.2.2-rc.5 and 0.3.0-rc.1).
+- Declared DSH range: `>=0.2.0 <0.4.0` (verified on 0.2.2-rc.5, 0.3.0-rc.1 and 0.3.0-rc.4).
 - The panel is a Web client feature; commands and guards work in any profile with the Host plugin.
 - The bundled `ai-coding` pack and the panel text are Chinese-first. Roles and flows are plain
   files and can be overridden per project.

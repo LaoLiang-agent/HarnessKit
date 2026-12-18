@@ -948,12 +948,21 @@ export function guardPanelHandler(handler, connection) {
       } catch {
         return sendJson(res, 500, { ok: false, error: 'connection-unavailable' });
       }
-      if (verdict !== null && typeof verdict === 'object' && 'rejection' in verdict) {
+      if (!verdict || typeof verdict !== 'object') {
+        return sendJson(res, 500, { ok: false, error: 'connection-unavailable' });
+      }
+      if ('rejection' in verdict) {
         const raw = Number(verdict.rejection);
         const status = Number.isFinite(raw) && raw >= 400 ? raw : 403;
         return sendJson(res, status, { ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' });
       }
-      return handler(req, res, verdict);
+      // DSH 0.3.x 的 PeerAdmission 成功值是 { peer: PeerScope }，不是 PeerScope 本身。
+      // 同时兼容把 PeerScope 直接作为返回值的老实现。
+      const peer = 'peer' in verdict ? verdict.peer : verdict;
+      if (peer === undefined || peer === null) {
+        return sendJson(res, 500, { ok: false, error: 'connection-unavailable' });
+      }
+      return handler(req, res, peer);
     }
     if (typeof connection.requestRejection === 'function') {
       const refused = connection.requestRejection(req);

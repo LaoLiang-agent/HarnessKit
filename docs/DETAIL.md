@@ -70,7 +70,7 @@ fix 直通的质量门裁决同样走 `/hk approve quality-gate --task <任务> 
 
 `/hk close` 的代码集成方式由 `worktree.integration` 决定（默认 `push`）：把干净的任务分支**推送到 origin**，合入基线由人在 forge 上开 MR/PR 完成，本地基线不发合并提交；推送失败就中止归档（任务保持活跃、文档不归档）。`local` 持久模式已移除（2026-12-04）：只在本机合并不推送，合并结果只存在于一台机器上，团队看不到、工具也不记得要推；老配置按 `push` 处理，`/hk-doctor` 会点名。需要一次性本地合入用 `--merge`：先按 `kit.json` 的 `targetSync`（默认 `safe`）把本地目标对齐 `origin`，再本地合入、不推送（工作树解绑由 `--finish` 负责）；冲突现场保留在本机 detached 工作树，面板/会话给出“保留目标版本 / 保留任务版本 / 手动处理 / 暂不归档”，解决后用 `--continue` 提交合并并继续归档，或 `--abort` 清理；目标脏或分叉仍在归档前停下。`off` 只归档文档。`--no-merge` 本次只归档文档，`--dry-run` 只预演。归档后本机只记一条收尾记录（`local/archive-finalize.json`），表示「这个任务还没 finish」；工作树解绑、资产推送、spec/memory 门禁全部由 `/hk-archive <任务> --finish` 一次完成；PM 合并完 Spec/Memory 后在 `local/finish-ready/<任务>` 留信号，自动续接引擎看到信号就执行（`autoAdvance:false` 时退化为面板一条可点提醒）：先跑 `spec_lint` 与 memory 索引检查（不把没通过的 specs 推给团队），再用 `/hk-sync` 同一套门禁提交/变基/推送资产，最后解绑主工作树/槽位并清记录。释放只解绑、**不删除本地任务分支**，也不做合入判定（squash merge 之后祖先关系不成立，把判定绑进收尾只会让提醒永远挂住）；卡住的只有两种：资产推送失败（`assets.autoSync=false` 时要求先 `/hk-sync`）和工作树有未提交改动，两者都会在收尾记录里写明原因，面板据此给一次可重试的 `--finish`。归档阶段不再尝试释放工作树、也不再抢先同步资产，所以不会再出现「归档成功但还需再归档一次」的提示；旧版本的 `--finalize` 作为别名保留。memory 文件不是 UTF-8（Windows 上用 PowerShell 重定向/`Add-Content` 写出的常见 GBK/UTF-16）时会点名到具体文件并给出 `memory_index.py encode` 一键转码，不再抛 `UnicodeDecodeError` traceback；归档提交本身也带上成员看板分片。
 
-每次归档会在 `.harness/deliverables/_archive/<任务>/metrics/R<N>.json` 留下本轮统计：实际 provider/model/推理等级、轮次、token 分项、活动耗时、工具失败与覆盖率。面板的「查看运行记录」使用同一采集函数；只收元数据，不记录 prompt、消息正文或原始 session id。历史任务没有自动补录。采集不到 usage（取不到 `sessionQuery`、会话在别的机器或已被清理）时，快照标 `coverage: unavailable` 并写明原因，不再用 `partial` + 全 0 冒充运行数据；`/hk-doctor` 的「归档指标采集」行会列出 `sessionQuery`/`tokenMeter`/`sessions` 是否可用，便于在归档前发现服务缺失。
+每次归档会在 `.harness/deliverables/_archive/<任务>/metrics/R<N>.json` 留下本轮统计：实际 provider/model/推理等级、轮次、token 分项、活动耗时、工具失败与覆盖率。面板的「查看运行记录」使用同一采集函数，Agent 行按其在任务窗口内的首次事件时间排列（PM 最前）；只收元数据，不记录 prompt、消息正文或原始 session id。**活跃**是 turn 内时间减去 `ask_user_question` 等用户回答；等待用户回答单列 `userWaitMs`，**墙钟**是首个事件到末个事件的跨度（含 turn 之间的空档和所有等待）。历史任务没有自动补录。采集不到 usage（取不到 `sessionQuery`、会话在别的机器或已被清理）时，快照标 `coverage: unavailable` 并写明原因，不再用 `partial` + 全 0 冒充运行数据；`/hk-doctor` 的「归档指标采集」行会列出 `sessionQuery`/`tokenMeter`/`sessions` 是否可用，便于在归档前发现服务缺失。
 
 ## 上下文成本与阅读纪律
 
@@ -94,13 +94,13 @@ Windows 上如果装了 ipguard / wintsd 一类的**终端透明加密**客户�
 
 ## 要求
 
-- DeepSeek Harness 0.2.x，带 Web 客户端
+- DeepSeek Harness 0.2.x / 0.3.x，带 Web 客户端
 - `git` 与 `Python 3`（向导会检查并给出安装命令）
 - 一个 DSH 会话工作目录作为 Harness 工作区
 
 ## 兼容与限制
 
-- DSH 范围 `>=0.2.0 <0.3.0`，0.3 需要新版本
+- DSH 范围 `>=0.2.0 <0.4.0`
 - 面板为 Web 端功能；命令与护栏在加载 Host 插件的 profile 中可用
 - 内置内容包与面板文案以中文为主，角色/流程可按项目覆写
 - 暂不支持 MCP 宿主

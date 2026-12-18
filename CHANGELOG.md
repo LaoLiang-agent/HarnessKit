@@ -6,6 +6,32 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **运行记录把“等用户回答”算成活跃时间**：`ask_user_question` 会阻塞在 turn 里等用户，
+  旧统计按 `turn/start → turn/end` 累加 `activeDurationMs`，于是 PM 等一条审批回答
+  10 小时 47 分钟也被算成“活跃”，整任务的 13 小时墙钟被误读成 PM 的工作时间。
+  现在从活跃时间中扣除 `ask_user_question` 等用户回答（多个提问按等待区间并集），
+  单列为 `userWaitMs`，面板在耗时旁显示“等用户”；墙钟与合计的定义不变。
+  文档同步说明了活跃/墙钟/等用户三个口径。
+- **运行记录的 Agent 顺序按标签字母排，和实际启动顺序不一致**：现在除 PM 固定最前外，
+  按每个会话在任务窗口内的首次事件时间升序展示；时间相同才用标签作稳定兜底。
+- **DSH 0.3.x：`apply_patch` 绕过红线守卫**：DSH 0.2.3-alpha.2 起默认提供 `apply_patch`，
+  它只有整段 `input` 补丁文本、没有 `file_path`；旧守卫只拦截 `edit` / `write` 的
+  `file_path` 和 `bash` 写入，规划未审批时仍可通过它改源码区。现在会解析
+  `Add / Update / Delete File` 与 `Move to` 的目标路径，逐个按源码区红线检查。
+- **DSH 0.2.2-rc.3+：子智能体模型路由自动授权失效**：`subagent/model-selection-policy`
+  事件已停用，DSH 改为派发时读取 Host 的 `subagentModelSelection.allowedRoutes()`。
+  现在把 `kit.json` / 本机映射收集的路由并入 Host 的
+  `subagent-model-selection-settings` 设置（保留已有路由，用户显式关闭时不强开），
+  并在 `agent/created` 和轮首 `pre-step` 补授权；旧版 DSH 仍回退追加原事件。
+  同步修正派发提示中已经失效的“会话级授权”说法。
+- **DSH 0.3.x：`connection.admit()` 成功值解包错误**：现在从 `{ peer }` 取实际
+  `PeerScope` 再传给自管理 handler，返回结构异常时 fail closed；正常经 `webServer`
+  已带 Peer 的路径不受影响。
+- 更新 `docs/DETAIL*`、`docs/ONBOARDING-NEW.md` 与 README 的兼容范围和验证版本，
+  去掉仍写着 `<0.3.0` 的旧声明。
+
 ## [0.3.16] - 2026-12-17
 
 ### Fixed

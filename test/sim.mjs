@@ -471,9 +471,49 @@ section('红线护栏');
   await run('hk-fix', 'g1 描述', ws);
   ok('规划未裁决 → 拦截 edit 源码区', !!exec('edit', { file_path: 'services/backend/src/Main.java' }));
   ok('规划未裁决 → 拦截 bash 写源码区', !!exec('bash', { command: "echo x >> services/backend/src/Main.java" }));
+  const patch = (...lines) => ['*** Begin Patch', ...lines, '*** End Patch'].join('\n');
+  const updateSource = patch(
+    '*** Update File: services/backend/src/Main.java',
+    '@@',
+    '-old',
+    '+new',
+  );
+  ok('规划未裁决 → 拦截 apply_patch 更新源码区',
+    !!exec('apply_patch', { input: updateSource }));
+  ok('规划未裁决 → 拦截 apply_patch 删除源码区', !!exec('apply_patch', {
+    input: patch('*** Delete File: services/backend/src/Main.java'),
+  }));
+  ok('规划未裁决 → 拦截 apply_patch 移到源码区', !!exec('apply_patch', {
+    input: patch(
+      '*** Update File: .harness/deliverables/g1/bugfix.md',
+      '*** Move to: services/backend/src/Main.java',
+      '@@',
+      '-old',
+      '+new',
+    ),
+  }));
+  ok('规划未裁决 → 多文件补丁只要一个目标在源码区也拦截', !!exec('apply_patch', {
+    input: patch(
+      '*** Update File: .harness/deliverables/g1/bugfix.md',
+      '@@',
+      '-old',
+      '+new',
+      '*** Add File: services/backend/src/New.java',
+      '+class New {}',
+    ),
+  }));
+  ok('规划未裁决 → 放行只改 .harness 的 apply_patch', !exec('apply_patch', {
+    input: patch('*** Add File: .harness/deliverables/g1/notes.md', '+ok'),
+  }));
+  ok('apply_patch 正文里的 *** 标题不误判为目标路径', !exec('apply_patch', {
+    input: patch('*** Add File: .harness/deliverables/g1/example.md',
+      '+*** Update File: services/backend/src/Main.java'),
+  }));
   ok('规划未裁决 → 放行非保护区', !exec('edit', { file_path: '.harness/deliverables/g1/bugfix.md' }));
   fs.appendFileSync(path.join(ws, '.harness/deliverables/g1/bugfix.md'), '\n\n裁决：轻量\n');
   ok('裁决后 → 放行源码区', !exec('edit', { file_path: 'services/backend/src/Main.java' }));
+  ok('裁决后 → 放行 apply_patch 更新源码区',
+    !exec('apply_patch', { input: updateSource }));
 }
 
 // ---------------------------------------------------------------- 规划锁按成员作用域
@@ -1459,6 +1499,75 @@ section('模型路由解析');
   const routes = collectModelRoutes(team, local);
   ok('路由授权合并团队+本机', routes.some((r) => r.provider === 'local' && r.model === 'l-sa')
     && routes.some((r) => r.provider === 'team' && r.model === 'm-dev'));
+}
+
+// ------------------------------------------------- DSH Host 子智能体模型路由设置
+section('DSH Host 子智能体模型路由设置');
+{
+  const { mergeSubagentModelRoutes, ensureSubagentModelRoutes } = await import(
+    path.join(bundleRoot, 'kernel/subagent-routes.js')
+  );
+  const merged = mergeSubagentModelRoutes(
+    [{ provider: 'keep', model: 'k' }],
+    [{ provider: 'p', model: 'm' }, { provider: 'keep', model: 'k' }, { provider: '', model: 'bad' }],
+  );
+  ok('路由合并先去重并保留已有项', merged.length === 2
+    && merged.some((r) => r.provider === 'keep' && r.model === 'k')
+    && merged.some((r) => r.provider === 'p' && r.model === 'm'));
+
+  let descriptor = {
+    ns: 'include:subagent-model-selection-settings',
+    revision: 5,
+    value: { enabled: false, allowedModels: [{ provider: 'keep', model: 'k' }] },
+    user: {},
+  };
+  const calls = [];
+  const settings = {
+    describe: () => [descriptor],
+    async update(ns, patch, revision) {
+      calls.push({ ns, patch, revision });
+      descriptor = {
+        ...descriptor,
+        revision: descriptor.revision + 1,
+        value: { ...descriptor.value, ...patch },
+      };
+    },
+  };
+  const ctx = { get: (name) => (name === 'settings' ? settings : undefined) };
+  const first = await ensureSubagentModelRoutes(ctx, [
+    { provider: 'p', model: 'm' }, { provider: 'keep', model: 'k' }, { provider: 'p', model: 'm' },
+  ]);
+  ok('并入 Host 设置：保留已有路由、补新路由并启用',
+    first.changed === true && calls.length === 1
+    && calls[0].ns === 'include:subagent-model-selection-settings'
+    && calls[0].revision === 5
+    && calls[0].patch.enabled === true
+    && calls[0].patch.allowedModels.length === 2
+    && calls[0].patch.allowedModels.some((r) => r.provider === 'p' && r.model === 'm'));
+  const again = await ensureSubagentModelRoutes(ctx, [{ provider: 'p', model: 'm' }]);
+  ok('路由已授权时不重复写设置', again.changed === false && again.reason === 'already-allowed' && calls.length === 1);
+  descriptor = {
+    ...descriptor,
+    value: { enabled: true, allowedModels: [{ provider: 'p', model: 'm' }] },
+    user: { enabled: false },
+  };
+  const disabled = await ensureSubagentModelRoutes(ctx, [{ provider: 'other', model: 'model' }]);
+  ok('用户显式关闭 Host 设置时不强行打开', disabled.changed === false
+    && disabled.reason === 'disabled-by-user' && calls.length === 1);
+  const noSettings = await ensureSubagentModelRoutes(
+    { get: () => undefined }, [{ provider: 'p', model: 'm' }],
+  );
+  ok('老版无 settings 服务时返回不可用而不抛错',
+    noSettings.changed === false && noSettings.reason === 'settings-unavailable');
+
+  const indexSrc = fs.readFileSync(path.join(bundleRoot, 'index.js'), 'utf8');
+  ok('Host 路由同步接入 agent/created 与轮首 pre-step',
+    indexSrc.includes("ctx.on('agent/created'")
+    && indexSrc.includes('ensureSubagentModelRoutes(ctx, routes)')
+    && indexSrc.includes('await authorizeModelRoutes(live ?? payload.agent)'));
+  ok('新版存在 subagentModelSelection 服务时不再写已废弃的授权事件',
+    indexSrc.includes("typeof selection?.allowedRoutes === 'function'")
+    && indexSrc.includes("session?.append?.('subagent/model-selection-policy'"));
 }
 {
   // 本机模型文件：路径、忽略、读写、坏数据容错
@@ -4072,6 +4181,11 @@ section('任务运行统计：会话树、token、覆盖率、归档快照');
       { type: 'assistant/message', time: 2000, data: { message: { source: { provider: 'deepseek', model: 'chat' } }, usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 40, reasoningTokens: 5 } } },
       { type: 'tool/call', time: 2100, data: {} },
       { type: 'tool/result', time: 2200, data: { error: { code: 'x' } } },
+      { type: 'tool/call', time: 2250, data: { name: 'ask_user_question', callId: 'q1' } },
+      { type: 'tool/call', time: 2300, data: { name: 'ask_user_question', callId: 'q2' } },
+      // 两个提问并行等待：重叠区间只能扣一次。
+      { type: 'tool/result', time: 2800, data: { message: { toolCallId: 'q2' } } },
+      { type: 'tool/result', time: 2950, data: { message: { toolCallId: 'q1' } } },
       { type: 'turn/end', time: 3000, data: { turn: 1 } },
       { type: 'subagent/catalog', time: 1500, data: { childId: 's-child', label: 'Dev' } },
     ],
@@ -4105,7 +4219,10 @@ section('任务运行统计：会话树、token、覆盖率、归档快照');
   ok('缓存命中率 = 缓存读取 ÷（未缓存+缓存读取）', Math.abs(m.agents[0].cacheHitRate - 40 / 140) < 1e-9 && m.agents[0].cacheReported === true);
   ok('未上报缓存的会话命中率 null（区分 0% 与不上报）', m.agents[1].cacheReported === false && m.agents[1].cacheHitRate === null);
   ok('合计命中率按总输入加权', m.totals.cacheReported === true && Math.abs(m.totals.cacheHitRate - 40 / 190) < 1e-9);
-  ok('统计轮次/耗时/失败', m.totals.turns === 2 && m.totals.activeDurationMs === 3000 && m.totals.toolFailures === 1 && m.agents[0].contextPressure === 0.5);
+  ok('统计轮次/耗时/失败', m.totals.turns === 2 && m.totals.activeDurationMs === 2300 && m.totals.toolFailures === 1 && m.agents[0].contextPressure === 0.5);
+  ok('ask_user_question 等用户回答不算活跃、单列 userWaitMs（重叠等待只扣一次）',
+    m.agents[0].activeDurationMs === 1300 && m.agents[0].userWaitMs === 700
+    && m.totals.userWaitMs === 700 && m.agents[0].wallClockMs === 2000);
   // DSH 0.3.x 删除 inspectSession：冷会话改读 observeSession 的 contextPressure 投影
   let disposed030 = false;
   const query030 = {
@@ -4118,6 +4235,45 @@ section('任务运行统计：会话树、token、覆盖率、归档快照');
   };
   const m030 = await collectTaskMetrics(ws, { sources: [] }, 'metric-task', { sessionQuery: query030, tokenMeter });
   ok('0.3.x 冷会话优先读 observeSession 投影（并释放租约）', m030.agents[0].contextPressure === 0.3 && disposed030 === true);
+  // 行顺序必须跟实际启动先后（首次活动时间）一致；原来的字母序会把 ZZZ 排到 AAA 后面。
+  recordTaskSession(ws, 'order-task', 'ord-pm');
+  const orderEvents = {
+    'ord-pm': [
+      { type: 'turn/start', time: 1000, data: { turn: 1 } },
+      { type: 'assistant/message', time: 1100, data: { message: { source: { provider: 'p', model: 'm' } }, usage: { inputTokens: 1 } } },
+      { type: 'subagent/catalog', time: 1500, data: { childId: 'ord-z', label: 'ZZZ 先启动' } },
+      { type: 'subagent/catalog', time: 1600, data: { childId: 'ord-a', label: 'AAA 后启动' } },
+      { type: 'turn/end', time: 1700, data: { turn: 1 } },
+    ],
+    'ord-z': [
+      { type: 'turn/start', time: 2000, data: { turn: 1 } },
+      { type: 'assistant/message', time: 2100, data: { message: { source: { provider: 'p', model: 'm' } }, usage: { inputTokens: 1 } } },
+      { type: 'turn/end', time: 2200, data: { turn: 1 } },
+    ],
+    'ord-a': [
+      { type: 'turn/start', time: 3000, data: { turn: 1 } },
+      { type: 'assistant/message', time: 3100, data: { message: { source: { provider: 'p', model: 'm' } }, usage: { inputTokens: 1 } } },
+      { type: 'turn/end', time: 3200, data: { turn: 1 } },
+    ],
+  };
+  const orderQuery = {
+    traceSession: async (id) => {
+      if (id === 'ord-pm') {
+        return {
+          target: { header: { id: 'ord-pm' } },
+          descendants: [
+            { session: { header: { id: 'ord-z' } }, descendants: [] },
+            { session: { header: { id: 'ord-a' } }, descendants: [] },
+          ],
+        };
+      }
+      return { target: { header: { id } }, descendants: [] };
+    },
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: orderEvents[id] ?? [] }),
+  };
+  const ordered = await collectTaskMetrics(ws, { sources: [] }, 'order-task', { sessionQuery: orderQuery });
+  ok('运行记录按实际启动顺序（首次事件时间）排，不再按 label 字母序',
+    ordered.agents.map((a) => a.label).join('|') === 'PM|ZZZ 先启动|AAA 后启动');
   ok('墙钟合计取跨会话跨度（PM 1000→子会话 5000），不对并行各行求和',
     m.totals.wallClockSpanMs === 4000 && m.totals.wallClockMs === 3000);
   ok('统计不携带原始 session id / 正文', !JSON.stringify(m).includes('s-pm') && !JSON.stringify(m).includes('s-child') && !JSON.stringify(m).includes('assistant/message'));
@@ -4900,10 +5056,13 @@ section('M4b 面板：lane/claims/注意力/团队动态/配置更新');
     // DSH 0.3.x：webServer 默认 auth:'required' 在 handler 前完成准入并把 Peer 传入；
     // 没有 Peer 的自管理 handler 才走 connection.admit()，requestRejection 已删除。
     let peerCalls = 0;
-    const peerHandler = async () => { peerCalls += 1; };
+    let seenPeer = null;
+    const peerHandler = async (_req, _res, peer) => { peerCalls += 1; seenPeer = peer; };
+    const grantedPeer = { principal: { kind: 'owner' } };
     const rPeer = fakeRes();
-    await guardPanelHandler(peerHandler, {})(req, rPeer, { principal: { kind: 'owner' } });
-    ok('0.3.x 已准入 Peer 直接放行（不二次认证）', peerCalls === 1 && rPeer.out.code === null);
+    await guardPanelHandler(peerHandler, {})(req, rPeer, grantedPeer);
+    ok('0.3.x 已准入 Peer 直接放行（不二次认证）',
+      peerCalls === 1 && seenPeer === grantedPeer && rPeer.out.code === null);
     const rAdmit401 = fakeRes();
     await guardPanelHandler(peerHandler, { admit: () => ({ rejection: 401 }) })(req, rAdmit401);
     ok('0.3.x connection.admit 拒绝 401 时不执行 handler', rAdmit401.out.code === 401 && peerCalls === 1 && String(rAdmit401.out.body).includes('unauthorized'));
@@ -4911,8 +5070,13 @@ section('M4b 面板：lane/claims/注意力/团队动态/配置更新');
     await guardPanelHandler(peerHandler, { admit: () => ({ rejection: 403 }) })(req, rAdmit403);
     ok('0.3.x connection.admit 拒绝 403 时不执行 handler', rAdmit403.out.code === 403 && peerCalls === 1 && String(rAdmit403.out.body).includes('forbidden'));
     const rAdmitOk = fakeRes();
-    await guardPanelHandler(peerHandler, { admit: () => ({ principal: { kind: 'owner' } }) })(req, rAdmitOk);
-    ok('0.3.x connection.admit 放行时执行 handler', peerCalls === 2 && rAdmitOk.out.code === null);
+    await guardPanelHandler(peerHandler, { admit: () => ({ peer: grantedPeer }) })(req, rAdmitOk);
+    ok('0.3.x connection.admit 返回 {peer} 时解包并执行 handler',
+      peerCalls === 2 && seenPeer === grantedPeer && rAdmitOk.out.code === null);
+    const rAdmitBad = fakeRes();
+    await guardPanelHandler(peerHandler, { admit: () => undefined })(req, rAdmitBad);
+    ok('0.3.x connection.admit 成功值缺 Peer 时 fail closed',
+      peerCalls === 2 && rAdmitBad.out.code === 500);
     const rMissing = fakeRes();
     await guardPanelHandler(handler, null)(req, rMissing);
     ok('connection 缺失时 fail closed', rMissing.out.code === 500 && called === 1 && peerCalls === 2);
@@ -6035,6 +6199,9 @@ section('client：工作区提醒');
   ok('运行记录表含步数/工具调用/墙钟三列',
     clientSrc.includes("'轮次', '步数', '工具调用'") && clientSrc.includes('耗时（活跃/墙钟）')
     && clientSrc.includes('a.toolCalls') && clientSrc.includes('a.wallClockMs') && clientSrc.includes('const dur = (ms)'));
+  ok('运行记录单列用户问答等待，避免把等人时间当活跃',
+    clientSrc.includes('a.userWaitMs') && clientSrc.includes('t.userWaitMs')
+    && clientSrc.includes('等用户') && clientSrc.includes('活跃不含 ask_user_question'));
   ok('多 Agent 时表格带合计行（单 Agent 不显示），墙钟取跨会话跨度',
     clientSrc.includes('agents.length > 1') && clientSrc.includes("'合计'") && clientSrc.includes('wallClockSpanMs')
     && clientSrc.includes("key: '__totals__'"));

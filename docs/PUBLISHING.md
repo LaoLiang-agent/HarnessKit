@@ -258,7 +258,8 @@ git push origin v0.3.3
 - 每次 DSH 新版本（尤其小版本到 0.3）先跑一遍：安装 → 冷启动 → `/hk-doctor` → 一个最小
   `/hk-fix` 任务 → 面板。通过后放宽 `engines.dsh` 并发布新版本。
 - 不要为了省事删除 `engines.dsh`；插件在 Host 进程内运行，并用到了 `agent/created`、
-  `subagent/model-selection-policy`、`webServer`、`workspaceRegistry` 等挂点，跨版本风险高。
+  `subagentModelSelection` / `subagent-model-selection-settings`（旧版回退
+  `subagent/model-selection-policy`）、`webServer`、`workspaceRegistry` 等挂点，跨版本风险高。
 - 用户显式授权兼容豁免（`dsh plugin allow-version`）时，风险由用户承担；不要主动建议。
 - 废弃版本用 `npm deprecate dsh-harness-kit@<version> "<原因>"`，不要 unpublish；DSH 的更新列表
   会展示 deprecation 并拒绝安装该版本。

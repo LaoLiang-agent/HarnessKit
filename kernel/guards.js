@@ -35,6 +35,29 @@ function bashHitsProtected(command, locked) {
   });
 }
 
+/**
+ * 从 DSH `apply_patch` 的 `input` 文本里取出会被改动的路径。
+ * DSH 的补丁头是 `*** Add/Update/Delete File: path`，更新操作还可以带
+ * `*** Move to: path`；后者同时改了旧路径和新路径，两个都要检查。
+ * 只认行首的标记，避免把新增文件正文里的 `+*** Update File:` 当补丁头。
+ * @param {unknown} input
+ * @returns {string[]}
+ */
+export function applyPatchTargets(input) {
+  if (typeof input !== 'string') return [];
+  const targets = [];
+  for (const raw of input.split(/\r?\n/)) {
+    const line = raw.replace(/\r$/, '');
+    for (const prefix of ['*** Add File: ', '*** Update File: ', '*** Delete File: ', '*** Move to: ']) {
+      if (!line.startsWith(prefix)) continue;
+      const target = line.slice(prefix.length).trim();
+      if (target) targets.push(target);
+      break;
+    }
+  }
+  return targets;
+}
+
 export function installGuards(ctx, logger) {
   const dispose = ctx.tools.guard((execution) => {
     const name = execution.name;
@@ -84,6 +107,17 @@ export function installGuards(ctx, logger) {
       const hit = abs && pathHits(abs, ws, locked);
       if (hit) {
         return `Harness Bootstrap 红线：${who} 的规划文档还没有人裁决（${gate}），禁止修改源码区 ${hit}。`;
+      }
+    }
+    // DSH 0.2.3-alpha.2 起 apply_patch 默认随 edit 一起提供；它只有整段
+    // `input` 补丁文本，没有 file_path，必须自己解析目标路径，否则会绕过红线。
+    if (name === 'apply_patch' && typeof args.input === 'string') {
+      for (const target of applyPatchTargets(args.input)) {
+        const abs = normalizeTarget(ws, target);
+        const hit = abs && pathHits(abs, ws, locked);
+        if (hit) {
+          return `Harness Bootstrap 红线：${who} 的规划文档还没有人裁决（${gate}），禁止修改源码区 ${hit}。`;
+        }
       }
     }
     if (name === 'bash' && typeof args.command === 'string') {

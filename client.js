@@ -332,7 +332,8 @@ window.__ModuleLoader__.load({
         note && h('div', { style: { marginTop: 4, fontSize: 11, color: V.sub } }, note));
     }
 
-    // 时长：<60s 用秒，<60m 用分，否则小时。墙上时间 - 活跃时间 = 等待（人/子代理）
+    // 时长：<60s 用秒，<60m 用分，否则小时。活跃时间已扣除 ask_user_question 等用户回答；
+    // 其余等待（包括未结束的 ask、turn 之间的空档）仍体现在墙钟里。
     const dur = (ms) => {
       if (typeof ms !== 'number' || !(ms > 0)) return '—';
       const s = ms / 1000;
@@ -427,12 +428,14 @@ window.__ModuleLoader__.load({
     // 运行记录摘要：卡片里只留一行，完整表格进弹窗，避免长任务把卡片撑长。
     function insightSummary(d) {
       const n = (x) => (typeof x === 'number' ? x.toLocaleString() : '—');
+      const t = d.totals ?? {};
       const tb = tokenBreakdown(d.totals ?? {});
       const mem = d.memory;
+      const wait = typeof t.userWaitMs === 'number' && t.userWaitMs > 0 ? ` · 等用户 ${dur(t.userWaitMs)}` : '';
       const memText = mem && (mem.injectedChars || mem.entriesReferenced)
         ? ` · 记忆注入 ${n(mem.injectedChars ?? 0)} 字符 · 引用 ${mem.entriesReferenced ?? 0} 条`
         : '';
-      return `覆盖率 ${d.coverage}${d.source === 'archive' ? ' · 归档快照' : ''} · ${d.totals?.agents ?? 0} 个 Agent · ${n(d.totals?.totalTokens)} tokens${tb.rate != null ? ` · 缓存命中率 ${pct(tb.rate)}` : ''} · ${dur(d.totals?.activeDurationMs)} 活跃${memText}`;
+      return `覆盖率 ${d.coverage}${d.source === 'archive' ? ' · 归档快照' : ''} · ${t.agents ?? 0} 个 Agent · ${n(t.totalTokens)} tokens${tb.rate != null ? ` · 缓存命中率 ${pct(tb.rate)}` : ''} · ${dur(t.activeDurationMs)} 活跃${wait}${memText}`;
     }
 
     // 运行记录：公共视图，活动任务弹窗与历史任务弹窗共用。
@@ -465,7 +468,7 @@ window.__ModuleLoader__.load({
           h('td', { style: cell }, n(tb.cacheRead)),
           h('td', { style: cell }, n(tb.output)),
           h('td', { style: cell }, pct(tb.rate)),
-          h('td', { style: cell }, `${dur(t.activeDurationMs)} / ${dur(t.wallClockSpanMs)}`));
+          h('td', { style: cell }, `${dur(t.activeDurationMs)} / ${dur(t.wallClockSpanMs)}${t.userWaitMs > 0 ? ` · 等用户 ${dur(t.userWaitMs)}` : ''}`));
       })();
       return h('div', { style: { marginTop: 4 } },
         button,
@@ -487,8 +490,10 @@ window.__ModuleLoader__.load({
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, n(tb.cacheRead)),
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, n(tb.output)),
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, pct(tb.rate)),
-              h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, `${dur(a.activeDurationMs)} / ${dur(a.wallClockMs)}`));
+              h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, `${dur(a.activeDurationMs)} / ${dur(a.wallClockMs)}${a.userWaitMs > 0 ? ` · 等用户 ${dur(a.userWaitMs)}` : ''}`));
           }), totalRow)),
+        agents.some((a) => a.userWaitMs > 0) && h('div', { style: { fontSize: 11, color: V.sub, marginTop: 4 } },
+          '活跃不含 ask_user_question 等用户回答的时间；等用户等待单列在耗时旁。'),
         (d.notes ?? []).length > 0 && h('div', { style: { fontSize: 11, color: V.sub, marginTop: 4 } }, d.notes.join('；')));
     }
 
