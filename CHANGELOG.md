@@ -6,8 +6,12 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
 ### Fixed
 
+- **模型配置和运行记录只显示模型 ID**：模型下拉现在优先显示模型名（空名回退 ID），
+  实际保存和调用仍用模型 ID；运行记录的模型列也优先显示模型名。
 - **DSH 0.4.0-rc.1：升级后 Host 启动崩溃**：0.4 移除了 `Workspace.path`，工作区目录改由
   `ctx.workspaceRegistry.environments.mainDirectory(defaultEnvironmentId)` 提供。旧代码在
   面板自动续接、`/harness-kit/state`、空闲压缩和工作区开关接口中读取 `w.path`，拿到
@@ -989,7 +993,8 @@ First public release.
 - Screenshots of the war-room panel, the new-workspace wizard and the task dialog, rendered from a
   sample workspace; declared in `screenshots.json` for marketplace storefronts.
 
-[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.3.16...HEAD
+[Unreleased]: https://github.com/LaoLiang-agent/HarnessKit/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.4.0
 [0.3.16]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.16
 [0.3.15]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.15
 [0.3.14]: https://github.com/LaoLiang-agent/HarnessKit/releases/tag/v0.3.14
