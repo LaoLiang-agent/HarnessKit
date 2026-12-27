@@ -12,7 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { harnessDir, localStatePath, readKit } from './paths.js';
+import { harnessDir, localStatePath, readKit, workspaceDirectory } from './paths.js';
 import { readTaskSessions } from './bindings.js';
 import { activeTasks } from './state.js';
 
@@ -428,7 +428,7 @@ export async function compactIdleSessions({
   const done = [];
   for (const w of registry.list()) {
     if (done.length >= maxPerTick) break;
-    const ws = w?.path;
+    const ws = workspaceDirectory(registry, w);
     if (!ws || !fs.existsSync(path.join(harnessDir(ws), 'kit.json'))) continue;
     // 每轮对每个工作区留一条心跳：定时器是否在跑、看到几个绑定/在线/超预算会话。
     // 没有这行，「空闲压缩一次都没触发」和「定时器根本没注册」在磁盘上无法区分。

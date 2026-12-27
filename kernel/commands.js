@@ -1162,6 +1162,7 @@ async function hkArchive({ agent, rawInput, ctx }) {
       tokenMeter: ctx?.get?.('tokenMeter'),
       sessions: ctx?.get?.('sessions'),
       currentSession: agent?.session,
+      llm: ctx?.get?.('llm'),
     });
     const written = writeTaskMetrics(ws, task, tag, metrics);
     // 采集不到 usage 时当场讲清楚：空壳快照不该等到事后反推（2026-12-01 Windows 归档实测）。

@@ -481,7 +481,7 @@ window.__ModuleLoader__.load({
             const tb = tokenBreakdown(a);
             return h('tr', { key: a.label },
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, a.label),
-              h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, `${a.provider || '—'}/${a.model || '—'}${a.reasoningEffort ? ` · ${a.reasoningEffort}` : ''}`),
+              h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, `${a.provider || '—'}/${a.modelName || a.model || '—'}${a.reasoningEffort ? ` · ${a.reasoningEffort}` : ''}`),
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, n(a.turns)),
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } }, n(a.steps)),
               h('td', { style: { ...S.td, whiteSpace: 'nowrap' } },
@@ -1764,6 +1764,32 @@ window.__ModuleLoader__.load({
       const initGap = (ws?.attention ?? []).find((a) => a.kind === 'init-incomplete') ?? null;
       const modelEntry = (provider, model) => (catalog ?? [])
         .find((c) => c.provider === (provider || ''))?.models?.find((mo) => mo.id === model);
+      const providerModelsOf = (provider) => (catalog ?? [])
+        .find((c) => c.provider === (provider || ''))?.models ?? [];
+      const modelLabelOf = (mo) => {
+        const name = typeof mo?.name === 'string' ? mo.name.trim() : '';
+        return name || (typeof mo?.id === 'string' ? mo.id : '');
+      };
+      // 界面显示模型名，但状态和落盘仍保存模型 id。重名时仅在选项尾部补 id 消歧。
+      const modelOptionLabelOf = (provider, mo) => {
+        const label = modelLabelOf(mo);
+        const models = providerModelsOf(provider);
+        return models.filter((x) => modelLabelOf(x) === label).length > 1 ? `${label} (${mo.id})` : label;
+      };
+      const modelDisplayOf = (provider, model) => {
+        const entry = modelEntry(provider, model);
+        return entry ? modelOptionLabelOf(provider, entry) : (model || '');
+      };
+      const resolveModelInput = (provider, text) => {
+        const raw = String(text ?? '');
+        const value = raw.trim();
+        if (!value) return raw;
+        const models = providerModelsOf(provider);
+        const hit = models.find((mo) => modelOptionLabelOf(provider, mo) === value)
+          ?? models.find((mo) => modelLabelOf(mo) === value)
+          ?? models.find((mo) => mo.id === value);
+        return hit ? hit.id : raw;
+      };
       const reasoningEfforts = (provider, model) => modelEntry(provider, model)?.reasoning?.efforts ?? [];
       // 默认 low：模型声明支持 low 时用它；不支持时回退该模型自己的默认（不硬塞一个
       // 它不认识的等级，DSH 会在派发前拒绝 unsupported explicit effort）。
@@ -2269,9 +2295,13 @@ window.__ModuleLoader__.load({
               // model 下拉：所选 provider 的模型清单 + 自由输入
               h(Combobox, {
                 style: { flex: 1 },
-                value: m.model, placeholder: 'model',
-                options: (catalog ?? []).find((c) => c.provider === (m.provider || ''))?.models?.map((mo) => mo.id) ?? [],
-                onChange: (v) => setEditingModels(editingModels.map((x, j) => j === i ? { ...x, model: v, reasoning_effort: defaultEffort(x.provider, v) } : x)),
+                value: modelDisplayOf(m.provider, m.model), placeholder: '模型名',
+                options: providerModelsOf(m.provider).map((mo) => modelOptionLabelOf(m.provider, mo)),
+                onChange: (v) => setEditingModels(editingModels.map((x, j) => {
+                  if (j !== i) return x;
+                  const model = resolveModelInput(x.provider, v);
+                  return { ...x, model, reasoning_effort: defaultEffort(x.provider, model) };
+                })),
               }),
               // 推理等级：选项来自当前模型能力；不同厂商不是同一套枚举（DeepSeek off/low/high/max，
               // 其他模型可能 minimal/low/medium/high 或没有），不在这里硬编码“通用等级”。

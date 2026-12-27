@@ -18,6 +18,25 @@ export function wsRoot(agent) {
   return cwd;
 }
 
+/**
+ * Directory backing a Workspace registered with DSH.
+ *
+ * DSH 0.3 exposed `Workspace.path`. DSH 0.4 removes it: a Workspace owns an
+ * environment and its default environment's main directory is where new
+ * Sessions and the workspace's .harness live. Keep the old field as the
+ * fallback so one plugin build can run on both versions.
+ */
+export function workspaceDirectory(registry, workspace) {
+  if (typeof workspace?.path === 'string' && workspace.path) return workspace.path;
+  const environmentId = workspace?.defaultEnvironmentId;
+  if (typeof environmentId !== 'string' || !environmentId) return null;
+  try {
+    const directory = registry?.environments?.mainDirectory?.(environmentId);
+    if (typeof directory === 'string' && directory) return directory;
+  } catch { /* unavailable environment → callers skip this workspace */ }
+  return null;
+}
+
 export function harnessDir(ws) {
   return path.join(ws, '.harness');
 }

@@ -8,6 +8,16 @@ All notable changes to Harness Kit are documented here. The format follows
 
 ### Fixed
 
+- **DSH 0.4.0-rc.1：升级后 Host 启动崩溃**：0.4 移除了 `Workspace.path`，工作区目录改由
+  `ctx.workspaceRegistry.environments.mainDirectory(defaultEnvironmentId)` 提供。旧代码在
+  面板自动续接、`/harness-kit/state`、空闲压缩和工作区开关接口中读取 `w.path`，拿到
+  `undefined` 后抛 TypeError，导致 Host 退出、插件被禁用。现在统一走兼容 0.3/0.4 的目录
+  解析，并补无 `path` 的 0.4 Workspace 回归测试；`engines.dsh` 放宽到 `>=0.2.0 <0.5.0`。
+  同步更新 0.4 默认压缩阈值估算（0.9 / 32768，不再扣输出上限）。
+- **任务还在返工却提示「审批 1 等待人工审批」**：看板 `Profile` / `Apply进度` 为空时，
+  `taskProgress()` 只能按产物文件推断阶段；`readiness-report.md` 已存在即使 `ready`
+  门禁是 `BLOCK` 也会把「就绪评审」算完成，把下一步推导成等待审批 1。现在无 Apply 链时
+  的「就绪评审」/「就绪自评」会同时读 `ready` 门禁，`BLOCK` 不算完成，不再误报审批。
 - **运行记录把“等用户回答”算成活跃时间**：`ask_user_question` 会阻塞在 turn 里等用户，
   旧统计按 `turn/start → turn/end` 累加 `activeDurationMs`，于是 PM 等一条审批回答
   10 小时 47 分钟也被算成“活跃”，整任务的 13 小时墙钟被误读成 PM 的工作时间。

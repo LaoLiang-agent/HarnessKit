@@ -149,13 +149,13 @@ ignored. Team model defaults stay in `kit.json`; local overrides win and are nev
 
 ## Requirements
 
-- DeepSeek Harness 0.2.x / 0.3.x with the Web client
+- DeepSeek Harness 0.2.x / 0.3.x / 0.4.x with the Web client
 - `git` and `Python 3` (the wizard checks and shows install commands)
 - A DSH session working directory as the Harness workspace
 
 ## Compatibility and limits
 
-- DSH `>=0.2.0 <0.4.0`
+- DSH `>=0.2.0 <0.5.0`
 - The panel is a Web feature; commands and guards work in any profile that loads the Host plugin
 - The bundled content pack and panel text are Chinese-first; roles and flows are overridable
 - No MCP host support yet

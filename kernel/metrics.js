@@ -8,22 +8,22 @@ import { readTaskSessions } from './bindings.js';
 import { readCompactionRecord, readContextSettings, readContextBudget, autoCompactEnabled } from './compact.js';
 import { readDupStats } from './readwatch.js';
 import { readMemoryStats, memoryReadsIn, logMemoryReads, entriesWithSourceTask } from './memory-stats.js';
+import { modelDisplayName } from './models.js';
 
 const USAGE_KEYS = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens'];
 
 
 /**
- * DSH compaction-basic 的默认触发点：floor(min(W×thresholdRatio, W−O−headroom))。
- * W=模型上下文窗口，O=请求输出上限，headroom=64K。profile 改过配置时以实际为准，
- * 本函数只按默认值估算，用于面板诊断展示。
+ * DSH 0.4 compaction-basic 的默认触发点：floor(min(W×thresholdRatio, W−headroom))。
+ * W=模型上下文窗口，headroom=32K；请求输出上限不再从阈值里扣除。
+ * profile 改过配置时以实际为准，本函数只按默认值估算，用于面板诊断展示。
  */
-export function effectiveCompactionThreshold({ contextWindow, maxOutputTokens, thresholdRatio = 0.8, headroomTokens = 65536 } = {}) {
+export function effectiveCompactionThreshold({ contextWindow, thresholdRatio = 0.9, headroomTokens = 32768 } = {}) {
   const w = Number(contextWindow);
   if (!Number.isFinite(w) || w <= 0) return null;
-  const o = Number(maxOutputTokens);
   const byRatio = Math.floor(w * thresholdRatio);
-  const byReserve = Number.isFinite(o) && o >= 0 ? Math.floor(w - o - headroomTokens) : null;
-  const threshold = byReserve == null ? byRatio : Math.min(byRatio, byReserve);
+  const byReserve = Math.floor(w - headroomTokens);
+  const threshold = Math.min(byRatio, byReserve);
   if (!Number.isFinite(threshold) || threshold <= 0) return null;
   return { threshold, byRatio, byReserve, thresholdRatio, headroomTokens };
 }
@@ -40,6 +40,24 @@ function addUsage(target, usage) {
     if (Number.isFinite(value) && value >= 0) { target[key] += value; found = true; }
   }
   return found;
+}
+
+/** Resolve `provider\\0modelId → display name` from the live LLM catalog; optional on every call. */
+async function readModelNames(llm) {
+  const names = new Map();
+  if (!llm || typeof llm.listProviders !== 'function' || typeof llm.listModels !== 'function') return names;
+  try {
+    for (const provider of llm.listProviders() ?? []) {
+      if (!provider || typeof provider.id !== 'string' || !provider.id) continue;
+      try {
+        for (const model of (await llm.listModels(provider.id)) ?? []) {
+          if (!model || typeof model.id !== 'string' || !model.id) continue;
+          names.set(`${provider.id}\0${model.id}`, modelDisplayName(model) || model.id);
+        }
+      } catch { /* 单个 provider 不可读不影响统计 */ }
+    }
+  } catch { /* 名称是展示增强项，目录不可用也不影响运行统计 */ }
+  return names;
 }
 
 function sessionLabel(id, primaryId, catalog, currentId = null) {
@@ -160,7 +178,7 @@ export function pickPmSessionId({ primaryId, rows, catalogIds }) {
 
 /**
  * 采集一个任务的运行统计。
- * services: { sessionQuery?, tokenMeter?, sessions?, currentSession? }
+ * services: { sessionQuery?, tokenMeter?, sessions?, currentSession?, llm? }
  * 返回 { schemaVersion, generatedAt, coverage, agents, totals, notes }。
  */
 export async function collectTaskMetrics(ws, kit, task, services = {}) {
@@ -213,6 +231,7 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
     };
   }
 
+  const modelNames = await readModelNames(services.llm);
   const snapshots = new Map();
   const liveSessions = new Map();
   for (const id of idList) {
@@ -402,6 +421,7 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
       label: null,
       provider: provider || null,
       model: model || null,
+      modelName: model ? (modelNames.get(`${provider || ''}\0${model}`) || model) : null,
       reasoningEffort: effort || null,
       turns,
       steps,
@@ -502,6 +522,7 @@ export async function collectTaskMetrics(ws, kit, task, services = {}) {
     totals.route = {
       provider: routeAgent.provider,
       model: routeAgent.model,
+      modelName: routeAgent.modelName ?? routeAgent.model ?? null,
       contextWindow: routeAgent.contextWindow,
       maxOutputTokens: routeAgent.maxOutputTokens,
       compactionThreshold: compaction.threshold,

@@ -4,6 +4,14 @@
 // Availability is validated by the Lead at dispatch time (list_subagent_models),
 // so this module only resolves the mapping deterministically.
 
+/** Model label for people: a non-empty display name wins; otherwise use its request id. */
+export function modelDisplayName(model) {
+  if (!model || typeof model !== 'object') return '';
+  const name = typeof model.name === 'string' ? model.name.trim() : '';
+  if (name) return name;
+  return typeof model.id === 'string' ? model.id : '';
+}
+
 /** 校验并规范化 {key: {provider?, model, reasoning_effort?}} 映射。 */
 export function normalizeModelMap(input, label = 'models') {
   if (input == null) return { models: {} };

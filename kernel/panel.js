@@ -17,7 +17,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { harnessDir, readKit, writeKit, defaultKit } from './paths.js';
+import { harnessDir, readKit, writeKit, defaultKit, workspaceDirectory } from './paths.js';
 import { loadFlow } from './flows.js';
 import { runGit } from './exec.js';
 import { checkEnvironment } from './env.js';
@@ -35,14 +35,14 @@ import { discoverSource, readLocalFiles, writeLocalFiles, provisionAllSlots } fr
 import { collectTaskMetrics, readLatestTaskMetrics } from './metrics.js';
 import { compactIdleSessions, readContextSettings, writeContextSettings } from './compact.js';
 import { readLocalModels, writeLocalModels, clearLocalModels } from './local-models.js';
-import { normalizeModelMap } from './models.js';
+import { modelDisplayName, normalizeModelMap } from './models.js';
 import { checkPluginUpdate } from './update.js';
 import { stageUpload, clearStage, MAX_UPLOAD_BYTES } from './materials.js';
 import { readImConfig, writeImConfig, appendImAudit, readImAudit, hasEnabledChannel } from './im/config.js';
 import { ApprovalBridge } from './im/bridge.js';
 import { readMember, setMember, readBoardSources, readOwner, findAvatar, saveAvatar, removeAvatar, avatarMap, AVATAR_MAX_BYTES } from './members.js';
 import { parseBoardTable, splitBoardRow } from './board.js';
-import { writeVerdict, writeLocalAudit } from './verdicts.js';
+import { gateValue, writeVerdict, writeLocalAudit } from './verdicts.js';
 
 /** 解析看板 markdown 表（7 列契约，唯一实现见 kernel/board.js；保留此导出供面板/旧调用）。 */
 export function parseBoard(text) {
@@ -140,6 +140,10 @@ export function taskProgress(ws, kit, task, profile, status, applyText = null) {
     } else {
       evidence = evidenceFiles(s);
       done = evidence.length > 0 && evidence.every((f) => files.includes(f));
+      // 就绪评审/就绪自评是否完成不能只看报告存在：ready=BLOCK 时报告也在，
+      // 仍处于返工/复核中。否则会误把下一阶段“审批 1”推导成等待人工审批。
+      if (done && (s.name === '就绪评审' || s.name.includes('就绪自评'))
+        && gateValue(ws, task, 'ready') === 'BLOCK') done = false;
     }
     return { name: s.name, phase: s.phase ?? null, kind, done, evidence };
   });
@@ -709,7 +713,7 @@ export async function listModelCatalog(llm) {
               })),
             }
           : null;
-        resolved.push({ id: m.id, name: m.name ?? m.id, reasoning });
+        resolved.push({ id: m.id, name: modelDisplayName(m), reasoning });
       }
       out.push({ provider: p.id, name: p.name ?? p.id, models: resolved });
     }
@@ -975,7 +979,9 @@ export function guardPanelHandler(handler, connection) {
   };
 }
 
-const findWs = (registry, ref) => registry.list().find((w) => w.id === ref || w.path === ref);
+const findWs = (registry, ref) => ref == null
+  ? undefined
+  : registry.list().find((w) => w.id === ref || workspaceDirectory(registry, w) === ref);
 
 /**
  * 注册面板 HTTP 端点。全部服务按可选读取（非 web 组成下静默跳过）。
@@ -1030,7 +1036,8 @@ export function registerPanelApi(ctx) {
     advanceRunning = true;
     try {
       for (const w of registry.list()) {
-        const ws = w.path;
+        const ws = workspaceDirectory(registry, w);
+        if (!ws) continue;
         if (!fs.existsSync(harnessDir(ws))) continue;
         let kit = null;
         try { kit = readKit(ws); } catch { continue; }
@@ -1124,21 +1131,23 @@ export function registerPanelApi(ctx) {
       try {
         const workspaces = [];
         for (const w of registry.list()) {
-          if (!fs.existsSync(harnessDir(w.path))) continue;
+          const ws = workspaceDirectory(registry, w);
+          if (!ws) continue;
+          if (!fs.existsSync(harnessDir(ws))) continue;
           // 只有真正初始化过 Harness 的工作区才进面板；仅因 IM 配置等产生的 .harness/ 不算
-          if (!fs.existsSync(path.join(harnessDir(w.path), 'kit.json'))) continue;
+          if (!fs.existsSync(path.join(harnessDir(ws), 'kit.json'))) continue;
           // 运行时脚本自愈：面板轮询即触发（30s 节流；有差异才写、旧文件先备份、本地改过的保留）
-          healRuntimeScripts(w.path);
+          healRuntimeScripts(ws);
           // 同步健康走缓存：命中立即返回，未命中后台刷新本轮先给旧值/空
-          const sync = syncHealth(w.path);
-          const state = workspaceState(w.path, { sync });
+          const sync = syncHealth(ws);
+          const state = workspaceState(ws, { sync });
           if (!state) continue;
           const archivedSet = new Set(registry.archivedSessionIds ?? []);
           const sessions = w.sessionIds.map((id) => ({ id, live: !!agents?.get(id), archived: archivedSet.has(id) }));
           // 分支清单按需加载（/harness-kit/branches），不再阻塞 state：Windows 上
           // 每次 3s 轮询都为每个仓 spawn git 会让面板一直停在“加载中”。
           // init：初始化任务进行状态（页面关掉后重开也能看到，防止无感知重复初始化）
-          workspaces.push({ id: w.id, title: w.title, ...state, sessions, init: initProgress.get(w.path) ?? null });
+          workspaces.push({ id: w.id, title: w.title, ...state, sessions, init: initProgress.get(ws) ?? null });
         }
         sendJson(res, 200, { ok: true, workspaces });
       } catch (cause) {
@@ -1159,12 +1168,12 @@ export function registerPanelApi(ctx) {
         const q = new URL(req.url, 'http://x').searchParams;
         const ws = findWs(registry, q.get('workspace'));
         if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
-        const kit = readKit(ws.path);
+        const kit = readKit(workspaceDirectory(registry, ws));
         if (!kit) return sendJson(res, 404, { ok: false, error: '尚未初始化' });
-        const hit = branchCache.get(ws.path);
+        const hit = branchCache.get(workspaceDirectory(registry, ws));
         if (hit && Date.now() - hit.at < 60_000) return sendJson(res, 200, { ok: true, branches: hit.branches, cached: true });
-        const branches = await listAllGitBranches(ws.path, kit);
-        branchCache.set(ws.path, { at: Date.now(), branches });
+        const branches = await listAllGitBranches(workspaceDirectory(registry, ws), kit);
+        branchCache.set(workspaceDirectory(registry, ws), { at: Date.now(), branches });
         sendJson(res, 200, { ok: true, branches, cached: false });
       } catch (cause) {
         sendJson(res, 500, { ok: false, error: cause.message });
@@ -1181,13 +1190,13 @@ export function registerPanelApi(ctx) {
         try {
           const ws = findWs(registry, ref);
           if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
-          const kit = readKit(ws.path);
+          const kit = readKit(workspaceDirectory(registry, ws));
           if (!kit) return sendJson(res, 404, { ok: false, error: '尚未初始化' });
-          const localModels = readLocalModels(ws.path);
-          const member = readMember(ws.path);
+          const localModels = readLocalModels(workspaceDirectory(registry, ws));
+          const member = readMember(workspaceDirectory(registry, ws));
           sendJson(res, 200, {
             ok: true,
-            member: member ? { ...member, avatar: !!findAvatar(ws.path, member.slug) } : null,
+            member: member ? { ...member, avatar: !!findAvatar(workspaceDirectory(registry, ws), member.slug) } : null,
             kit: {
               pack: kit.pack ?? 'ai-coding',
               hosts: kit.hosts ?? [],
@@ -1198,15 +1207,15 @@ export function registerPanelApi(ctx) {
               worktree: kit.worktree ?? {},
               // 流程配置（原 .harness/config.json，2026-11-18 迁入 kit.json）
               applyMode: kit.applyMode ?? 'auto',
-              legacyConfig: readLegacyConfig(ws.path),
+              legacyConfig: readLegacyConfig(workspaceDirectory(registry, ws)),
             },
             // 上下文压缩设置：工作区级、本机、git 忽略（.harness/local/context.json）
-            context: readContextSettings(ws.path),
+            context: readContextSettings(workspaceDirectory(registry, ws)),
             contextDefaults: { autoCompact: true, budget: '20%', turnStartCompact: false },
-            sync: syncHealth(ws.path),
+            sync: syncHealth(workspaceDirectory(registry, ws)),
             catalog: await listModelCatalog(llm),
             presetModels: logicalModelNames(kit, localModels),
-            roles: listRoles(ws.path, kit).map((r) => ({ role: r.role, name: r.meta?.name ?? r.role, logical: r.meta?.model ?? null, origin: r.origin })),
+            roles: listRoles(workspaceDirectory(registry, ws), kit).map((r) => ({ role: r.role, name: r.meta?.name ?? r.role, logical: r.meta?.model ?? null, origin: r.origin })),
           });
         } catch (cause) {
           sendJson(res, 500, { ok: false, error: cause.message });
@@ -1223,7 +1232,7 @@ export function registerPanelApi(ctx) {
             if (m == null || typeof m !== 'object' || typeof m.slug !== 'string' || typeof m.display !== 'string') {
               return sendJson(res, 400, { ok: false, error: 'member 需为 {display, slug}' });
             }
-            const r = setMember(ws.path, { display: m.display.trim(), slug: m.slug.trim() });
+            const r = setMember(workspaceDirectory(registry, ws), { display: m.display.trim(), slug: m.slug.trim() });
             if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
             return sendJson(res, 200, { ok: true, member: r.member });
           }
@@ -1233,13 +1242,13 @@ export function registerPanelApi(ctx) {
               return sendJson(res, 400, { ok: false, error: 'context 需为 {autoCompact?, budget?, turnStartCompact?}' });
             }
             try {
-              const saved = writeContextSettings(ws.path, c);
+              const saved = writeContextSettings(workspaceDirectory(registry, ws), c);
               return sendJson(res, 200, { ok: true, context: saved });
             } catch (err) {
               return sendJson(res, 400, { ok: false, error: err.message });
             }
           }
-          const r = updateKit(ws.path, patch);
+          const r = updateKit(workspaceDirectory(registry, ws), patch);
           if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
           sendJson(res, 200, { ok: true });
         } catch (cause) {
@@ -1276,23 +1285,24 @@ export function registerPanelApi(ctx) {
       if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
       const task = url.searchParams.get('task');
       if (!task) return sendJson(res, 400, { ok: false, error: '缺少 task' });
-      const kit = readKit(ws.path);
+      const kit = readKit(workspaceDirectory(registry, ws));
       if (!kit) return sendJson(res, 404, { ok: false, error: '尚未初始化' });
-      const key = `${ws.path}::${task}`;
+      const key = `${workspaceDirectory(registry, ws)}::${task}`;
       const hit = insightCache.get(key);
       if (hit && Date.now() - hit.at < 10_000) return sendJson(res, 200, { ok: true, metrics: hit.metrics });
       try {
         // 已归档任务优先用归档快照：同一 PM 会话可能连续做了多个任务，实时聚合会串任务。
-        const archivedTask = !fs.existsSync(path.join(harnessDir(ws.path), 'deliverables', task));
-        const archived = readLatestTaskMetrics(ws.path, task);
+        const archivedTask = !fs.existsSync(path.join(harnessDir(workspaceDirectory(registry, ws)), 'deliverables', task));
+        const archived = readLatestTaskMetrics(workspaceDirectory(registry, ws), task);
         let metrics;
         if (archivedTask && archived) {
           metrics = { ...archived, source: 'archive' };
         } else {
-          metrics = await collectTaskMetrics(ws.path, kit, task, {
+          metrics = await collectTaskMetrics(workspaceDirectory(registry, ws), kit, task, {
             sessionQuery: ctx.get('sessionQuery'),
             tokenMeter: ctx.get('tokenMeter'),
             sessions: ctx.get('sessions'),
+            llm,
           });
           if (metrics.coverage === 'unavailable' && archived) metrics = { ...archived, source: 'archive' };
           if (archivedTask && (metrics.coverage === 'unavailable' || (metrics.totals?.totalTokens ?? 0) === 0)) {
@@ -1320,14 +1330,14 @@ export function registerPanelApi(ctx) {
       if (req.method === 'GET') {
         const ws = findWs(registry, ref);
         if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
-        const kit = readKit(ws.path);
+        const kit = readKit(workspaceDirectory(registry, ws));
         if (!kit) return sendJson(res, 404, { ok: false, error: '尚未初始化' });
         try {
-          const manifest = readLocalFiles(ws.path);
+          const manifest = readLocalFiles(workspaceDirectory(registry, ws));
           const sources = [];
           for (const source of kit.sources ?? []) {
             if (!source?.path) continue;
-            const candidates = await discoverSource(ws.path, source);
+            const candidates = await discoverSource(workspaceDirectory(registry, ws), source);
             const entry = manifest.sources?.[source.name] ?? {};
             const approved = [...new Set([...(Array.isArray(source.localFiles) ? source.localFiles : []), ...(Array.isArray(entry.approved) ? entry.approved : [])])];
             const skipped = Array.isArray(entry.skipped) ? entry.skipped : [];
@@ -1352,12 +1362,12 @@ export function registerPanelApi(ctx) {
           const targetWs = findWs(registry, workspace);
           if (!targetWs) return sendJson(res, 404, { ok: false, error: '未知工作区' });
           if (!['approve', 'skip'].includes(action)) return sendJson(res, 400, { ok: false, error: "action 必须是 'approve' 或 'skip'" });
-          const targetKit = readKit(targetWs.path);
+          const targetKit = readKit(workspaceDirectory(registry, targetWs));
           const source = (targetKit?.sources ?? []).find((s) => s.name === repo);
           if (!source) return sendJson(res, 404, { ok: false, error: `未知子工程：${repo ?? '?'}` });
-          const candidates = await discoverSource(targetWs.path, source);
+          const candidates = await discoverSource(workspaceDirectory(registry, targetWs), source);
           const valid = new Set(candidates.map((c) => c.path));
-          const manifest = readLocalFiles(targetWs.path);
+          const manifest = readLocalFiles(workspaceDirectory(registry, targetWs));
           const entry = manifest.sources?.[repo] ?? {};
           const approved = new Set(Array.isArray(entry.approved) ? entry.approved : []);
           const skipped = new Set(Array.isArray(entry.skipped) ? entry.skipped : []);
@@ -1369,8 +1379,8 @@ export function registerPanelApi(ctx) {
             else { skipped.add(p); approved.delete(p); }
           }
           manifest.sources[repo] = { ...entry, approved: [...approved], skipped: [...skipped], updatedAt: new Date().toISOString() };
-          writeLocalFiles(targetWs.path, manifest);
-          const notes = action === 'approve' ? await provisionAllSlots(targetWs.path, [source]) : [];
+          writeLocalFiles(workspaceDirectory(registry, targetWs), manifest);
+          const notes = action === 'approve' ? await provisionAllSlots(workspaceDirectory(registry, targetWs), [source]) : [];
           sendJson(res, 200, { ok: true, notes });
         } catch (cause) {
           sendJson(res, 500, { ok: false, error: cause.message });
@@ -1391,7 +1401,7 @@ export function registerPanelApi(ctx) {
         const q = new URL(req.url, 'http://x').searchParams;
         const ws = findWs(registry, q.get('workspace'));
         if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
-        const r = browseDir(ws.path, q.get('dir') ?? '');
+        const r = browseDir(workspaceDirectory(registry, ws), q.get('dir') ?? '');
         if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
         sendJson(res, 200, r);
       } catch (cause) {
@@ -1412,7 +1422,7 @@ export function registerPanelApi(ctx) {
         if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
         const batch = q.get('batch') ?? '';
         if (req.method === 'DELETE') {
-          clearStage(ws.path, batch);
+          clearStage(workspaceDirectory(registry, ws), batch);
           return sendJson(res, 200, { ok: true });
         }
         if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
@@ -1421,7 +1431,7 @@ export function registerPanelApi(ctx) {
           return sendJson(res, 413, { ok: false, error: `单个文件超过 ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB 上限` });
         }
         const buffer = await readBodyBuffer(req, MAX_UPLOAD_BYTES);
-        const saved = stageUpload(ws.path, { batch, name: q.get('name') ?? 'upload', buffer });
+        const saved = stageUpload(workspaceDirectory(registry, ws), { batch, name: q.get('name') ?? 'upload', buffer });
         sendJson(res, 201, { ok: true, ...saved });
       } catch (cause) {
         sendJson(res, cause.code === 'too-large' ? 413 : 400, { ok: false, error: cause.message });
@@ -1453,7 +1463,7 @@ export function registerPanelApi(ctx) {
         const ref = new URL(req.url, 'http://x').searchParams.get('workspace');
         const ws = findWs(registry, ref);
         if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
-        sendJson(res, 200, { ok: true, entries: await teamActivity(ws.path) });
+        sendJson(res, 200, { ok: true, entries: await teamActivity(workspaceDirectory(registry, ws)) });
       } catch (cause) {
         sendJson(res, 500, { ok: false, error: cause.message });
       }
@@ -1470,14 +1480,14 @@ export function registerPanelApi(ctx) {
         const ws = findWs(registry, workspace);
         if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
         let kit = null;
-        try { kit = readKit(ws.path); } catch { kit = null; }
+        try { kit = readKit(workspaceDirectory(registry, ws)); } catch { kit = null; }
         if (!kit) {
-          const hint = await kitHint(ws.path);
-          try { kit = readKit(ws.path); } catch { kit = null; }
+          const hint = await kitHint(workspaceDirectory(registry, ws));
+          try { kit = readKit(workspaceDirectory(registry, ws)); } catch { kit = null; }
           if (!kit) return sendJson(res, 404, { ok: false, error: hint });
         }
-        const r = await syncAssets(ws.path, kit, { allowDeletions: allowDeletions === true });
-        syncCache.delete(ws.path); // 同步后强制下次重检
+        const r = await syncAssets(workspaceDirectory(registry, ws), kit, { allowDeletions: allowDeletions === true });
+        syncCache.delete(workspaceDirectory(registry, ws)); // 同步后强制下次重检
         sendJson(res, r.kind === 'success' ? 200 : 409, { ok: r.kind === 'success', text: r.text });
       } catch (cause) {
         sendJson(res, 500, { ok: false, error: cause.message });
@@ -1494,7 +1504,7 @@ export function registerPanelApi(ctx) {
         const { workspace } = JSON.parse(await readBody(req) || '{}');
         const ws = findWs(registry, workspace);
         if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
-        const r = await previewSync(ws.path);
+        const r = await previewSync(workspaceDirectory(registry, ws));
         sendJson(res, r.kind === 'success' ? 200 : 409, { ok: r.kind === 'success', text: r.text, preview: r.preview });
       } catch (cause) {
         sendJson(res, 500, { ok: false, error: cause.message });
@@ -1512,18 +1522,18 @@ export function registerPanelApi(ctx) {
         const ws = findWs(registry, workspace);
         if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
         let kit = null;
-        try { kit = readKit(ws.path); } catch { kit = null; }
+        try { kit = readKit(workspaceDirectory(registry, ws)); } catch { kit = null; }
         if (!kit) {
-          const hint = await kitHint(ws.path);
-          try { kit = readKit(ws.path); } catch { kit = null; }
+          const hint = await kitHint(workspaceDirectory(registry, ws));
+          try { kit = readKit(workspaceDirectory(registry, ws)); } catch { kit = null; }
           if (!kit) return sendJson(res, 404, { ok: false, error: hint });
         }
         if (mode !== 'pull' && mode !== 'commit') return sendJson(res, 400, { ok: false, error: 'mode 必须是 pull 或 commit' });
         if (mode === 'pull' && paths !== null) return sendJson(res, 400, { ok: false, error: '拉取模式不接受 paths' });
         const r = mode === 'pull'
-          ? await pullAssets(ws.path, kit)
-          : await syncAssets(ws.path, kit, { allowDeletions: allowDeletions === true, paths });
-        syncCache.delete(ws.path);
+          ? await pullAssets(workspaceDirectory(registry, ws), kit)
+          : await syncAssets(workspaceDirectory(registry, ws), kit, { allowDeletions: allowDeletions === true, paths });
+        syncCache.delete(workspaceDirectory(registry, ws));
         sendJson(res, r.kind === 'success' ? 200 : 409, { ok: r.kind === 'success', text: r.text });
       } catch (cause) {
         sendJson(res, 500, { ok: false, error: cause.message });
@@ -1541,11 +1551,11 @@ export function registerPanelApi(ctx) {
         const { workspace, tasks: wanted } = JSON.parse(await readBody(req) || '{}');
         const ws = findWs(registry, workspace);
         if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
-        const member = readMember(ws.path);
+        const member = readMember(workspaceDirectory(registry, ws));
         if (!member) return sendJson(res, 400, { ok: false, error: '尚未设置成员名' });
         if (!Array.isArray(wanted) || wanted.length === 0) return sendJson(res, 400, { ok: false, error: '缺少要认领的任务列表' });
         const names = new Set(wanted.map((x) => String(x ?? '').trim()).filter(Boolean));
-        const legacyFile = path.join(harnessDir(ws.path), 'tasks', 'board.md');
+        const legacyFile = path.join(harnessDir(workspaceDirectory(registry, ws)), 'tasks', 'board.md');
         if (!fs.existsSync(legacyFile)) return sendJson(res, 200, { ok: true, moved: [] });
         const text = fs.readFileSync(legacyFile, 'utf8');
         const lines = text.split('\n');
@@ -1561,7 +1571,7 @@ export function registerPanelApi(ctx) {
           moved.push({ task: name, line });
         }
         if (moved.length === 0) return sendJson(res, 200, { ok: true, moved: [] });
-        const shardDir = path.join(harnessDir(ws.path), 'tasks', member.slug);
+        const shardDir = path.join(harnessDir(workspaceDirectory(registry, ws)), 'tasks', member.slug);
         const shardFile = path.join(shardDir, 'board.md');
         fs.mkdirSync(shardDir, { recursive: true });
         let shard = fs.existsSync(shardFile) ? fs.readFileSync(shardFile, 'utf8') : null;
@@ -1596,16 +1606,16 @@ export function registerPanelApi(ctx) {
         const { workspace, task, note } = JSON.parse(await readBody(req) || '{}');
         const ws = findWs(registry, workspace);
         if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
-        const member = readMember(ws.path);
+        const member = readMember(workspaceDirectory(registry, ws));
         if (!member) return sendJson(res, 400, { ok: false, error: '尚未设置成员名' });
         const name = String(task ?? '').trim();
         if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name)) return sendJson(res, 400, { ok: false, error: '任务名非法' });
-        const dir = path.join(harnessDir(ws.path), 'deliverables', name);
+        const dir = path.join(harnessDir(workspaceDirectory(registry, ws)), 'deliverables', name);
         if (!fs.existsSync(dir)) return sendJson(res, 404, { ok: false, error: `任务 ${name} 的活目录不存在（已归档的任务无需放行）` });
         if (!fs.existsSync(path.join(dir, 'test-report.md'))) {
           return sendJson(res, 400, { ok: false, error: '该任务没有 test-report.md：fix 轻量流程不需要人工验收放行' });
         }
-        const record = writeVerdict(ws.path, name, {
+        const record = writeVerdict(workspaceDirectory(registry, ws), name, {
           gate: 'test-report',
           verdict: 'PASS',
           by: `human:${member.slug}`,
@@ -1613,7 +1623,7 @@ export function registerPanelApi(ctx) {
           note: String(note ?? '').trim() || '面板人工验收通过',
           evidence: ['test-report.md'],
         });
-        writeLocalAudit(ws.path, { task: name, gate: 'test-report', verdict: 'PASS', by: `human:${member.slug}`, session: null, quote: null });
+        writeLocalAudit(workspaceDirectory(registry, ws), { task: name, gate: 'test-report', verdict: 'PASS', by: `human:${member.slug}`, session: null, quote: null });
         return sendJson(res, 200, { ok: true, record });
       } catch (cause) {
         return sendJson(res, 500, { ok: false, error: cause.message });
@@ -1632,8 +1642,8 @@ export function registerPanelApi(ctx) {
         const ws = findWs(registry, url.searchParams.get('workspace'));
         if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
         if (req.method === 'GET') {
-          const slug = url.searchParams.get('slug') ?? readMember(ws.path)?.slug;
-          const hit = slug ? findAvatar(ws.path, slug) : null;
+          const slug = url.searchParams.get('slug') ?? readMember(workspaceDirectory(registry, ws))?.slug;
+          const hit = slug ? findAvatar(workspaceDirectory(registry, ws), slug) : null;
           if (!hit) return sendJson(res, 404, { ok: false, error: '无头像' });
           const body = fs.readFileSync(hit.file);
           res.writeHead(200, {
@@ -1643,21 +1653,21 @@ export function registerPanelApi(ctx) {
           return res.end(body);
         }
         if (req.method === 'POST') {
-          const member = readMember(ws.path);
+          const member = readMember(workspaceDirectory(registry, ws));
           if (!member) return sendJson(res, 400, { ok: false, error: '尚未设置成员名' });
           const declared = Number(req.headers?.['content-length'] ?? 0);
           if (Number.isFinite(declared) && declared > AVATAR_MAX_BYTES) {
             return sendJson(res, 413, { ok: false, error: '头像超过 2 MB 上限' });
           }
           const buffer = await readBodyBuffer(req, AVATAR_MAX_BYTES);
-          const r = saveAvatar(ws.path, member.slug, buffer);
+          const r = saveAvatar(workspaceDirectory(registry, ws), member.slug, buffer);
           if (r.error) return sendJson(res, 400, { ok: false, error: r.error });
           return sendJson(res, 200, { ok: true, ext: r.ext });
         }
         if (req.method === 'DELETE') {
-          const member = readMember(ws.path);
+          const member = readMember(workspaceDirectory(registry, ws));
           if (!member) return sendJson(res, 400, { ok: false, error: '尚未设置成员名' });
-          return sendJson(res, 200, { ok: true, removed: removeAvatar(ws.path, member.slug) });
+          return sendJson(res, 200, { ok: true, removed: removeAvatar(workspaceDirectory(registry, ws), member.slug) });
         }
         return sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
       } catch (cause) {
@@ -1716,14 +1726,14 @@ export function registerPanelApi(ctx) {
         // DSH 命令注册表只接受 success / error，自定义 decision kind 会在 normalizeResult
         // 抛 TypeError。结构化决策点改为：handler 返回 error + 把 options 落到 decisions.json，
         // 这里对比执行前后的决策台账，还原成面板可点选项。
-        const beforeDecisions = readDecisions(ws.path);
+        const beforeDecisions = readDecisions(workspaceDirectory(registry, ws));
         const commandTask = line.match(/^\/hk-(?:fix|apply)\s+([A-Za-z0-9][A-Za-z0-9_-]*)/)?.[1];
         const exec = await commands.execute(found.agent, line, [], new AbortController().signal);
         dbg({ ev: 'exec', sessionId: found.id, execUndefined: !exec, resultKind: exec?.result?.kind ?? null });
         if (!exec) {
           return sendJson(res, 400, { ok: false, error: `命令未注册或无法解析：${line}`, sessionId: found.id });
         }
-        const afterDecisions = readDecisions(ws.path);
+        const afterDecisions = readDecisions(workspaceDirectory(registry, ws));
         const decisionEntry = commandTask
           ? afterDecisions[commandTask]
           : Object.entries(afterDecisions).find(([t, d]) => JSON.stringify(beforeDecisions[t]) !== JSON.stringify(d))?.[1];
@@ -1740,7 +1750,7 @@ export function registerPanelApi(ctx) {
         // 任务↔会话绑定：命令成功才登记；命令行可解析出 ASCII 任务名即登记（--auto 自动命名场景由后续 hk-propose/apply 补绑）
         const boundTask = line.match(/^\/hk-(?:new|fix|propose|apply|archive)\s+([A-Za-z0-9][A-Za-z0-9_-]*)/)?.[1];
         if (boundTask) {
-          try { recordTaskSession(ws.path, boundTask, found.id); } catch { /* 绑定失败不阻断命令 */ }
+          try { recordTaskSession(workspaceDirectory(registry, ws), boundTask, found.id); } catch { /* 绑定失败不阻断命令 */ }
         }
         // 立项会话命名：hk-new/hk-fix 成功后把会话标题固定为任务名（user 源，后续自动标题生成不再覆盖）。
         // --auto 场景命令行没有任务名，从成功文本的 **task** 提取。
@@ -1794,7 +1804,7 @@ export function registerPanelApi(ctx) {
         if (typeof sessionId !== 'string' || !sessionId) {
           return sendJson(res, 400, { ok: false, error: 'sessionId 缺失' });
         }
-        recordTaskSession(ws.path, task, sessionId);
+        recordTaskSession(workspaceDirectory(registry, ws), task, sessionId);
         sendJson(res, 200, { ok: true });
       } catch (cause) {
         logger?.warn?.(`harness-kit bind-session failed: ${cause.message}`);
@@ -1817,7 +1827,7 @@ export function registerPanelApi(ctx) {
         sendJson(res, 200, {
           ok: true,
           inspect: info,
-          registered: registered ? { id: registered.id, title: registered.title, path: registered.path } : null,
+          registered: registered ? { id: registered.id, title: registered.title, path: workspaceDirectory(registry, registered) } : null,
         });
       } catch (cause) {
         sendJson(res, 500, { ok: false, error: cause.message });
@@ -1840,7 +1850,8 @@ export function registerPanelApi(ctx) {
         if (!info.isDir) return sendJson(res, 400, { ok: false, error: `不是目录：${wsPath}` });
         const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : undefined;
         const w = await registry.create(wsPath, title);
-        sendJson(res, 200, { ok: true, workspace: { id: w.id, title: w.title, path: w.path }, inspect: inspectDir(w.path) });
+        const workspaceDir = workspaceDirectory(registry, w) ?? wsPath;
+        sendJson(res, 200, { ok: true, workspace: { id: w.id, title: w.title, path: workspaceDir }, inspect: inspectDir(workspaceDir) });
       } catch (cause) {
         logger?.warn?.(`harness-kit workspace create failed: ${cause.message}`);
         sendJson(res, 500, { ok: false, error: cause.message });
@@ -1869,7 +1880,7 @@ export function registerPanelApi(ctx) {
         }
         const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : undefined;
         const w = await registry.create(wsPath, title);
-        sendJson(res, 200, { ok: true, workspace: { id: w.id, title: w.title, path: w.path }, inspect: info });
+        sendJson(res, 200, { ok: true, workspace: { id: w.id, title: w.title, path: workspaceDirectory(registry, w) ?? wsPath }, inspect: info });
       } catch (cause) {
         logger?.warn?.(`harness-kit workspace open failed: ${cause.message}`);
         sendJson(res, 500, { ok: false, error: cause.message });
@@ -1921,8 +1932,8 @@ export function registerPanelApi(ctx) {
               if (typeof s[k] === 'string' && s[k].trim()) spec[k] = s[k].trim();
             }
             if (spec.path) {
-              const abs = path.resolve(ws.path, spec.path);
-              if (abs !== ws.path && !abs.startsWith(ws.path + path.sep)) {
+              const abs = path.resolve(workspaceDirectory(registry, ws), spec.path);
+              if (abs !== workspaceDirectory(registry, ws) && !abs.startsWith(workspaceDirectory(registry, ws) + path.sep)) {
                 return sendJson(res, 400, { ok: false, error: `子工程路径越界：${spec.path}` });
               }
             }
@@ -1932,22 +1943,22 @@ export function registerPanelApi(ctx) {
         // 异步任务化（2026-11-17）：初始化可能持续十几分钟（大仓克隆），不能挂在单个
         // HTTP 请求上——页面刷新/重载会掐断请求，前端只看到 "Failed to fetch" 而任务其实在跑。
         // 改为：POST 立即返回 started，后台执行 + 进度端点轮询；刷新页面不影响任务完成。
-        const prevJob = initProgress.get(ws.path);
+        const prevJob = initProgress.get(workspaceDirectory(registry, ws));
         if (prevJob && !prevJob.done) {
           return sendJson(res, 409, { ok: false, error: '该工作区初始化已在进行中，请等待完成（可刷新页面，任务不受影响）' });
         }
-        initProgress.set(ws.path, { stage: '准备', detail: '校验参数', startedAt: Date.now(), done: false, error: null, result: null });
+        initProgress.set(workspaceDirectory(registry, ws), { stage: '准备', detail: '校验参数', startedAt: Date.now(), done: false, error: null, result: null });
         void (async () => {
           const setP = (patch) => {
-            initProgress.set(ws.path, { ...(initProgress.get(ws.path) ?? {}), ...patch });
+            initProgress.set(workspaceDirectory(registry, ws), { ...(initProgress.get(workspaceDirectory(registry, ws)) ?? {}), ...patch });
           };
           try {
-            const r = await runInit(ws.path, {
+            const r = await runInit(workspaceDirectory(registry, ws), {
               assets, branch, sources,
               onProgress: (p) => setP({ stage: p.stage, detail: p.detail, done: false, error: null }),
             });
             if (!r.ok) {
-              logger?.warn?.(`harness-kit init failed for ${ws.path}: ${String(r.error).replace(/\s+/g, ' ').slice(0, 400)}`);
+              logger?.warn?.(`harness-kit init failed for ${workspaceDirectory(registry, ws)}: ${String(r.error).replace(/\s+/g, ' ').slice(0, 400)}`);
               setP({ stage: '失败', detail: '', done: true, error: r.error });
               return;
             }
@@ -1986,7 +1997,7 @@ export function registerPanelApi(ctx) {
         const ws = findWs(registry, ref);
         if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
         try {
-          const config = readImConfig(ws.path);
+          const config = readImConfig(workspaceDirectory(registry, ws));
           sendJson(res, 200, { ok: true, config });
         } catch (cause) {
           sendJson(res, 500, { ok: false, error: cause.message });
@@ -1999,8 +2010,8 @@ export function registerPanelApi(ctx) {
           const ws = findWs(registry, workspace);
           if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
           if (!config || typeof config !== 'object') return sendJson(res, 400, { ok: false, error: 'config 必须是对象' });
-          writeImConfig(ws.path, config);
-          appendImAudit(ws.path, { type: 'config-saved', result: 'ok' });
+          writeImConfig(workspaceDirectory(registry, ws), config);
+          appendImAudit(workspaceDirectory(registry, ws), { type: 'config-saved', result: 'ok' });
           sendJson(res, 200, { ok: true });
         } catch (cause) {
           sendJson(res, 500, { ok: false, error: cause.message });
@@ -2082,7 +2093,7 @@ export function registerPanelApi(ctx) {
         const { workspace, channel } = JSON.parse(await readBody(req) || '{}');
         const ws = findWs(registry, workspace);
         if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
-        const config = readImConfig(ws.path);
+        const config = readImConfig(workspaceDirectory(registry, ws));
         const channelConfig = config.channels?.[channel];
         if (!channelConfig) return sendJson(res, 400, { ok: false, error: `未知渠道：${channel}` });
         if (channel === 'feishu') {
@@ -2096,7 +2107,7 @@ export function registerPanelApi(ctx) {
               key, key === channel ? { ...value, enabled: true } : { ...value, enabled: false },
             ])),
           };
-          const bridge = new ApprovalBridge({ ws: ws.path, logger, userQuestions: null, config: testConfig });
+          const bridge = new ApprovalBridge({ ws: workspaceDirectory(registry, ws), logger, userQuestions: null, config: testConfig });
           try {
             await bridge.init();
             const transport = bridge.transports.get('feishu');
@@ -2132,7 +2143,7 @@ export function registerPanelApi(ctx) {
       const ws = findWs(registry, ref);
       if (!ws) return sendJson(res, 404, { ok: false, error: '未知工作区' });
       try {
-        const entries = readImAudit(ws.path, 100);
+        const entries = readImAudit(workspaceDirectory(registry, ws), 100);
         sendJson(res, 200, { ok: true, entries });
       } catch (cause) {
         sendJson(res, 500, { ok: false, error: cause.message });

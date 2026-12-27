@@ -94,13 +94,13 @@ Windows 上如果装了 ipguard / wintsd 一类的**终端透明加密**客户�
 
 ## 要求
 
-- DeepSeek Harness 0.2.x / 0.3.x，带 Web 客户端
+- DeepSeek Harness 0.2.x / 0.3.x / 0.4.x，带 Web 客户端
 - `git` 与 `Python 3`（向导会检查并给出安装命令）
 - 一个 DSH 会话工作目录作为 Harness 工作区
 
 ## 兼容与限制
 
-- DSH 范围 `>=0.2.0 <0.4.0`
+- DSH 范围 `>=0.2.0 <0.5.0`
 - 面板为 Web 端功能；命令与护栏在加载 Host 插件的 profile 中可用
 - 内置内容包与面板文案以中文为主，角色/流程可按项目覆写
 - 暂不支持 MCP 宿主

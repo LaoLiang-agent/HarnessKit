@@ -1426,6 +1426,13 @@ section('质量门裁决：/hk approve quality-gate');
 // ---------------------------------------------------------------- 模型路由
 section('模型路由解析');
 {
+  const { modelDisplayName } = await import(path.join(bundleRoot, 'kernel/models.js'));
+  ok('模型展示名：非空名称优先、空名回退模型 id',
+    modelDisplayName({ id: 'm1', name: '  Friendly  ' }) === 'Friendly'
+    && modelDisplayName({ id: 'm1', name: '   ' }) === 'm1'
+    && modelDisplayName({ id: 'm1' }) === 'm1');
+}
+{
   const ws = mkws();
   cleanups.push(ws);
   fake(ws, 'services/backend/.git/HEAD', 'x');
@@ -3818,6 +3825,21 @@ section('M4 面板：看板解析/流程进度/动作推导');
   ok('流程阶段识别（standard 8 阶段）', p1.stages.length === 8);
   ok('产物证据置 done（需求/设计/RR）', p1.stages[0].done && p1.stages[1].done && p1.stages[2].done);
   ok('待审批 1 检出', p1.pendingApproval === '审批 1');
+  // RR 打回时 readiness-report.md 已存在，但 ready=BLOCK 说明仍在返工；
+  // 不能把“就绪评审”算完成、进而误报“审批 1 等待人工审批”。
+  fake(ws, '.harness/deliverables/rrblock/requirements.md', '# 需求\n');
+  fake(ws, '.harness/deliverables/rrblock/design.md', '# 方案\n');
+  fake(ws, '.harness/deliverables/rrblock/readiness-report.md', '# RR\n\n## 结论\nBLOCK\n');
+  fake(ws, '.harness/deliverables/rrblock/verdicts.jsonl',
+    `${JSON.stringify({ gate: 'ready', verdict: 'BLOCK', by: 'agent', source: 'role', at: '2026-12-21T06:09:15.688Z', note: 'RR R1' })}\n`);
+  const rb = taskProgress(ws, null, 'rrblock', '—', 'IN_PROGRESS');
+  ok('ready=BLOCK 时就绪评审未完成，不误推导待审批 1',
+    rb.pendingApproval === null && rb.stages.find((s) => s.name === '就绪评审')?.done === false && rb.current === 2);
+  fs.appendFileSync(path.join(ws, '.harness/deliverables/rrblock/verdicts.jsonl'),
+    `${JSON.stringify({ gate: 'ready', verdict: 'PASS', by: 'agent', source: 'role', at: '2026-12-21T06:20:00.000Z', note: 'RR R2' })}\n`);
+  const rp = taskProgress(ws, null, 'rrblock', '—', 'IN_PROGRESS');
+  ok('ready 从 BLOCK 转 PASS 后才推导待审批 1',
+    rp.pendingApproval === '审批 1' && rp.stages.find((s) => s.name === '就绪评审')?.done === true);
   const a1 = nextAction(parsed.rows[0], p1);
   ok('审批中动作=wait', a1.kind === 'wait' && a1.approval === '审批 1');
   // 审批 1 通过后 → 动作变 apply，pendingApproval 清空
@@ -3870,6 +3892,59 @@ section('M4 面板：看板解析/流程进度/动作推导');
     return Object.keys(readTaskSessions(ws)).length === 0;
   })());
   recordTaskSession(ws, 'demo', 'sess-abc'); // 复原，避免影响后续断言
+}
+
+// -------------------------------------------------- DSH 0.4 Workspace 环境目录
+section('DSH 0.4：Workspace 无 path 时面板仍能工作');
+{
+  const { workspaceDirectory } = await import(path.join(bundleRoot, 'kernel/paths.js'));
+  const legacy = { id: 'old', path: '/legacy/harness-workspace' };
+  ok('0.3 Workspace.path 仍可作为目录来源',
+    workspaceDirectory({ list: () => [legacy] }, legacy) === '/legacy/harness-workspace');
+  const modern = { id: 'new', defaultEnvironmentId: 'env-041' };
+  const modernRegistry = {
+    list: () => [modern],
+    environments: { mainDirectory: (id) => (id === 'env-041' ? '/env/harness-workspace' : null) },
+  };
+  ok('0.4 从默认环境 mainDirectory 取目录',
+    workspaceDirectory(modernRegistry, modern) === '/env/harness-workspace');
+  ok('没有目录时返回 null 而不是假造路径', workspaceDirectory({ environments: { mainDirectory: () => '' } }, modern) === null);
+
+  const { registerPanelApi } = await import(path.join(bundleRoot, 'kernel/panel.js'));
+  const ws = mkws();
+  cleanups.push(ws);
+  await run('hk-init', '', ws);
+  const routes = new Map();
+  const webServer = {
+    exact: routes, prefixes: new Map(),
+    register(route) { routes.set(route.path, route); return () => routes.delete(route.path); },
+  };
+  const workspace = { id: 'ws-041', title: '041', defaultEnvironmentId: 'env-041', sessionIds: [] };
+  const registry = {
+    list: () => [workspace],
+    environments: { mainDirectory: (id) => (id === 'env-041' ? ws : null) },
+    archivedSessionIds: [],
+  };
+  const connection = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) };
+  const ctx = {
+    get(name) {
+      if (name === 'webServer') return webServer;
+      if (name === 'workspaceRegistry') return registry;
+      if (name === 'connection') return connection;
+      return undefined;
+    },
+  };
+  const disposers = registerPanelApi(ctx);
+  try {
+    const res = { code: 0, body: null, writeHead(code) { this.code = code; }, end(body) { this.body = JSON.parse(body); } };
+    await routes.get('/harness-kit/state').handler(
+      { method: 'GET', url: '/harness-kit/state', headers: { host: '127.0.0.1' } }, res, { owner: true });
+    ok('0.4 无 path 的 Workspace：/harness-kit/state 200 且目录有值',
+      res.code === 200 && res.body?.ok === true && res.body.workspaces.length === 1
+      && res.body.workspaces[0].id === 'ws-041' && res.body.workspaces[0].path === ws);
+  } finally {
+    disposers.forEach((d) => d());
+  }
 }
 
 // ------------------------------------------------------------- 自动续接引擎
@@ -4207,13 +4282,22 @@ section('任务运行统计：会话树、token、覆盖率、归档快照');
     inspectSession: async (id, read) => read({ header: { id } }),
   };
   const tokenMeter = { contextPressure: () => ({ pressureTokens: 50, contextWindow: 100 }) };
-  const m = await collectTaskMetrics(ws, { sources: [] }, 'metric-task', { sessionQuery, tokenMeter });
+  const llm = {
+    listProviders: () => [{ id: 'deepseek' }, { id: 'p2' }],
+    listModels: async (id) => id === 'deepseek'
+      ? [{ id: 'chat', name: 'DeepSeek Chat' }]
+      : [{ id: 'm2', name: '  ' }],
+  };
+  const m = await collectTaskMetrics(ws, { sources: [] }, 'metric-task', { sessionQuery, tokenMeter, llm });
   ok('metrics 带最近压缩记录',
     m.compaction?.folded === 120_000 && m.compaction?.before === 300_000 && !('profile' in m));
   ok('metrics 带本工作区压缩预算（默认 20 万 / 开）',
     m.context?.autoCompact === true && m.context?.budget === 200_000 && m.context?.turnStartCompact === false);
   ok('统计覆盖 PM + 子会话且顺序稳定', m.coverage === 'complete' && m.agents.length === 2 && m.agents[0].label === 'PM' && m.agents[1].label === 'Dev');
   ok('统计汇总 provider/model/effort', m.agents[0].provider === 'deepseek' && m.agents[0].model === 'chat' && m.agents[0].reasoningEffort === 'high' && m.agents[1].provider === 'p2');
+  ok('运行统计记录模型名，空名回退模型 id',
+    m.agents[0].modelName === 'DeepSeek Chat' && m.agents[0].model === 'chat'
+    && m.agents[1].modelName === 'm2' && m.agents[1].model === 'm2');
   ok('统计 token 分项与合计', m.agents[0].inputTokens === 100 && m.agents[0].outputTokens === 20 && m.agents[0].cacheReadTokens === 40 && m.agents[0].totalTokens === 120 && m.totals.totalTokens === 180);
   ok('未缓存输入 = inputTokens（DSH 口径：缓存另计）', m.agents[0].uncachedInputTokens === 100 && m.totals.uncachedInputTokens === 150);
   ok('缓存命中率 = 缓存读取 ÷（未缓存+缓存读取）', Math.abs(m.agents[0].cacheHitRate - 40 / 140) < 1e-9 && m.agents[0].cacheReported === true);
@@ -4371,15 +4455,15 @@ section('上下文成本诊断：峰值/平均/超预算步数/压缩阈值');
 {
   const { collectTaskMetrics, effectiveCompactionThreshold } = await import(path.join(bundleRoot, 'kernel/metrics.js'));
   const { recordTaskSession } = await import(path.join(bundleRoot, 'kernel/bindings.js'));
-  // 阈值公式 floor(min(W×ratio, W−O−headroom))，headroom 64K
+  // DSH 0.4 阈值公式 floor(min(W×ratio, W−headroom))，ratio 0.9 / headroom 32K
   const t1 = effectiveCompactionThreshold({ contextWindow: 1_048_576, maxOutputTokens: 256_000 });
-  ok('阈值按 W−O−headroom 收窄（1M 窗口/256K 输出 → 727,040）',
-    t1?.threshold === 727_040 && t1.byRatio === 838_860 && t1.byReserve === 727_040);
+  ok('阈值按 W×0.9 计算，不再扣输出上限（1M → 943,718）',
+    t1?.threshold === 943_718 && t1.byRatio === 943_718 && t1.byReserve === 1_015_808);
   const t2 = effectiveCompactionThreshold({ contextWindow: 131_072, maxOutputTokens: 8_192 });
-  ok('小窗口被保留量项压过（128K−8K−64K=57,344 < 比例项 104,857）',
-    t2?.threshold === 57_344 && t2.byRatio === 104_857 && t2.byReserve === 57_344);
+  ok('小窗口被 headroom 压过（128K−32K=98,304 < 比例项 117,964）',
+    t2?.threshold === 98_304 && t2.byRatio === 117_964 && t2.byReserve === 98_304);
   const t3 = effectiveCompactionThreshold({ contextWindow: 1_048_576, maxOutputTokens: 100_000 });
-  ok('大窗口 + 小输出上限时比例项生效', t3?.threshold === 838_860);
+  ok('输出上限不参与大窗口阈值', t3?.threshold === 943_718);
   ok('缺上下文窗口 → 阈值未知', effectiveCompactionThreshold({}) === null);
 
   const ws = mkws();
@@ -4398,7 +4482,11 @@ section('上下文成本诊断：峰值/平均/超预算步数/压缩阈值');
     traceSession: async (id) => ({ target: { header: { id } }, descendants: [] }),
     readSession: async (id) => ({ session: { id }, events: id === 's-ctx' ? ctxEvents : [] }),
   };
-  const m = await collectTaskMetrics(ws, { sources: [] }, 'ctx-task', { sessionQuery });
+  const ctxLlm = {
+    listProviders: () => [{ id: 'deepseek-official' }],
+    listModels: async () => [{ id: 'deepseek-flash', name: 'DeepSeek Flash' }],
+  };
+  const m = await collectTaskMetrics(ws, { sources: [] }, 'ctx-task', { sessionQuery, llm: ctxLlm });
   ok('单步上下文 = 未缓存 + 缓存读取，峰值取最大',
     m.agents[0].contextSteps === 3 && m.agents[0].peakContextTokens === 500_000);
   ok('平均上下文按步加权', m.agents[0].avgContextTokens === Math.round((100_000 + 400_000 + 500_000) / 3));
@@ -4409,7 +4497,8 @@ section('上下文成本诊断：峰值/平均/超预算步数/压缩阈值');
     m.totals.peakContextTokens === 500_000 && m.totals.avgContextTokens === Math.round(1_000_000 / 3));
   ok('路由容量写入 totals.route', m.totals.route?.contextWindow === 1_048_576
     && m.totals.route?.maxOutputTokens === 256_000 && m.totals.route?.model === 'deepseek-flash');
-  ok('totals.route 带压缩阈值', m.totals.route?.compactionThreshold === 727_040 && m.totals.route?.thresholdRatio === 0.8);
+  ok('totals.route 同时带展示模型名', m.totals.route?.modelName === 'DeepSeek Flash');
+  ok('totals.route 带 DSH 0.4 压缩阈值', m.totals.route?.compactionThreshold === 943_718 && m.totals.route?.thresholdRatio === 0.9);
   ok('上下文统计不携带 session id', !JSON.stringify(m).includes('s-ctx'));
 }
 // ------------------------------------------------ 探针与等待纪律（时间优化）
@@ -5093,8 +5182,8 @@ section('M4b 面板：lane/claims/注意力/团队动态/配置更新');
     ok('会话解析 agents → sessions 两级兜底',
       indexSrc.includes("ctx.get('agents')?.get?.(id)")
       && indexSrc.includes("ctx.get('sessions')?.get?.(id)"));
-    ok('面板轮询也触发运行时脚本自愈', panelSrc.includes('healRuntimeScripts(w.path)'));
-    ok('历史任务统计优先归档快照', panelSrc.includes('readLatestTaskMetrics') && panelSrc.includes("!fs.existsSync(path.join(harnessDir(ws.path), 'deliverables', task))"));
+    ok('面板轮询也触发运行时脚本自愈', panelSrc.includes('healRuntimeScripts(ws)'));
+    ok('历史任务统计优先归档快照', panelSrc.includes('readLatestTaskMetrics') && panelSrc.includes("!fs.existsSync(path.join(harnessDir(workspaceDirectory(registry, ws)), 'deliverables', task))"));
     ok('本机配置 POST 从 body 解析工作区', panelSrc.includes("const { workspace, repo, action, paths } = JSON.parse") && panelSrc.includes('const targetWs = findWs(registry, workspace)'));
   }
   // initGaps：根 AGENTS.md/CLAUDE.md + 子工程 build.json / AGENTS.md
@@ -5125,13 +5214,16 @@ section('M4b 面板：lane/claims/注意力/团队动态/配置更新');
     const { listModelCatalog } = await import(path.join(bundleRoot, 'kernel/panel.js'));
     const fakeLlm = {
       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }, { id: 'pi-ai', name: 'Pi AI' }],
-      listModels: async (id) => id === 'deepseek' ? [{ id: 'deepseek-chat', name: 'Chat' }, { id: 'deepseek-reasoner' }] : Promise.reject(new Error('down')),
+      listModels: async (id) => id === 'deepseek' ? [{ id: 'deepseek-chat', name: '  Chat  ' }, { id: 'deepseek-reasoner' }] : Promise.reject(new Error('down')),
       resolveModelInfo: async (provider, model) => provider === 'deepseek' && model === 'deepseek-reasoner'
         ? { reasoning: { defaultEffort: 'high', efforts: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }, { id: 'max', name: 'Max' }] } }
         : { reasoning: null },
     };
     const cat = await listModelCatalog(fakeLlm);
     ok('listModelCatalog 聚合 provider+模型', cat.length === 2 && cat[0].provider === 'deepseek' && cat[0].models.length === 2 && cat[1].models.length === 0);
+    ok('listModelCatalog 模型名去空白、空名回退 id',
+      cat[0].models.find((x) => x.id === 'deepseek-chat')?.name === 'Chat'
+      && cat[0].models.find((x) => x.id === 'deepseek-reasoner')?.name === 'deepseek-reasoner');
     ok('listModelCatalog 透传模型推理等级', (() => {
       const m = cat[0].models.find((x) => x.id === 'deepseek-reasoner');
       return m?.reasoning?.defaultEffort === 'high' && m.reasoning.efforts.map((e) => e.id).join(',') === 'off,low,high,max' && cat[0].models.find((x) => x.id === 'deepseek-chat')?.reasoning === null;
@@ -6176,6 +6268,12 @@ section('client：工作区提醒');
   ok('侧栏图标带提醒红点', clientSrc.includes('hk-alert-dot'));
   ok('提醒条复用面板 attention 接口', clientSrc.includes("fetch('/harness-kit/state')"));
   ok('模型映射含推理等级选择（默认 low 逻辑）', clientSrc.includes('reasoning_effort') && clientSrc.includes('推理等级') && clientSrc.includes("e.id === 'low'"));
+  ok('模型配置优先显示模型名（保存仍用 id）',
+    clientSrc.includes('modelOptionLabelOf')
+    && clientSrc.includes('value: modelDisplayOf(m.provider, m.model)')
+    && clientSrc.includes('const model = resolveModelInput(x.provider, v);')
+    && clientSrc.includes('model: m.model.trim()'));
+  ok('运行记录模型列优先模型名、回退模型 id', clientSrc.includes('a.modelName || a.model'));
   ok('插件更新检查入口与提示', clientSrc.includes('/harness-kit/update-check') && clientSrc.includes('Harness Kit 有新版本') && clientSrc.includes('插件版本'));
   ok('新版本弹窗每版本只提示一次', clientSrc.includes('harness-kit.updateModalShown.') && clientSrc.includes('updateModal') && clientSrc.includes('到 Plugins → Harness Kit → Update 一键更新'));
   ok('手动检查更新有加载与 toast 反馈', clientSrc.includes('onCheckUpdate({ notify: true })') && clientSrc.includes("updateChecking ? '检查中…'"));
